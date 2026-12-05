@@ -1,0 +1,76 @@
+name: CI Verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify-receiver:
+    name: Verify Debian Receiver (Go + Python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+
+      - name: Go test & vet
+        working-directory: receiver
+        run: |
+          set -euo pipefail
+          go test -race -v ./...
+          go vet ./...
+
+      - name: Cross-build Linux amd64 v1 agent & verify deb packaging
+        working-directory: receiver
+        run: |
+          set -euo pipefail
+          GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
+            go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/wyse-receiver-agent .
+          python3 -B -c "
+          import receiver, tempfile
+          from pathlib import Path
+          d = receiver.read_displays('DP1 connected primary 1920x1080+0+0\n   1920x1080 60.00*+\n   1920x1080 59.94\n')
+          assert len(d['DP1']['modes']['1920x1080']) == 2
+          with tempfile.TemporaryDirectory() as td:
+              p = Path(td) / 'language'
+              receiver.write_text_atomic(p, 'zh-CN\n')
+              assert p.read_text(encoding='utf-8') == 'zh-CN\n'
+          print('receiver.py checks passed')
+          "
+          python3 build.py /tmp/wyse-3040-receiver-ci.deb --agent /tmp/wyse-receiver-agent
+          dpkg-deb --info /tmp/wyse-3040-receiver-ci.deb
+
+  verify-windows:
+    name: Verify Windows Host (.NET 10)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Build and run Windows unit tests
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release -o work/ci-tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet work/ci-tests/ScreenBridge.Tests.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <AssemblyName>ScreenBridge</AssemblyName>
+    <RootNamespace>ScreenBridge</RootNamespace>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ApplicationIcon>ScreenBridge.ico</ApplicationIcon>
+    <Product>ScreenBridge</Product>
+    <Description>ScreenBridge LAN Display</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="ScreenBridge.Tests" />
+    <EmbeddedResource Include="ScreenBridge.ico" LogicalName="ScreenBridge.Icon" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(WyseSetupAssets)' != ''">
+    <EmbeddedResource Include="$(WyseSetupAssets)/capture.zip" LogicalName="Wyse.Setup.Capture" />
+    <EmbeddedResource Include="$(WyseSetupAssets)/driver.zip" LogicalName="Wyse.Setup.Driver" />
+  </ItemGroup>
+</Project>

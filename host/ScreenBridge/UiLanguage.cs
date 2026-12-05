@@ -1,0 +1,55 @@
+using System.Globalization;
+
+namespace ScreenBridge;
+
+public static class UiLanguage
+{
+    public static string FromCulture(string name) => name.StartsWith("zh", StringComparison.OrdinalIgnoreCase) ? "zh-CN" : "en";
+
+    public static string Current { get; set; } = FromCulture(CultureInfo.CurrentUICulture.Name);
+
+    public static string Text(string chinese, string english) => Current == "zh-CN" ? chinese : english;
+
+    public static string State(string state) => state switch
+    {
+        "unpaired" => Text("未配对", "Not paired"),
+        "waiting_host" => Text("等待 Windows 主机", "Waiting for Windows"),
+        "video_pairing" => Text("正在配对视频", "Pairing video"),
+        "starting" => Text("正在连接", "Connecting"),
+        "rendering_unverified" => Text("已开始解码，待确认画面", "Decoding, picture not yet confirmed"),
+        "streaming" => Text("已连接", "Connected"),
+        "paused" => Text("已暂停", "Paused"),
+        _ => Text("状态未知", "Unknown state"),
+    };
+
+    public static string Error(string code) => code switch
+    {
+        "AUTH_EXPIRED" => Text("授权已失效，请重新配对。", "Authorization expired. Pair again."),
+        "PAIR_CODE_INVALID" => Text("连接码不正确。", "Incorrect pairing code."),
+        "PAIR_RATE_LIMITED" => Text("尝试次数过多或连接码已过期，请等待新连接码。", "Too many attempts or the code has expired. Wait for a new code."),
+        "ALREADY_PAIRED" => Text("接收端已绑定主机。", "The receiver is already paired."),
+        "DISPLAY_CHANGED" => Text("显示器状态已变，请重新选择档位。", "The display changed. Select a mode again."),
+        "MODE_UNSUPPORTED" => Text("当前设备不支持该显示档位。", "The requested display mode is unavailable."),
+        "OUTPUT_MODE_FAILED" => Text("接收端无法切换到所选显示模式。", "The receiver could not apply the selected display mode."),
+        "PLAYER_START_FAILED" => Text("无法启动 Moonlight。", "Could not start Moonlight."),
+        "PLAYER_EXIT" => Text("Moonlight 提前退出，请查看接收端日志。", "Moonlight exited early. Check the receiver logs."),
+        "VIDEO_PAIR_REQUIRED" => Text("需要先在 Windows 完成视频配对。", "Complete video pairing on Windows first."),
+        "PLAYER_BUSY" => Text("Moonlight 正忙，请先结束当前操作。", "Moonlight is busy. End the current operation first."),
+        "FIRST_FRAME_TIMEOUT" => Text("等待视频帧超时。", "Timed out waiting for video frames."),
+        "INVALID_IDLE_TIMEOUT" => Text("熄屏时间无效。", "The standby timeout is invalid."),
+        "POWER_UNAVAILABLE" => Text("接收端当前不支持控制显示器待机。", "Display standby control is unavailable on this receiver."),
+        "DISPLAY_WAKE_FAILED" => Text("接收端无法唤醒显示器。请检查显示器的电源和输入。", "The receiver could not wake the display. Check its power and input."),
+        "SAVE_FAILED" => Text("接收端无法保存设置。", "The receiver could not save the settings."),
+        "INVALID_HOST" => Text("无法识别主机地址。", "The host address could not be identified."),
+        "INVALID_VIDEO_PORT" => Text("接收端不支持所选的串流端口。", "The receiver does not support the selected streaming port."),
+        "MULTI_DISPLAY_NEEDS_MAPPING" => Text("已识别多个显示器。双屏串流还需要完成逐屏映射。", "Multiple displays were detected. Dual streaming requires a verified mapping for each display."),
+        "INVALID_REQUEST" or "UNKNOWN_ENDPOINT" => Text("接收端不支持这项请求，请检查两端版本。", "The receiver did not accept this request. Check both app versions."),
+        _ => Text($"接收端错误（{code}）。", $"Receiver error ({code})."),
+    };
+}
+
+public sealed class BoxRequestException(string code) : InvalidOperationException
+{
+    public string Code { get; } = code;
+    public override string Message => UiLanguage.Error(Code);
+}

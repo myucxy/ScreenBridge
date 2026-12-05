@@ -1,0 +1,450 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const outputPortInterval = 32
+
+type outputRequest struct {
+	Connector  string  `json:"connector"`
+	EDID       string  `json:"edid_sha256"`
+	Generation uint64  `json:"display_generation"`
+	VideoPort  int     `json:"video_port"`
+	Profile    Profile `json:"stream_profile,omitempty"`
+}
+
+type outputStatus struct {
+	Connector string   `json:"connector"`
+	State     string   `json:"state"`
+	Profile   *Profile `json:"stream_profile,omitempty"`
+	LastError string   `json:"last_error,omitempty"`
+}
+
+type outputSession struct {
+	outputStatus
+	request outputRequest
+	display Display
+	cancel  context.CancelFunc
+	done    <-chan struct{}
+	timer   *time.Timer
+}
+
+func outputVideoPort(port int) bool {
+	return port >= managedVideoPort && port <= 65514 && (port-managedVideoPort)%outputPortInterval == 0
+}
+
+func (p Profile) validOutput() bool {
+	return p.valid() || (p.Width == 1280 && p.Height == 720 && p.FPS == 60 && p.Bitrate >= 8000 && p.Bitrate <= 20000)
+}
+
+func (d Display) acceptsOutputProfile(p Profile) bool {
+	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && math.Abs(d.Current.Rate-float64(p.FPS)) <= .51 &&
+		p.Width >= 640 && p.Width <= 2560 && p.Height >= 480 && p.Height <= 1440 && p.Width%2 == 0 && p.Height%2 == 0 &&
+		p.FPS >= 24 && p.FPS <= 75 && p.Bitrate >= 8000 && p.Bitrate <= 50000
+	if exact {
+		return true
+	}
+	// Keep the existing API usable for already installed Windows clients.
+	_, matches := d.match(p)
+	compatible := p.Width == 1280 && p.Height == 720 && p.FPS == 60 && d.Current.Width >= 1024 && d.Current.Height >= 720 && math.Abs(d.Current.Rate-60) <= .3
+	return p.validOutput() && (matches || compatible)
+}
+
+func (a *Agent) outputPlayer() string {
+	const installed = "/usr/lib/screenbridge/moonlight-output"
+	if _, err := os.Stat(installed); err == nil {
+		return installed
+	}
+	return filepath.Join(a.dataDir, "moonlight-6.2.0-output", "AppRun")
+}
+
+func (a *Agent) supportsOutputSessions() bool {
+	info, err := os.Stat(a.outputPlayer())
+	return a.manageStandbyOutputs && err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0100 != 0
+}
+
+func (a *Agent) outputSnapshotLocked() []outputStatus {
+	statuses := make([]outputStatus, 0, len(a.outputs))
+	for _, session := range a.outputs {
+		statuses = append(statuses, session.outputStatus)
+	}
+	slices.SortFunc(statuses, func(l, r outputStatus) int { return strings.Compare(l.Connector, r.Connector) })
+	return statuses
+}
+
+func (a *Agent) hasOutputPlayersLocked() bool {
+	for _, session := range a.outputs {
+		if session.cancel != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) stopOutputLocked(session *outputSession, code string) {
+	if session.timer != nil {
+		session.timer.Stop()
+		session.timer = nil
+	}
+	if session.cancel != nil {
+		session.cancel()
+		<-session.done
+		session.cancel = nil
+	}
+	session.State, session.LastError, session.Profile = "waiting_host", code, nil
+}
+
+func (a *Agent) clearOutputsLocked() {
+	for _, session := range a.outputs {
+		if session.timer != nil {
+			session.timer.Stop()
+			session.timer = nil
+		}
+		if session.cancel != nil {
+			session.cancel()
+		}
+	}
+	for _, session := range a.outputs {
+		if session.cancel != nil {
+			<-session.done
+			session.cancel = nil
+		}
+	}
+	a.outputs = nil
+	if a.status.Layout == "outputs" {
+		a.power.idleFrom, a.power.sleepAt = time.Time{}, time.Time{}
+		a.standbyAttempt = ""
+		if a.power.state != "standby" {
+			a.refreshOutputsLocked()
+		}
+	}
+}
+
+func outputTarget(displays []Display, connector, edid string) (Display, bool) {
+	index := slices.IndexFunc(displays, func(d Display) bool { return d.Connector == connector })
+	if index < 0 {
+		return Display{}, false
+	}
+	d := displays[index]
+	if !d.Active || d.LinkBad || d.Current.Width <= 0 || d.Current.Height <= 0 || d.EDIDHash != edid {
+		return Display{}, false
+	}
+	for i, other := range displays {
+		if i != index && other.Active && d.X < other.X+other.Current.Width && other.X < d.X+d.Current.Width &&
+			d.Y < other.Y+other.Current.Height && other.Y < d.Y+d.Current.Height {
+			return Display{}, false
+		}
+	}
+	return d, true
+}
+
+func sameOutputGeometry(left, right Display) bool {
+	return left.X == right.X && left.Y == right.Y && left.Current == right.Current
+}
+
+func (a *Agent) checkOutputsLocked(displays []Display) {
+	for _, session := range a.outputs {
+		if session.cancel == nil {
+			continue
+		}
+		actual, ok := outputTarget(displays, session.request.Connector, session.request.EDID)
+		if !ok || !sameOutputGeometry(actual, session.display) {
+			a.stopOutputLocked(session, "DISPLAY_CHANGED")
+		}
+	}
+}
+
+func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string) error {
+	pairing := pin != ""
+	config := filepath.Join(a.stateDir, "video-outputs", strconv.Itoa(in.VideoPort))
+	if err := os.MkdirAll(config, 0700); err != nil {
+		return err
+	}
+	settings := filepath.Join(config, "Moonlight Game Streaming Project", "Moonlight.conf")
+	backup := settings + ".before-pair"
+	backedUp := false
+	if pairing {
+		// Each port has its own profile. Remove stale host discovery before an explicit pairing attempt.
+		if err := os.Rename(settings, backup); err == nil {
+			backedUp = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	restoreBackup := func() {
+		if !backedUp {
+			return
+		}
+		if _, err := os.Stat(settings); errors.Is(err, os.ErrNotExist) {
+			_ = os.Rename(backup, settings)
+		}
+	}
+	videoHost := net.JoinHostPort(a.saved.Host, strconv.Itoa(in.VideoPort))
+	args := []string{"pair", videoHost, "--pin", pin}
+	state := "video_pairing"
+	if !pairing {
+		args = streamArguments(videoHost, in.Profile)
+		state = "starting"
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	player := a.outputPlayer()
+	cmd := exec.CommandContext(ctx, player, args...)
+	cmd.Dir = filepath.Dir(player)
+	cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+config, "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true",
+		"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER=x11", "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
+	if !pairing {
+		cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", display.X, display.Y, display.Current.Width, display.Current.Height))
+	}
+	configureChildProcess(cmd)
+	cmd.WaitDelay = 3 * time.Second
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		restoreBackup()
+		cancel()
+		return err
+	}
+	cmd.Stdout, cmd.Stderr = writer, writer
+	err = cmd.Start()
+	writer.Close()
+	if err != nil {
+		restoreBackup()
+		reader.Close()
+		cancel()
+		return err
+	}
+	done := make(chan struct{})
+	session := &outputSession{
+		outputStatus: outputStatus{Connector: in.Connector, State: state},
+		request:      in, display: display, cancel: cancel, done: done,
+	}
+	if !pairing {
+		session.Profile = &in.Profile
+	}
+	if a.outputs == nil {
+		a.outputs = make(map[string]*outputSession)
+	}
+	a.outputs[in.Connector] = session
+	a.status.Layout = "outputs"
+	a.status.State = "waiting_host"
+	logPrefix := fmt.Sprintf("[%s:%d] ", in.Connector, in.VideoPort)
+	go func() {
+		defer reader.Close()
+		scanner := bufio.NewScanner(reader)
+		scanner.Buffer(make([]byte, 4096), 256*1024)
+		placed, decoded := false, false
+		for scanner.Scan() {
+			line := scanner.Text()
+			a.appendPlayerLog(logPrefix + line)
+			placed = placed || strings.Contains(line, "Wyse pinned output ready")
+			decoded = decoded || (strings.Contains(line, fmt.Sprintf("Reinit context to %dx", in.Profile.Width)) && strings.Contains(line, "pix_fmt: vaapi"))
+			if !pairing && (strings.Contains(line, "Please open Moonlight to pair") || strings.Contains(line, "未配对")) {
+				a.mu.Lock()
+				if a.outputs[in.Connector] == session && session.State == "starting" {
+					session.LastError = "VIDEO_PAIR_REQUIRED"
+					a.publishLocked()
+				}
+				a.mu.Unlock()
+			}
+			if !pairing && placed && decoded {
+				a.mu.Lock()
+				if a.outputs[in.Connector] == session && session.State == "starting" {
+					session.State = "rendering_unverified"
+					if session.timer != nil {
+						session.timer.Stop()
+						session.timer = nil
+					}
+					a.publishLocked()
+				}
+				a.mu.Unlock()
+				// Continue draining and logging the process pipe without taking the agent lock.
+				for scanner.Scan() {
+					a.appendPlayerLog(logPrefix + scanner.Text())
+				}
+				return
+			}
+		}
+	}()
+	go func() {
+		waitErr := cmd.Wait()
+		close(done)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.outputs[in.Connector] != session || session.cancel == nil {
+			return
+		}
+		code := session.LastError
+		if code == "" {
+			if pairing {
+				if waitErr != nil {
+					restoreBackup()
+					code = "VIDEO_PAIR_REQUIRED"
+				}
+			} else {
+				code = "PLAYER_EXIT"
+			}
+		} else if pairing {
+			restoreBackup()
+		}
+		a.stopOutputLocked(session, code)
+		a.updatePowerLocked()
+		a.publishLocked()
+	}()
+	timeout := 18 * time.Second
+	if pairing {
+		timeout = time.Minute
+	}
+	session.timer = time.AfterFunc(timeout, func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.outputs[in.Connector] == session && session.State == state {
+			code := session.LastError
+			if code == "" {
+				code = "FIRST_FRAME_TIMEOUT"
+				if pairing {
+					restoreBackup()
+					code = "VIDEO_PAIR_REQUIRED"
+				}
+			}
+			a.stopOutputLocked(session, code)
+			a.updatePowerLocked()
+			a.publishLocked()
+		}
+	})
+	return nil
+}
+
+func streamArguments(videoHost string, profile Profile) []string {
+	return []string{"stream", videoHost, "Desktop", "--resolution", fmt.Sprintf("%dx%d", profile.Width, profile.Height),
+		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(profile.Bitrate), "--video-codec", "H.264",
+		"--video-decoder", "hardware", "--display-mode", "fullscreen", "--capture-system-keys", "never", "--audio-on-host", "--no-game-optimization"}
+}
+
+func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, connector string) {
+	if session := a.outputs[connector]; session != nil {
+		a.stopOutputLocked(session, "")
+		delete(a.outputs, connector)
+		a.updatePowerLocked()
+		a.publishLocked()
+	}
+	reply(w, 200, a.snapshotLocked())
+}
+
+func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, route string) {
+	if !a.supportsOutputSessions() {
+		fail(w, 503, "MULTI_DISPLAY_NEEDS_MAPPING")
+		return
+	}
+	if a.hostDisplayOff(time.Now()) {
+		fail(w, 409, "HOST_DISPLAY_ASLEEP")
+		return
+	}
+	if a.proc != nil {
+		fail(w, 409, "PLAYER_BUSY")
+		return
+	}
+	if !outputVideoPort(in.VideoPort) || net.ParseIP(a.saved.Host) == nil {
+		fail(w, 422, "INVALID_VIDEO_PORT")
+		return
+	}
+	if in.Generation != a.status.Generation {
+		fail(w, 409, "DISPLAY_CHANGED")
+		return
+	}
+	if err := a.wakeDisplayLocked(); err != nil {
+		fail(w, 503, "DISPLAY_WAKE_FAILED")
+		return
+	}
+	a.refreshOutputsLocked()
+	display, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
+	if !ok || in.Generation != a.status.Generation {
+		fail(w, 409, "DISPLAY_CHANGED")
+		return
+	}
+	for connector, player := range a.outputs {
+		if connector != in.Connector && player.cancel != nil && player.request.VideoPort == in.VideoPort {
+			fail(w, 409, "PLAYER_BUSY")
+			return
+		}
+	}
+	pair := route == "POST /v2/output/pair"
+	if !pair {
+		if !display.acceptsOutputProfile(in.Profile) {
+			fail(w, 422, "MODE_UNSUPPORTED")
+			return
+		}
+	}
+	if current := a.outputs[in.Connector]; current != nil && current.cancel != nil {
+		if !pair && current.State != "video_pairing" && current.request == in {
+			reply(w, 200, a.snapshotLocked())
+			return
+		}
+		if current.State == "video_pairing" && !pair {
+			fail(w, 409, "PLAYER_BUSY")
+			return
+		}
+		a.stopOutputLocked(current, "")
+	}
+	var pin string
+	if pair {
+		value, err := rand.Int(rand.Reader, big.NewInt(10000))
+		if err != nil {
+			fail(w, 503, "PLAYER_START_FAILED")
+			return
+		}
+		pin = fmt.Sprintf("%04d", value.Int64())
+	}
+	if a.saved.Paused {
+		a.saved.Paused = false
+		if err := a.persistLocked(); err != nil {
+			a.saved.Paused = true
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+	}
+	if err := a.startOutputLocked(in, display, pin); err != nil {
+		fail(w, 503, "PLAYER_START_FAILED")
+		return
+	}
+	a.updatePowerLocked()
+	a.publishLocked()
+	if pair {
+		reply(w, 202, map[string]string{"video_pin": pin})
+		return
+	}
+	reply(w, 202, a.snapshotLocked())
+}
+
+func (a *Agent) refreshOutputsLocked() {
+	displays := displaySnapshot()
+	if a.manageStandbyOutputs {
+		if a.noteHotplugLocked(displays) && a.power.state == "on" {
+			a.power.idleFrom = time.Now()
+		}
+		a.numberDisplaysLocked(displays)
+	}
+	if a.manageStandbyOutputs && (a.proc == nil || a.supportsOutputSessions()) {
+		var changed bool
+		displays, changed = a.enableStandbyOutputs(displays)
+		if changed {
+			a.power.idleFrom = time.Now()
+		}
+	}
+	a.checkOutputsLocked(displays)
+	a.updateDisplaysLocked(displays)
+}

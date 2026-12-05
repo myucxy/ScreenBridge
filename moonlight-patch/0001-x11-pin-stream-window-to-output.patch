@@ -1,0 +1,264 @@
+diff --git a/app/gui/CliPair.qml b/app/gui/CliPair.qml
+index 7ac7dd0..528f3e9 100644
+--- a/app/gui/CliPair.qml
++++ b/app/gui/CliPair.qml
+@@ -13,12 +13,21 @@ Item {
+     }
+ 
+     function onFailed(message) {
++        if (wyseController) {
++            console.warn(message)
++            Qt.quit()
++            return
++        }
+         stageIndicator.visible = false
+         errorDialog.text = message
+         errorDialog.open()
+     }
+ 
+     function onSuccess(appName) {
++        if (wyseController) {
++            Qt.quit()
++            return
++        }
+         stageIndicator.visible = false
+         pairCompleteDialog.open()
+     }
+diff --git a/app/gui/CliStartStreamSegue.qml b/app/gui/CliStartStreamSegue.qml
+index cc1be12..61c69e4 100644
+--- a/app/gui/CliStartStreamSegue.qml
++++ b/app/gui/CliStartStreamSegue.qml
+@@ -23,12 +23,21 @@ Item {
+     }
+ 
+     function onLaunchFailed(message) {
++        if (wyseController) {
++            console.error(message)
++            Qt.quit()
++            return
++        }
+         errorDialog.text = message
+         errorDialog.open()
+         console.error(message)
+     }
+ 
+     function onAppQuitRequired(appName) {
++        if (wyseController) {
++            Qt.quit()
++            return
++        }
+         quitAppDialog.appName = appName
+         quitAppDialog.open()
+     }
+diff --git a/app/gui/StreamSegue.qml b/app/gui/StreamSegue.qml
+index d7c0c5d..2c79b5c 100644
+--- a/app/gui/StreamSegue.qml
++++ b/app/gui/StreamSegue.qml
+@@ -51,6 +51,10 @@ Item {
+ 
+     function quitStarting()
+     {
++        if (wyseController) {
++            Qt.quit()
++            return
++        }
+         // Avoid the push transition animation
+         var component = Qt.createComponent("QuitSegue.qml")
+         stackView.replace(stackView.currentItem, component.createObject(stackView, {"appName": appName}), StackView.Immediate)
+@@ -61,6 +65,10 @@ Item {
+ 
+     function sessionFinished(portTestResult)
+     {
++        if (wyseController) {
++            Qt.quit()
++            return
++        }
+         if (portTestResult !== 0 && portTestResult !== -1 && streamSegueErrorDialog.text) {
+             streamSegueErrorDialog.text += "\n\n" + qsTr("This PC's Internet connection is blocking Moonlight. Streaming over the Internet may not work while connected to this network.")
+         }
+diff --git a/app/gui/main.qml b/app/gui/main.qml
+index 84e7d9d..b8e6fa5 100644
+--- a/app/gui/main.qml
++++ b/app/gui/main.qml
+@@ -36,7 +36,10 @@ ApplicationWindow {
+ 
+     Component.onCompleted: {
+         // Show the window according to the user's preferences
+-        if (SystemProperties.hasDesktopEnvironment) {
++        if (wyseController) {
++            // ScreenBridge owns the status UI and places only the SDL stream window.
++            window.hide()
++        } else if (SystemProperties.hasDesktopEnvironment) {
+             if (StreamingPreferences.uiDisplayMode == StreamingPreferences.UI_MAXIMIZED) {
+                 window.showMaximized()
+             }
+diff --git a/app/main.cpp b/app/main.cpp
+index 2b701d7..b45c7c7 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -1034,6 +1034,7 @@ int main(int argc, char *argv[])
+ 
+     if (hasGUI) {
+         engine.rootContext()->setContextProperty("initialView", initialView);
++        engine.rootContext()->setContextProperty("wyseController", qEnvironmentVariableIsSet("WYSE_CONTROLLER"));
+         engine.rootContext()->setContextProperty("runConfigChecks", commandLineParserResult == GlobalCommandLineParser::NormalStartRequested);
+ 
+         // Load the main.qml file
+diff --git a/app/settings/streamingpreferences.cpp b/app/settings/streamingpreferences.cpp
+index 6d143af..1c7837c 100644
+--- a/app/settings/streamingpreferences.cpp
++++ b/app/settings/streamingpreferences.cpp
+@@ -133,7 +133,7 @@ void StreamingPreferences::reload()
+     gameOptimizations = settings.value(SER_GAMEOPTS, true).toBool();
+     playAudioOnHost = settings.value(SER_HOSTAUDIO, false).toBool();
+     multiController = settings.value(SER_MULTICONT, true).toBool();
+-    enableMdns = settings.value(SER_MDNS, true).toBool();
++    enableMdns = !qEnvironmentVariableIsSet("WYSE_CONTROLLER") && settings.value(SER_MDNS, true).toBool();
+     quitAppAfter = settings.value(SER_QUITAPPAFTER, false).toBool();
+     absoluteMouseMode = settings.value(SER_ABSMOUSEMODE, false).toBool();
+     absoluteTouchMode = settings.value(SER_ABSTOUCHMODE, true).toBool();
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 40c1e59..3438054 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -40,6 +40,7 @@
+ #include <QGuiApplication>
+ #include <QCursor>
+ #include <QScreen>
++#include <QStringList>
+ 
+ #if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
+ #include <QQuickOpenGLUtils>
+@@ -1797,6 +1798,59 @@ void Session::exec()
+     int x, y, width, height;
+     getWindowDimensions(x, y, width, height);
+ 
++    const bool outputPinned = qEnvironmentVariableIsSet("WYSE_OUTPUT_RECT");
++    const QStringList outputRect = qEnvironmentVariable("WYSE_OUTPUT_RECT").split(',');
++    SDL_Rect requestedOutput {};
++    auto resolveOutput = [&requestedOutput]() {
++        int selected = -1;
++        for (int index = 0; index < SDL_GetNumVideoDisplays(); ++index) {
++            SDL_Rect bounds {};
++            if (SDL_GetDisplayBounds(index, &bounds) == 0 &&
++                    SDL_RectEquals(&requestedOutput, &bounds)) {
++                // Mirrored outputs share bounds, so there is no unique target.
++                if (selected != -1) {
++                    return -1;
++                }
++                selected = index;
++            }
++        }
++        return selected;
++    };
++
++    auto rejectOutput = [this]() {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Wyse requested output is unavailable");
++        delete m_InputHandler;
++        m_InputHandler = nullptr;
++        if (m_Window != nullptr) {
++            SDL_DestroyWindow(m_Window);
++            m_Window = nullptr;
++        }
++        SDL_QuitSubSystem(SDL_INIT_VIDEO);
++        QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
++    };
++
++    if (outputPinned) {
++        bool validX = false, validY = false, validWidth = false, validHeight = false;
++        if (outputRect.size() == 4) {
++            requestedOutput.x = outputRect[0].toInt(&validX);
++            requestedOutput.y = outputRect[1].toInt(&validY);
++            requestedOutput.w = outputRect[2].toInt(&validWidth);
++            requestedOutput.h = outputRect[3].toInt(&validHeight);
++        }
++        const auto target = resolveOutput();
++        if (!validX || !validY || !validWidth || !validHeight ||
++                requestedOutput.w <= 0 || requestedOutput.h <= 0 || target < 0 ||
++                !m_IsFullScreen || qstrcmp(SDL_GetCurrentVideoDriver(), "x11") != 0) {
++            rejectOutput();
++            return;
++        }
++        x = y = SDL_WINDOWPOS_CENTERED_DISPLAY(target);
++        width = requestedOutput.w;
++        height = requestedOutput.h;
++        // Both independent receivers must stay visible when focus changes.
++        SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
++    }
++
+ #ifdef STEAM_LINK
+     // We need a little delay before creating the window or we will trigger some kind
+     // of graphics driver bug on Steam Link that causes a jagged overlay to appear in
+@@ -1815,6 +1869,9 @@ void Session::exec()
+ 
+     // We always want a resizable window with High DPI enabled
+     Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
++    if (outputPinned) {
++        defaultWindowFlags |= SDL_WINDOW_HIDDEN;
++    }
+ 
+     // If we're starting in windowed mode and the Moonlight GUI is maximized or
+     // minimized, match that with the streaming window.
+@@ -1876,6 +1933,26 @@ void Session::exec()
+         }
+     }
+ 
++    auto staysOnPinnedOutput = [&]() {
++        const auto target = resolveOutput();
++        SDL_Rect actual {};
++        SDL_GetWindowPosition(m_Window, &actual.x, &actual.y);
++        SDL_GetWindowSize(m_Window, &actual.w, &actual.h);
++        return target >= 0 && SDL_GetWindowDisplayIndex(m_Window) == target &&
++                SDL_RectEquals(&actual, &requestedOutput);
++    };
++    if (outputPinned) {
++        if (!staysOnPinnedOutput() || SDL_SetWindowFullscreen(m_Window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0) {
++            rejectOutput();
++            return;
++        }
++        SDL_ShowWindow(m_Window);
++        if (!staysOnPinnedOutput()) {
++            rejectOutput();
++            return;
++        }
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Wyse pinned output ready");
++    }
+     m_InputHandler->setWindow(m_Window);
+ 
+     QSvgRenderer svgIconRenderer(QString(":/res/moonlight.svg"));
+@@ -1901,10 +1978,12 @@ void Session::exec()
+ 
+     // Update the window display mode based on our current monitor
+     // for if/when we enter full-screen mode.
+-    updateOptimalWindowDisplayMode();
++    if (!outputPinned) {
++        updateOptimalWindowDisplayMode();
++    }
+ 
+     // Enter full screen if requested
+-    if (m_IsFullScreen) {
++    if (m_IsFullScreen && !outputPinned) {
+         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+     }
+ 
+@@ -1915,7 +1994,7 @@ void Session::exec()
+     // We still capture in windowed absolute mode because it doesn't
+     // constrain the motion of the cursor. This allows the user to
+     // easily reposition or resize the window.
+-    if (m_IsFullScreen || m_Preferences->absoluteMouseMode) {
++    if (!outputPinned && (m_IsFullScreen || m_Preferences->absoluteMouseMode)) {
+         // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
+         // event where it seems to work consistently on GNOME. For other platforms,
+         // especially where SDL may call SDL_RecreateWindow(), we must only capture
+@@ -1995,6 +2074,11 @@ void Session::exec()
+             continue;
+         }
+ #endif
++        if (outputPinned && (event.type == SDL_DISPLAYEVENT || event.type == SDL_WINDOWEVENT) && !staysOnPinnedOutput()) {
++            SDL_HideWindow(m_Window);
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "Wyse stream stopped after losing its output");
++            goto DispatchDeferredCleanup;
++        }
+         switch (event.type) {
+         case SDL_QUIT:
+             SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,

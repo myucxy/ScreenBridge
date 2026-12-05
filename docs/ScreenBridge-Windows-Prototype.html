@@ -1,0 +1,451 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>屏桥 · ScreenBridge</title>
+<link rel="icon" href="data:image/x-icon;base64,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">
+<style>
+:root {
+  color-scheme: dark;
+  font: 14px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --bg: #0a1425; --panel: #101e32; --line: #293d55; --ink: #eef5ff;
+  --muted: #a6b9cf; --mint: #76ead4; --warn: #ffcf9e;
+  background: var(--bg); color: var(--ink);
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-width: 320px; }
+button, input { font: inherit; }
+button { cursor: pointer; min-height: 36px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 8px; color: var(--ink); background: #17283e; }
+button:hover:enabled { background: #20344d; border-color: #45627f; }
+button:disabled { cursor: default; opacity: .48; }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--mint); outline-offset: 3px; }
+button.primary { background: var(--mint); border-color: var(--mint); color: #0a2828; font-weight: 700; }
+button.primary:hover:enabled { background: #a2f4e4; border-color: #a2f4e4; }
+button.quiet { background: transparent; color: var(--muted); }
+button.quiet:hover:enabled { color: var(--ink); }
+h1, h2, p { margin: 0; }
+[hidden] { display: none !important; }
+.muted { color: var(--muted); font-size: 12px; }
+.shell { display: grid; grid-template-columns: 220px minmax(0, 1fr); min-height: 100vh; }
+.sidebar { background: #0c1728; border-right: 1px solid #223349; display: flex; flex-direction: column; padding: 29px 16px 18px; }
+.brand { display: flex; align-items: center; gap: 12px; padding: 0 7px; }
+.brand img { width: 43px; height: 43px; }
+.brand strong { display: block; font-size: 20px; }
+.brand span { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+nav { margin-top: 44px; }
+.nav-heading { display: flex; align-items: center; justify-content: space-between; color: var(--muted); margin: 0 6px 12px; font-weight: 600; }
+.devices { display: grid; gap: 7px; }
+.device { width: 100%; min-height: 59px; display: grid; grid-template-columns: minmax(0, 1fr) 9px; align-items: center; gap: 8px; text-align: left; border-color: transparent; background: transparent; padding: 9px 11px; }
+.device[aria-current="true"] { border-color: #315363; background: #142c3b; box-shadow: inset 3px 0 0 var(--mint); }
+.device-name { display: block; font-weight: 650; overflow-wrap: anywhere; }
+.device-address { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #7990a8; flex: 0 0 auto; }
+.dot.live { background: var(--mint); box-shadow: 0 0 0 3px #76ead41a; }
+.dot.busy { background: #8bbbff; }
+.add { width: 100%; margin-top: 14px; }
+.side-bottom { margin-top: auto; padding-top: 28px; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.side-bottom button { min-height: 30px; padding: 4px 7px; font-size: 12px; }
+main { padding: 31px clamp(19px, 3vw, 56px) 35px; width: 100%; max-width: 1560px; margin: 0 auto; }
+.receiver { min-height: 142px; padding: 23px 26px; display: flex; align-items: center; justify-content: space-between; gap: 12px; border: 1px solid #2a425b; border-radius: 15px; background: radial-gradient(ellipse at 90% 0%, #224958 0%, #152941 53%, #132136 94%); }
+h1 { font-size: clamp(25px, 2.5vw, 36px); line-height: 1.16; font-weight: 680; overflow-wrap: anywhere; }
+.receiver-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 15px; margin-top: 13px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.badge { display: inline-flex; align-items: center; gap: 7px; min-height: 25px; padding: 3px 8px; border-radius: 6px; color: #c8d8eb; background: #23354b; font-size: 12px; white-space: nowrap; }
+.badge.live { color: #a0f1dc; background: #16403f; }
+.badge.busy { color: #c5deff; background: #29476b; }
+.receiver button { background: #192f45; flex: 0 0 auto; }
+.layout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(245px, 30%); align-items: start; gap: 19px; margin-top: 21px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 13px; }
+.section-heading { min-height: 62px; display: flex; align-items: center; justify-content: space-between; padding: 12px 17px; gap: 7px; }
+h2 { font-size: 17px; font-weight: 680; }
+.display-head, .display-row { display: grid; grid-template-columns: 16px minmax(75px, 1.05fr) minmax(91px, 1.1fr) minmax(66px, .75fr) 57px; align-items: center; gap: 9px; padding-inline: 14px; }
+.display-head { min-height: 33px; background: #142237; border-block: 1px solid #25384f; color: var(--muted); font-size: 12px; }
+.display-row { min-height: 77px; }
+.display-entry + .display-entry { border-top: 1px solid var(--line); }
+.display-entry:last-child { border-radius: 0 0 12px 12px; }
+.display-entry.selected { background: #14283a; }
+.display-entry:hover { background: #172b40; }
+input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--mint); cursor: pointer; }
+.screen-id { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.monitor { flex: 0 0 auto; position: relative; display: grid; place-items: center; width: 31px; height: 22px; margin-bottom: 4px; border: 1.5px solid #7592b1; border-radius: 4px; background: #1d3049; color: #d5e4f6; font-size: 12px; font-weight: 700; }
+.monitor::after { content: ""; position: absolute; bottom: -5px; left: 25%; right: 25%; height: 2px; background: currentColor; opacity: .78; border-radius: 3px; }
+.selected .monitor { border-color: var(--mint); background: #1b4148; color: var(--mint); }
+.mode strong, .mode small { display: block; font-variant-numeric: tabular-nums; }
+.mode strong { font-size: 13px; font-weight: 650; }
+.mode small { margin-top: 4px; color: var(--muted); font-size: 11px; }
+.mode .compatible { color: var(--warn); }
+.detail-button { justify-self: end; min-height: 29px; padding: 4px 7px; font-size: 12px; }
+.details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 13px 10px; margin: 0 14px 14px 39px; padding: 13px; border-radius: 8px; background: #0d1a2c; border: 1px solid #2a4058; }
+.details dt { color: var(--muted); font-size: 12px; }
+.details dd { margin: 4px 0 0; font-size: 13px; }
+.detail-note { grid-column: 1 / -1; }
+.detail-note dd { color: var(--warn); font-size: 12px; line-height: 1.55; }
+.plan { background: linear-gradient(150deg, #1a2d45, #101e32 69%); padding: 17px; }
+.plan-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 7px; }
+.dirty { color: var(--warn); }
+.plan-content { padding: 17px 0; border-bottom: 1px solid var(--line); }
+.plan-content p { font-size: 15px; font-weight: 650; }
+.tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+.tag { background: #1b3d46; color: #a4f2e3; padding: 5px 8px; border-radius: 6px; font-size: 12px; }
+.tag.missing { background: #293649; color: #c7d5e4; }
+.options { padding: 3px 0; }
+.option { display: grid; grid-template-columns: minmax(0, 1fr) 36px; align-items: center; gap: 9px; min-height: 50px; font-size: 13px; cursor: pointer; }
+.option + .option { border-top: 1px solid var(--line); }
+input.switch { appearance: none; position: relative; width: 36px; height: 20px; background: #2a3d56; border: 1px solid #516983; border-radius: 20px; }
+.switch::before { content: ""; position: absolute; inset: 3px auto auto 3px; width: 12px; height: 12px; border-radius: 50%; background: #b8ccdf; }
+.switch:checked { background: #237365; border-color: #55b5a2; }
+.switch:checked::before { background: #e0fff7; transform: translateX(16px); }
+.plan-note { font-size: 12px; color: var(--muted); line-height: 1.5; margin-bottom: 10px; }
+.plan-actions { display: grid; gap: 7px; margin-top: 8px; }
+.plan-actions button { min-height: 39px; }
+.progress { color: #c5deff; font-size: 12px; margin-top: 9px; }
+.progress progress { display: block; width: 100%; height: 5px; margin-top: 8px; accent-color: var(--mint); }
+.notice, .form-error { color: var(--warn); font-size: 13px; margin-top: 12px; line-height: 1.5; }
+.toast { position: fixed; z-index: 2; inset: auto 22px 22px auto; max-width: calc(100% - 44px); padding: 11px 15px; border: 1px solid #457268; border-radius: 9px; background: #16372f; color: #c9fff0; box-shadow: 0 8px 22px #0005; }
+dialog { width: min(450px, calc(100% - 30px)); max-height: calc(100dvh - 30px); background: #132338; color: var(--ink); border: 1px solid #3c5971; border-radius: 14px; box-shadow: 0 20px 70px #0009; padding: 22px; }
+dialog::backdrop { background: #070d19c9; }
+dialog h2 { font-size: 20px; margin-bottom: 8px; }
+dialog p { color: var(--muted); font-size: 13px; line-height: 1.55; }
+dialog label.field { display: grid; gap: 6px; margin-top: 15px; }
+dialog input:not([type="checkbox"]) { min-height: 38px; width: 100%; background: #0c182a; border: 1px solid #48617a; border-radius: 7px; color: var(--ink); padding: 7px 10px; }
+.fingerprint { display: block; margin: 10px 0; overflow-wrap: anywhere; padding: 9px; background: #0c182a; border-radius: 6px; }
+.check { display: flex; gap: 8px; align-items: center; font-size: 13px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+@media (max-width: 1080px) {
+  .shell { grid-template-columns: 188px minmax(0, 1fr); }
+  .layout { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 670px) {
+  .shell { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { padding: 16px; border-right: 0; border-bottom: 1px solid var(--line); }
+  nav { margin-top: 16px; }
+  .devices { grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); }
+  .side-bottom { padding-top: 10px; }
+  main { padding: 15px 11px 25px; }
+  .receiver { min-height: 115px; padding: 14px; }
+  .receiver-meta { gap: 6px 8px; }
+  .display-head, .display-row { padding-inline: 8px; gap: 6px; grid-template-columns: 16px minmax(54px, 1fr) minmax(66px, 1fr) minmax(53px, 1fr) 53px; }
+  .screen-id { gap: 4px; font-size: 12px; }
+  .display-row .badge { white-space: normal; gap: 4px; padding-inline: 5px; }
+  .monitor { width: 23px; }
+  .details { margin-left: 8px; }
+}
+@media (forced-colors: active) { .switch:checked { border-width: 2px; } .switch::before, .dot { background: CanvasText; } }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><img src="data:image/x-icon;base64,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" alt=""><div><strong id="brand-name">屏桥</strong><span id="brand-subtitle">ScreenBridge</span></div></div>
+    <nav id="navigation" aria-labelledby="nav-label"></nav>
+    <div class="side-bottom"><p id="demo-label" class="muted"></p><button type="button" class="quiet" id="language"></button></div>
+  </aside>
+  <main id="workspace"></main>
+</div>
+<div id="toast" class="toast" role="status" hidden></div>
+<dialog id="add-dialog" aria-labelledby="dialog-title"></dialog>
+<script>
+"use strict";
+const copy = {
+  demo: ["交互原型 · 模拟数据", "Prototype · sample data"], nav: ["接收端", "Receivers"], add: ["添加接收端", "Add receiver"],
+  online: ["在线", "Online"], offline: ["离线", "Offline"], refresh: ["刷新", "Refresh"], refreshed: ["显示器列表已刷新", "Display list refreshed"],
+  count: ["已接入 {n} 块显示器", "Displays attached: {n}"], screen: ["显示器 {n}", "Display {n}"], display: ["显示器", "Display"], screens: ["显示器", "Displays"],
+  actual: ["实际输出", "Current output"], status: ["状态", "Status"], ready: ["待连接", "Ready"], missing: ["上次记录", "Last seen"],
+  connected: ["已连接", "Connected"], connecting: ["连接中", "Connecting"], compatible: ["兼容模式", "Compatibility mode"],
+  detail: ["详情", "Details"], closeDetail: ["收起", "Hide"], native: ["EDID 原生分辨率", "EDID native resolution"],
+  virtual: ["Windows 虚拟屏", "Windows virtual display"], stream: ["串流模式", "Stream mode"], inactive: ["未启用", "Inactive"],
+  compatibleNote: ["当前接口启用了兼容模式。连接时，Windows 虚拟屏和串流使用实际输出尺寸。", "This port is using a compatibility mode. The virtual display and stream use the current output size."],
+  plan: ["默认方案", "Default plan"], saved: ["已保存", "Saved"], dirty: ["有未保存更改", "Unsaved changes"], noPlan: ["未保存", "Not saved"],
+  selected: ["已选 {n} 块显示器", "Selected displays: {n}"], choose: ["勾选需要扩展的显示器。", "Select the displays you want to extend to."],
+  auto: ["登录 Windows 后自动连接", "Connect at Windows sign-in"], power: ["跟随 Windows 熄屏和唤醒", "Follow Windows display power"],
+  autoPending: ["手动连接一次后启用登录自动连接。", "Connect once to enable sign-in reconnection."],
+  save: ["保存为默认", "Save as default"], saveConnect: ["保存并连接", "Save and connect"], saveApply: ["保存并应用", "Save and apply"],
+  apply: ["应用方案", "Apply plan"], connect: ["连接 {n} 块显示器", "Connect {n} displays"], connectOne: ["连接 1 块显示器", "Connect 1 display"],
+  connectPlain: ["连接", "Connect"], disconnect: ["断开", "Disconnect"], cancelConnect: ["取消连接", "Cancel connection"], savedToast: ["已保存默认方案", "Default plan saved"],
+  disconnected: ["已断开，默认方案已保留", "Disconnected. Default plan kept."], cancelled: ["已取消本次连接", "Connection cancelled"],
+  previewConnected: ["模拟连接完成", "Simulated connection complete"], offlineHint: ["接收端离线，显示上次读取的屏幕信息。", "Receiver offline. Last known displays are shown."],
+  prep: ["正在准备 Windows 扩展屏", "Preparing Windows displays"], launch: ["正在启动串流", "Starting streams"], frame: ["正在等待接收端画面", "Waiting for the first frame"],
+  dialogHint: ["输入接收端等待页上的 IPv4 地址。试填 192.168.9.20 查看配对流程。", "Enter the receiver’s IPv4 address. Try 192.168.9.20 to preview pairing."],
+  ip: ["接收端 IP 地址", "Receiver IP address"], cancel: ["取消", "Cancel"], checkIp: ["继续", "Continue"], invalid: ["请输入有效的 IPv4 地址。", "Enter a valid IPv4 address."],
+  unreachable: ["未找到演示接收端。请试用 192.168.9.20。", "No demo receiver found. Try 192.168.9.20."], pair: ["配对接收端", "Pair receiver"],
+  pairHint: ["核对完整指纹。此原型的演示配对码为 482631。", "Check the full fingerprint. The demo pairing code is 482631."],
+  match: ["完整指纹与等待页一致", "The full fingerprint matches the receiver screen"], pin: ["配对码", "Pairing code"],
+  badPin: ["核对指纹后输入演示配对码 482631。", "Confirm the fingerprint and enter the demo code 482631."],
+  nameOffice: ["书房接收端", "Study receiver"], nameLiving: ["客厅接收端", "Living room receiver"], nameNew: ["新接收端", "New receiver"],
+  added: ["已添加接收端，选择要扩展的显示器", "Receiver added. Select displays to extend."],
+  storage: ["浏览器无法持久保存演示方案，本次打开期间仍可使用。", "Browser storage is unavailable. Changes will last for this session."],
+};
+const office = { id: "study", name: "nameOffice", ip: "192.168.9.18", online: true, screens: [
+  { id: "dp3", number: 1, port: "DP3", output: "1920 × 1080", native: "1920 × 1080" },
+  { id: "dp1", number: 2, port: "DP1", output: "1280 × 800", native: "1366 × 768" },
+] };
+const living = { id: "living", name: "nameLiving", ip: "192.168.9.19", online: false, screens: [
+  { id: "dp2", number: 1, port: "DP2", output: "2560 × 1440", native: "2560 × 1440" },
+] };
+const storageKey = "screenbridge-prototype-v1";
+const initial = { language: "zh", selected: "study", extras: [], plans: {
+  study: { saved: ["dp1"], auto: false, power: true, resume: false },
+  living: { saved: ["dp2"], auto: false, power: true, resume: false },
+} };
+function load() {
+  try {
+    const stored = JSON.parse(localStorage.getItem(storageKey));
+    if (stored?.plans?.study && Array.isArray(stored.extras)) return stored;
+  } catch { /* A session can run without browser storage. */ }
+  return structuredClone(initial);
+}
+const prefs = load();
+const devices = [office, living, ...prefs.extras];
+const drafts = new Map();
+const sessions = new Map();
+const pending = new Map();
+const expanded = new Set();
+const nav = document.querySelector("#navigation");
+const workspace = document.querySelector("#workspace");
+const dialog = document.querySelector("#add-dialog");
+const toast = document.querySelector("#toast");
+const language = document.querySelector("#language");
+let toastTimer;
+const t = (key, n = "") => copy[key][prefs.language === "en" ? 1 : 0].replace("{n}", n);
+const current = () => devices.find(device => device.id === prefs.selected) ?? office;
+const planFor = (device) => prefs.plans[device.id];
+const working = (device) => drafts.get(device.id) ?? planFor(device).saved ?? [];
+const same = (a, b) => a.length === b.length && a.every(id => b.includes(id));
+function notify(message) {
+  toast.textContent = t(message);
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 3200);
+}
+function store(message) {
+  try {
+    localStorage.setItem(storageKey, JSON.stringify(prefs));
+    if (message) notify(message);
+  } catch { notify("storage"); }
+}
+function badge(key, style = "") {
+  return `<span class="badge ${style}"><i class="dot ${style}" aria-hidden="true"></i>${t(key)}</span>`;
+}
+function renderNavigation(device) {
+  nav.innerHTML = `<div class="nav-heading"><span id="nav-label">${t("nav")}</span><span class="muted">${devices.length}</span></div>
+    <div class="devices">${devices.map(item => {
+      const state = pending.has(item.id) ? "connecting" : sessions.get(item.id)?.length ? "connected" : item.online ? "online" : "offline";
+      const dot = state === "connecting" ? "busy" : item.online ? "live" : "";
+      return `<button type="button" class="device" id="nav-${item.id}" data-device="${item.id}" aria-current="${device.id === item.id}" aria-label="${t(item.name)}, ${item.ip}, ${t(state)}" title="${t(state)}"><span><span class="device-name">${t(item.name)}</span><span class="device-address">${item.ip}${state === "connected" ? ` · ${t(state)}` : ""}</span></span><i class="dot ${dot}" aria-hidden="true"></i></button>`;
+    }).join("")}</div><button type="button" class="add" id="add-device">＋ ${t("add")}</button>`;
+}
+function renderDisplay(device, screen, picks, live, run) {
+  const { id, number, port, output, native } = screen;
+  const open = expanded.has(`${device.id}:${id}`);
+  const active = live.includes(id);
+  const preparing = run?.targets.includes(id) && !active;
+  const compatible = output !== native;
+  const status = !device.online ? "missing" : active ? "connected" : preparing ? "connecting" : "ready";
+  return `<div class="display-entry ${picks.includes(id) ? "selected" : ""}"><div class="display-row">
+    <input type="checkbox" id="pick-${id}" data-pick="${id}" ${picks.includes(id) ? "checked" : ""} ${run ? "disabled" : ""} aria-label="${t("screen", number)}, ${port}">
+    <label class="screen-id" for="pick-${id}"><span class="monitor" aria-hidden="true">${number}</span><span>${port}</span></label>
+    <span class="mode"><strong>${output}</strong><small class="${compatible ? "compatible" : ""}">60 Hz${compatible ? ` · ${t("compatible")}` : ""}</small></span>
+    <span>${badge(status, active ? "live" : preparing ? "busy" : "")}</span>
+    <button type="button" class="quiet detail-button" id="detail-button-${id}" data-detail="${id}" aria-controls="details-${id}" aria-expanded="${open}" aria-label="${t(open ? "closeDetail" : "detail")} · ${t("screen", number)}">${t(open ? "closeDetail" : "detail")}</button>
+  </div>
+  <dl class="details" id="details-${id}" ${open ? "" : "hidden"}>
+    <div><dt>${t("native")}</dt><dd>${native}</dd></div><div><dt>${t("actual")}</dt><dd>${output} · 60 Hz</dd></div>
+    <div><dt>${t("virtual")}</dt><dd>${active ? `${output} · 60 Hz` : t("inactive")}</dd></div>
+    <div><dt>${t("stream")}</dt><dd>${active ? `${output} · 60 Hz` : t("inactive")}</dd></div>
+    ${compatible ? `<div class="detail-note"><dt>${t("compatible")}</dt><dd>${t("compatibleNote")}</dd></div>` : ""}
+  </dl></div>`;
+}
+function render() {
+  const focused = document.activeElement?.id;
+  const english = prefs.language === "en";
+  const device = current();
+  const plan = planFor(device);
+  const picks = working(device);
+  const live = sessions.get(device.id) ?? [];
+  const run = pending.get(device.id);
+  const dirty = drafts.has(device.id) && (plan.saved === null || !same(picks, plan.saved));
+  const targets = device.online ? device.screens.map(screen => screen.id).filter(id => picks.includes(id)) : [];
+  const action = getAction(run, dirty, live, targets);
+  document.documentElement.lang = english ? "en" : "zh-CN";
+  document.querySelector("#brand-name").textContent = english ? "ScreenBridge" : "屏桥";
+  document.querySelector("#brand-subtitle").textContent = english ? "LAN displays" : "ScreenBridge";
+  document.querySelector("#demo-label").textContent = t("demo");
+  language.textContent = english ? "简体中文" : "English";
+  language.lang = english ? "zh-CN" : "en";
+  renderNavigation(device);
+  workspace.innerHTML = `<header class="receiver"><div><h1>${t(device.name)}</h1><div class="receiver-meta">${badge(device.online ? "online" : "offline", device.online ? "live" : "")}<span>${device.ip}</span>${device.online ? `<span>${t("count", device.screens.length)}</span>` : ""}</div></div><button type="button" class="quiet" id="refresh">${t("refresh")}</button></header>
+    ${device.online ? "" : `<p class="notice">${t("offlineHint")}</p>`}
+    <div class="layout">
+      <section class="card" aria-labelledby="display-heading">
+        <div class="section-heading"><h2 id="display-heading">${t("screens")}</h2></div>
+        <div class="display-head" aria-hidden="true"><span></span><span>${t("display")}</span><span>${t("actual")}</span><span>${t("status")}</span><span></span></div>
+        ${device.screens.map(screen => renderDisplay(device, screen, picks, live, run)).join("")}
+      </section>
+      <section class="card plan" aria-labelledby="plan-heading">
+        <div class="plan-top"><h2 id="plan-heading">${t("plan")}</h2><span class="muted ${dirty ? "dirty" : ""}">${t(dirty ? "dirty" : plan.saved === null ? "noPlan" : "saved")}</span></div>
+        <div class="plan-content"><p>${t("selected", picks.length)}</p><div class="tags">${picks.length ? device.screens.filter(screen => picks.includes(screen.id)).map(screen => `<span class="tag ${device.online ? "" : "missing"}">${t("screen", screen.number)} · ${screen.port}</span>`).join("") : `<span class="muted">${t("choose")}</span>`}</div></div>
+        <div class="options">${["auto", "power"].map(option => `<label class="option" for="${option}"><span>${t(option)}</span><input class="switch" id="${option}" type="checkbox" role="switch" ${plan[option] ? "checked" : ""}></label>`).join("")}</div>
+        ${plan.auto && !plan.resume ? `<p class="plan-note">${t("autoPending")}</p>` : ""}
+        ${run ? `<div class="progress" role="status">${t(run.stage)}<progress max="3" value="${run.step}" aria-label="${t(run.stage)}"></progress></div>` : ""}
+        <div class="plan-actions"><button type="button" id="main-action" class="primary" ${!targets.length && !live.length && !run ? "disabled" : ""}>${t(action, targets.length)}</button>
+        ${dirty && !run ? `<button type="button" id="save" class="quiet">${t("save")}</button>` : ""}
+        ${live.length && action !== "disconnect" ? `<button type="button" id="disconnect" class="quiet">${t("disconnect")}</button>` : ""}</div>
+      </section>
+    </div>`;
+  if (focused) document.getElementById(focused)?.focus({ preventScroll: true });
+  wire(device, picks, targets, action, dirty);
+}
+function getAction(run, dirty, live, targets) {
+  if (run) return "cancelConnect";
+  if (live.length && same(live, targets) && !dirty) return "disconnect";
+  if (dirty && (live.length || targets.length)) return live.length ? "saveApply" : "saveConnect";
+  if (live.length) return "apply";
+  if (targets.length === 1) return "connectOne";
+  return targets.length ? "connect" : "connectPlain";
+}
+function wire(device, picks, targets, action, dirty) {
+  nav.querySelectorAll("[data-device]").forEach(button => button.addEventListener("click", () => selectDevice(button.dataset.device)));
+  nav.querySelector("#add-device").addEventListener("click", openAdd);
+  document.querySelector("#refresh").addEventListener("click", () => notify(device.online ? "refreshed" : "offlineHint"));
+  workspace.querySelectorAll("[data-pick]").forEach(input => input.addEventListener("change", () => {
+    const id = input.dataset.pick;
+    drafts.set(device.id, input.checked ? [...picks, id] : picks.filter(pick => pick !== id));
+    render();
+  }));
+  workspace.querySelectorAll("[data-detail]").forEach(button => button.addEventListener("click", () => {
+    const id = `${device.id}:${button.dataset.detail}`;
+    if (expanded.has(id)) expanded.delete(id); else expanded.add(id);
+    render();
+  }));
+  for (const option of ["auto", "power"]) document.getElementById(option).addEventListener("change", event => {
+    planFor(device)[option] = event.target.checked;
+    store();
+    render();
+  });
+  document.querySelector("#save")?.addEventListener("click", () => {
+    save(device);
+    render();
+    (document.querySelector("#main-action:not(:disabled)") ?? document.querySelector("#refresh")).focus();
+  });
+  document.querySelector("#disconnect")?.addEventListener("click", () => disconnect(device));
+  document.querySelector("#main-action").addEventListener("click", () => {
+    if (action === "cancelConnect") {
+      stopPending(device);
+      render();
+      notify("cancelled");
+      return;
+    }
+    if (action === "disconnect") return disconnect(device);
+    if (dirty) save(device);
+    if (!targets.length) return disconnect(device);
+    connect(device, targets);
+  });
+}
+function selectDevice(id) {
+  prefs.selected = id;
+  store();
+  render();
+}
+function save(device) {
+  planFor(device).saved = [...working(device)];
+  drafts.delete(device.id);
+  store("savedToast");
+}
+function connect(device, targets) {
+  const stages = ["prep", "launch", "frame"];
+  const run = { targets, step: 1, stage: stages[0], timer: null };
+  pending.set(device.id, run);
+  render();
+  run.timer = setInterval(() => {
+    if (run.step === stages.length) {
+      stopPending(device);
+      sessions.set(device.id, targets);
+      planFor(device).resume = true;
+      store("previewConnected");
+    } else {
+      run.stage = stages[run.step];
+      run.step += 1;
+    }
+    render();
+  }, 650);
+}
+function stopPending(device) {
+  const run = pending.get(device.id);
+  if (run) clearInterval(run.timer);
+  pending.delete(device.id);
+}
+function disconnect(device) {
+  const useMainFocus = document.activeElement?.id === "disconnect";
+  stopPending(device);
+  sessions.delete(device.id);
+  planFor(device).resume = false;
+  store("disconnected");
+  render();
+  if (useMainFocus) (document.querySelector("#main-action:not(:disabled)") ?? document.querySelector("#refresh")).focus();
+}
+function openAdd() {
+  dialog.innerHTML = `<form novalidate>
+    <h2 id="dialog-title">${t("add")}</h2><p>${t("dialogHint")}</p>
+    <label class="field" for="receiver-address">${t("ip")}<input id="receiver-address" name="address" placeholder="192.168.9.20" autocomplete="off" autofocus></label>
+    <p class="form-error" role="alert" hidden></p>
+    <div class="dialog-actions"><button type="button" data-close>${t("cancel")}</button><button type="submit" class="primary">${t("checkIp")}</button></div></form>`;
+  dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+  dialog.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault();
+    const ip = event.currentTarget.elements.address.value.trim();
+    if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(ip) || ip.split(".").some(part => Number(part) > 255 || String(Number(part)) !== part)) return formError("invalid");
+    const known = devices.find(device => device.ip === ip);
+    if (known) {
+      dialog.close();
+      selectDevice(known.id);
+      document.getElementById(`nav-${known.id}`).focus();
+      return;
+    }
+    if (ip !== "192.168.9.20") return formError("unreachable");
+    openPair(ip);
+  });
+  dialog.showModal();
+}
+function openPair(ip) {
+  dialog.innerHTML = `<form novalidate>
+    <h2 id="dialog-title">${t("pair")} · ${ip}</h2><p>${t("pairHint")}</p>
+    <code class="fingerprint">B8:91:40:72:AB:27:03:DE:88:1F:70:5C:47:E1:80:9D:AE:78:DA:23:11:A4:92:CF:07:73:21:DF:53:9A:19:0C</code>
+    <label class="check"><input type="checkbox" name="match" autofocus>${t("match")}</label>
+    <label class="field" for="pairing-pin">${t("pin")}<input id="pairing-pin" name="pin" inputmode="numeric" maxlength="6" autocomplete="off"></label>
+    <p class="form-error" role="alert" hidden></p>
+    <div class="dialog-actions"><button type="button" data-close>${t("cancel")}</button><button type="submit" class="primary">${t("pair")}</button></div></form>`;
+  dialog.querySelector("[data-close]").addEventListener("click", () => dialog.close());
+  dialog.querySelector("[name=match]").focus();
+  dialog.querySelector("form").addEventListener("submit", event => {
+    event.preventDefault();
+    const { match, pin } = event.currentTarget.elements;
+    if (!match.checked || pin.value.trim() !== "482631") return formError("badPin");
+    const device = { id: "new-receiver", name: "nameNew", ip, online: true, screens: [
+      { id: "dp1", number: 1, port: "DP1", output: "1920 × 1080", native: "1920 × 1080" },
+    ] };
+    devices.push(device);
+    prefs.extras.push(device);
+    prefs.plans[device.id] = { saved: null, auto: false, power: true, resume: false };
+    dialog.close();
+    selectDevice(device.id);
+    document.getElementById(`nav-${device.id}`).focus();
+    notify("added");
+  });
+}
+function formError(message) {
+  const error = dialog.querySelector(".form-error");
+  error.textContent = t(message);
+  error.hidden = false;
+}
+dialog.addEventListener("close", () => {
+  if (document.activeElement === document.body) document.getElementById("add-device").focus();
+});
+language.addEventListener("click", () => {
+  prefs.language = prefs.language === "en" ? "zh" : "en";
+  store();
+  render();
+});
+render();
+</script>
+</body>
+</html>

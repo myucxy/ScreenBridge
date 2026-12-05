@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ScreenBridge Receiver (Xorg)
+Name[zh_CN]=屏桥接收端（Xorg）
+Comment=Open the dedicated fullscreen receiver session
+TryExec=/usr/bin/wyse-receiver-session
+Exec=/usr/bin/wyse-receiver-session
+DesktopNames=WyseReceiver

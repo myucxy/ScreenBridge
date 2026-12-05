@@ -1,0 +1,1137 @@
+using System.Diagnostics;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using static ScreenBridge.UiLanguage;
+
+namespace ScreenBridge;
+
+static class Program
+{
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if(args.Length==2&&args[0] is DriverSetup.InstallSwitch or DriverSetup.NetworkSwitch)
+            return DriverSetup.InstallElevated(args[1],args[0]==DriverSetup.InstallSwitch);
+        if(args.Length>=2&&args[0]==VirtualDisplaySetup.Switch)
+        {
+            if(!int.TryParse(args[1],out var count)||args.Length>34)return 87;
+            var modes=new List<Mode>();
+            foreach(var argument in args.Skip(2))
+            {
+                if(!VirtualDisplaySetup.TryParseMode(argument,out var mode))return 87;
+                modes.Add(mode);
+            }
+            return VirtualDisplaySetup.Configure(count,modes);
+        }
+        if(args.Length>1&&args[0]==DriverSetup.OutputNetworkSwitch)
+        {
+            foreach(var capture in args.Skip(1))
+            {
+                var result=DriverSetup.InstallElevated(capture,installDriver:false);
+                if(result!=0)return result;
+            }
+            return 0;
+        }
+        ApplicationConfiguration.Initialize();
+        using var activate=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ScreenBridge-Activate");
+        using var instance=new Mutex(true,@"Local\ScreenBridge",out var firstInstance);
+        if(!firstInstance)
+        {
+            activate.Set();
+            return 0;
+        }
+        var dataFolder=DefaultDataFolder();
+        MigrateLegacySettings(dataFolder);
+        Application.Run(new MainWindow(dataFolder,args.Contains(LaunchAtSignIn.Switch),activate));
+        return 0;
+    }
+
+    internal static string DefaultDataFolder() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge");
+
+    internal static void MigrateLegacySettings(string targetFolder)
+    {
+        var legacy=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"WyseHost");
+        if(!Directory.Exists(legacy)||Directory.Exists(Path.Combine(targetFolder,"receivers"))||File.Exists(Path.Combine(targetFolder,"device.json")))
+            return;
+        try
+        {
+            Directory.CreateDirectory(targetFolder);
+            foreach(var file in Directory.EnumerateFiles(legacy))
+            {
+                var name=Path.GetFileName(file);
+                if(name.EndsWith(".exe",StringComparison.OrdinalIgnoreCase))continue;
+                var destination=Path.Combine(targetFolder,name);
+                if(!File.Exists(destination))File.Copy(file,destination);
+            }
+            foreach(var dir in Directory.EnumerateDirectories(legacy))
+            {
+                var name=Path.GetFileName(dir);
+                var destination=Path.Combine(targetFolder,name);
+                if(Directory.Exists(destination))continue;
+                CopyDirectory(dir,destination);
+            }
+        }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+    }
+
+    static void CopyDirectory(string source,string destination)
+    {
+        Directory.CreateDirectory(destination);
+        foreach(var file in Directory.EnumerateFiles(source,"*",SearchOption.AllDirectories))
+        {
+            var dest=Path.Combine(destination,Path.GetRelativePath(source,file));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+            File.Copy(file,dest,overwrite:false);
+        }
+    }
+}
+
+sealed partial class MainWindow : Form
+{
+    static readonly Icon BrandIcon=ReadBrandIcon();
+
+    readonly ComboBox _layoutMode=new(){Width=280,DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly ComboBox _profiles=new(){Width=440,DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly CheckBox _experimental=new(){AutoSize=true};
+    readonly Label _status=new(){Width=490,Height=100}, _dpi=new(){Width=490,Height=43};
+    readonly Label _hostStatus=new(){Width=580,AutoSize=true,MaximumSize=new Size(580,0),Margin=new Padding(3,3,3,10)};
+    readonly Label _actionStatus=new(){Width=490,AutoSize=true,MaximumSize=new Size(490,0),ForeColor=Color.DarkRed};
+    readonly ComboBox _idleTimeout=new(){Width=120,DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly Label _idleLabel=new(){AutoSize=true,Margin=new Padding(0,8,8,0)};
+    static readonly int[] IdleOptions=[60,120,300,600,0];
+    bool _loadingIdle;
+    readonly NotifyIcon _tray=new(){Icon=BrandIcon,Visible=true};
+    readonly System.Windows.Forms.Timer _timer=new(){Interval=2000};
+    readonly List<Action> _translate=[];
+    readonly List<Button> _actionButtons=[];
+    readonly StreamRecovery _recovery=new();
+    readonly ManagedCapture _capture;
+    readonly DisplayReservations _reservations=new();
+    readonly Dictionary<string,MultiDisplay> _outputControllers=new(StringComparer.Ordinal);
+    readonly Dictionary<string,BoxClient> _pairedReceivers=new(StringComparer.Ordinal);
+    readonly MultiDisplay _unselected;
+    MultiDisplay _multi=>_client is not null&&_outputControllers.TryGetValue(_client.Address.ToString(),out var controller)?controller:_unselected;
+    RegisteredWaitHandle? _activateRegistration;
+    ContextMenuStrip? _trayMenu;
+    Image? _brandImage;
+    Font? _baseFont;
+    Font? _titleFont;
+    bool _wasAsleep;
+    bool _cleanedUp;
+
+    readonly DisplayGrid _outputList=new(){Width=580,Height=156,AllowUserToAddRows=false,AllowUserToDeleteRows=false,
+        AllowUserToResizeRows=false,RowHeadersVisible=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect,
+        BackgroundColor=Color.White,BorderStyle=BorderStyle.FixedSingle,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill};
+
+    readonly CheckBox _signIn=new PlanSwitch(), _followPower=new PlanSwitch();
+    readonly ReceiverPreferenceStore _preferences;
+    readonly WindowsPower _windowsPower=new();
+    readonly SemaphoreSlim _powerSync=new(1,1);
+    readonly HashSet<string> _resumePending=new(StringComparer.Ordinal);
+    readonly HashSet<string> _unverifiedPlans=new(StringComparer.Ordinal);
+    readonly Dictionary<string,(bool Asleep,long Sent)> _powerSent=new(StringComparer.Ordinal);
+    readonly Dictionary<string,long> _resumeRetry=new(StringComparer.Ordinal);
+    readonly bool _launchHidden;
+    bool _renderingOutputs;
+    bool _outputCapability;
+
+    Label? _legacyProfileLabel;
+    readonly SetupPayload _setup;
+    Func<string>? _statusMessage;
+    Func<string>? _actionMessage;
+    HostComponents.Readiness? _readiness;
+    BoxClient? _client; BoxStatus? _box; WindowsDisplay.Target? _screen; Profile[] _choices=[];
+    bool _busy;
+    bool _waitingForAction;
+    bool _desiredConnection;
+    Profile? _desiredProfile;
+    string? _desiredLayout;
+    int _desiredVideoPort;
+    string? _legacyDisplay;
+    readonly string _settingsFolder;
+    readonly string _path;
+    readonly string _languagePath;
+    public MainWindow():this(Program.DefaultDataFolder()){}
+
+    internal MainWindow(string settingsFolder,bool signInLaunch=false,EventWaitHandle? activateSignal=null)
+    {
+        _settingsFolder=settingsFolder;
+        _preferences=new ReceiverPreferenceStore(settingsFolder);
+        _launchHidden=signInLaunch;
+        Icon=BrandIcon;
+        _capture=new ManagedCapture(settingsFolder);
+        _setup=new SetupPayload(settingsFolder);
+        _unselected=new MultiDisplay(settingsFolder,_setup,_reservations);
+        _path=Path.Combine(settingsFolder,"device.json");
+        _languagePath=Path.Combine(settingsFolder,"language.txt");
+        try { var saved=File.ReadAllText(_languagePath).Trim(); if(saved is "zh-CN" or "en") Current=saved; }
+        catch(IOException){}catch(UnauthorizedAccessException){}
+        BuildDashboard();
+        if(_launchHidden){Opacity=0;ShowInTaskbar=false;}
+        void Open(){if(IsDisposed)return;Opacity=1;ShowInTaskbar=true;Show();WindowState=FormWindowState.Normal;Activate();}
+        if(activateSignal is not null)
+        {
+            _activateRegistration=ThreadPool.RegisterWaitForSingleObject(activateSignal,(_, _)=>{
+                if(IsHandleCreated&&!IsDisposed)try{BeginInvoke(new Action(Open));}catch(ObjectDisposedException){}
+            },null,-1,executeOnlyOnce:false);
+        }
+        _tray.DoubleClick+=(_,_)=>Open();_trayMenu=new ContextMenuStrip();var open=_trayMenu.Items.Add("",null,(_,_)=>Open());
+        var trayConnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(!_userBusy)await Act(ConnectFromTray,userAction:true);});
+        var trayDisconnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(_connectCancellation is { } run)run.Cancel();else if(!_userBusy)await Act(Pause,userAction:true);});
+        var prepare=_trayMenu.Items.Add("",null,async (_,_)=>{Open();await Act(()=>PrepareWindows(SelectedLayout,installDriver:true),userAction:true);});
+        var exit=_trayMenu.Items.Add("",null,(_,_)=>{_tray.Visible=false;Application.Exit();});_tray.ContextMenuStrip=_trayMenu;
+        _translate.Add(()=>{Text=_tray.Text=UiLanguage.Text("屏桥 · ScreenBridge","ScreenBridge");open.Text=UiLanguage.Text("打开","Open");trayConnect.Text=UiLanguage.Text("连接默认方案","Connect default plan");trayDisconnect.Text=UiLanguage.Text("断开","Disconnect");prepare.Text=UiLanguage.Text("一键准备 Windows","Prepare Windows");exit.Text=UiLanguage.Text("退出","Exit");UpdatePowerOptions();});
+        Resize+=(_,_)=>{if(WindowState==FormWindowState.Minimized)Hide();};
+        FormClosed+=(_,_)=>CleanupResources();
+        Shown+=async (_,_)=>await Act(async()=>{
+            if(_launchHidden)Hide();
+            _readiness=await HostComponents.CheckAsync(ReceiverAddress(),VideoPort==0?47989:VideoPort);UpdateHostStatus();
+            if(_client is not null)await RefreshBox();
+        });
+        _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&(_client!=null||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
+        if(!SystemInformation.HighContrast)
+        {
+            _actionStatus.ForeColor=ScreenBridgeTheme.Warning;
+            _status.ForeColor=ScreenBridgeTheme.Muted;
+        }
+        LoadState();ApplyLanguage();_timer.Start();
+    }
+
+    static Icon ReadBrandIcon()
+    {
+        using var resource=typeof(MainWindow).Assembly.GetManifestResourceStream("ScreenBridge.Icon");
+        if(resource is null)return SystemIcons.Application;
+        using var icon=new Icon(resource);
+        return (Icon)icon.Clone();
+    }
+    void SetStatus(Func<string> message)
+    {
+        _statusMessage=message;
+        _status.Text=message();
+        if(_settingsWindow.Visible&&_userBusy)_settingsStatus.Text=_status.Text;
+    }
+    string SelectedLayout=>_layoutMode.SelectedIndex==1?"mirror":"extend";
+    int VideoPort=>_capture.Available||SetupPayload.Bundled?ManagedCapture.VideoPort:0;
+    void ApplyLanguage(){foreach(var translate in _translate)translate();UpdateOutputList();UpdateDpi();UpdateHostStatus();_actionStatus.Text=_actionMessage?.Invoke()??"";_status.Text=_statusMessage?.Invoke()??"";}
+    IPAddress? ReceiverAddress()=>_client?.Address;
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        WindowChrome.Apply(this);
+        _windowsPower.Register(Handle);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        _windowsPower.Dispose();
+        base.OnHandleDestroyed(e);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if(disposing)CleanupResources();
+        base.Dispose(disposing);
+    }
+
+    void CleanupResources()
+    {
+        if(_cleanedUp)return;
+        _cleanedUp=true;
+        _connectCancellation?.Cancel();
+        _activateRegistration?.Unregister(null);_activateRegistration=null;
+        _timer.Stop();_timer.Dispose();
+        _windowsPower.Dispose();
+        _tray.Visible=false;_tray.Dispose();
+        _trayMenu?.Dispose();
+        _dashboardTips.Dispose();
+        _settingsWindow?.Dispose();
+        _brandImage?.Dispose();
+        _titleFont?.Dispose();
+        _baseFont?.Dispose();
+        _capture.Dispose();
+        ReleaseLegacyDisplay();
+        _unselected.Dispose();
+        foreach(var controller in _outputControllers.Values)controller.Dispose();
+        foreach(var client in _pairedReceivers.Values)client.Dispose();
+        _powerSync.Dispose();
+    }
+
+    protected override void WndProc(ref Message message)
+    {
+        if (_windowsPower?.Process(message)==true && IsHandleCreated && !IsDisposed)
+            BeginInvoke(new Action(async()=>{try{await ApplyWindowsPower();}catch{}}));
+        base.WndProc(ref message);
+        if(message.Msg is 0x001a or 0x031a)
+        {
+            WindowChrome.Apply(this);
+            if(_settingsWindow is { IsDisposed:false })WindowChrome.Apply(_settingsWindow);
+        }
+    }
+
+    async Task ApplyWindowsPower()
+    {
+        if(_cleanedUp||IsDisposed)return;
+        try { await _powerSync.WaitAsync(); }
+        catch(ObjectDisposedException){return;}
+        try
+        {
+            if(_cleanedUp||IsDisposed)return;
+            var windowsAsleep=_windowsPower.Asleep;
+            if(_wasAsleep&&!windowsAsleep)
+            {
+                foreach(var controller in _outputControllers.Values)controller.ResetUnreachableGrace();
+            }
+            _wasAsleep=windowsAsleep;
+            var receivers=_pairedReceivers.Where(pair=>_outputControllers.TryGetValue(pair.Key,out var ctrl)&&(ctrl.Requested||
+                _desiredConnection&&pair.Value==_client)).ToArray();
+            await Task.WhenAll(receivers.Select(async pair=>{
+                var (address,client)=pair;
+                bool followWindows;
+                try { followWindows=_preferences.Read(client).FollowWindows; }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException or ObjectDisposedException){return;}
+                var asleep=windowsAsleep&&followWindows;
+                var hadState=_powerSent.TryGetValue(address,out var last);
+                if(!asleep&&!hadState || hadState&&last.Asleep==asleep&&(!asleep||Environment.TickCount64-last.Sent<20_000))return;
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try
+                {
+                    await client.HostDisplayPower(asleep,deadline.Token);
+                    _powerSent[address]=(asleep,Environment.TickCount64);
+                }
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException or ObjectDisposedException) { }
+            }));
+        }
+        finally { if(!_cleanedUp)try{_powerSync.Release();}catch(ObjectDisposedException){} }
+    }
+
+    void ChangePreferences(Func<ReceiverPreferences,ReceiverPreferences> change,bool updateStartup=false)
+    {
+        if(_client is null)return;
+        try
+        {
+            var next=change(_preferences.Read(_client));
+            _preferences.Save(_client,next);
+
+            if(updateStartup)SyncStartup();
+        }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException)
+        { SetStatus(()=>Text("无法保存接收端设置。", "Could not save receiver preferences.")); }
+    }
+
+    void SyncStartup()
+    {
+        var production=Program.DefaultDataFolder();
+        if(!Path.GetFullPath(_settingsFolder).Equals(production,StringComparison.OrdinalIgnoreCase)||Environment.ProcessPath is not { } executable)return;
+        var enabled=_pairedReceivers.Values.Any(client=>_preferences.Read(client).Resume);
+        LaunchAtSignIn.Configure(enabled,executable);
+    }
+
+    OutputSelection[] ReadCheckedDisplays(ReceiverPreferences preferences)
+    {
+        var rows=_outputList.Rows.Cast<DataGridViewRow>().Where(row=>row.Tag is OutputSelection).ToArray();
+        var seen=_box?.Displays??[];
+        return (preferences.Selected??[]).Where(selection=>selection.Resolve(seen) is null)
+            .Concat(rows.Where(row=>row.Cells[0].Value is true).Select(row=>(OutputSelection)row.Tag!)).ToArray();
+    }
+
+    void UpdateOutputList()
+    {
+        var displayList=_box?.Displays?.Where(display=>display.Modes is {Length:>0}).OrderBy(display=>display.Number==0?int.MaxValue:display.Number)
+            .ThenBy(display=>display.Connector,StringComparer.Ordinal).ToArray()??[];
+        var outputMode=_client is not null&&SelectedLayout=="extend"&&_outputCapability;
+        _outputList.Visible=outputMode&&displayList.Length>0;
+        if(_legacyProfileLabel is not null)_legacyProfileLabel.Visible=_profiles.Visible=_box is not null&&!outputMode;
+        _signIn.Visible=_followPower.Visible=outputMode;
+        if(_client is null){UpdateDashboard();return;}
+        _renderingOutputs=true;
+        try
+        {
+            var pref=_preferences.Read(_client);
+            var proposed=_drafts.GetValueOrDefault(_client.Fingerprint)??pref.Selected??[];
+            var chosen=_box is null?[]:(pref with {Selected=proposed}).Eligible(_box);
+            _signIn.Checked=pref.ResumeAtSignIn;
+            _followPower.Checked=pref.FollowWindows;
+            _experimental.Checked=pref.Experimental;
+            var keys=displayList.Select(OutputSelection.From).ToArray();
+            if(!_outputList.Rows.Cast<DataGridViewRow>().Select(row=>row.Tag as OutputSelection).SequenceEqual(keys))
+            {
+                _outputList.Rows.Clear();
+                foreach(var key in keys)_outputList.Rows[_outputList.Rows.Add()].Tag=key;
+            }
+            for(var index=0;index<displayList.Length;index++)
+            {
+                var display=displayList[index];
+                var row=_outputList.Rows[index];
+                var remote=_box?.Outputs?.FirstOrDefault(output=>output.Connector==display.Connector);
+                var error=_multi.Errors.GetValueOrDefault(display.Connector)??(remote?.LastError is { } code?Error(code):null);
+                var mode=remote?.StreamProfile is { } profile?new Mode(profile.Width,profile.Height,profile.Fps):display.Preferred??display.Current;
+                row.Cells[0].Value=chosen.Contains(display);
+                row.Cells[1].Value=display.Number>0?$"{display.Number} · {display.Connector}":display.Connector;
+                var physical=display.Current;
+                var native=display.Native??display.Preferred??physical;
+                var compatible=display.Active&&native is {Width:>0,Height:>0}&&(physical.Width!=native.Width||physical.Height!=native.Height);
+                row.Cells[2].Value=display.Active&&physical.Width>0?$"{physical.Width} × {physical.Height}\n{physical.Rate:0.##} Hz"+
+                    (compatible?Text(" · 兼容模式"," · Compatibility mode"):""):"—";
+                var dpi=Profiles.RecommendDpi(display,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0));
+                var stream=remote?.StreamProfile is null?"":Text($"串流 {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz",$"Stream {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz");
+                var scaling=dpi is null?"":Text($"推荐 Windows 缩放 {dpi}%",$"Recommended Windows scaling: {dpi}%");
+                var actual=native.Width>0&&native.Height>0?Text($"显示器原生 {native.Width} × {native.Height} @ {native.Rate:0.##} Hz",$"Panel native: {native.Width} × {native.Height} @ {native.Rate:0.##} Hz"):
+                    Text("未读取原生分辨率","Native resolution unavailable");
+                row.Cells[2].ToolTipText=string.Join("\n",new[]{actual,stream,scaling}.Where(text=>text.Length>0));
+                row.Cells[1].ToolTipText=display.SharedEdid?Text("此 EDID 由多台显示器共用，按接收端接口区分。", "Multiple displays share this EDID. The receiver uses the port to distinguish them."):actual;
+                row.Cells[3].Value=_offlineReceivers.Contains(Client.Address.ToString())?Text("上次记录","Last seen"):
+                    display.LinkBad?Text("显示链路恢复中", "Recovering display link"):
+                    error??(_box?.HostDisplay=="off"&&remote?.StreamProfile is not null?Text("随 Windows 待机","Windows display off"):
+                    remote?.State is { } state and not "paused"?State(state):Text("待连接", "Ready"));
+                row.Cells[3].ToolTipText=row.Cells[3].Value?.ToString()??"";
+                if(!SystemInformation.HighContrast)
+                {
+                    row.DefaultCellStyle.BackColor=row.Cells[0].Value is true?Color.FromArgb(20,40,58):Color.FromArgb(16,30,50);
+                    row.DefaultCellStyle.SelectionBackColor=Color.FromArgb(30,51,72);
+                    row.Cells[3].Style.ForeColor=error is not null||display.LinkBad?ScreenBridgeTheme.Warning:
+                        remote?.State=="streaming"?ScreenBridgeTheme.Accent:ScreenBridgeTheme.Muted;
+                }
+            }
+        }
+        finally{_renderingOutputs=false;}
+        _outputList.FitRows();
+        UpdateDashboard();
+    }
+
+    static Task OpenPage(string uri)
+    {
+        using var process=Process.Start(new ProcessStartInfo(uri){UseShellExecute=true});
+        return Task.CompletedTask;
+    }
+
+    void UpdateHostStatus()
+    {
+        var virtualCount=WindowsDisplay.FindVirtualDisplays().Count;
+        if(virtualCount>0)
+        {
+            _hostStatus.Text=Text($"{virtualCount} 块独立虚拟屏已就绪。", $"{virtualCount} independent virtual displays are ready.");
+            return;
+        }
+        if(SetupPayload.Bundled&&_readiness is { } status)
+        {
+            _hostStatus.Text=status.Display is not null?Text("虚拟副屏已就绪。", "The virtual secondary display is ready."):
+                status.DriverPresent?Text("已检测到驱动，连接时会尝试启用副屏。", "The driver is installed. Connect to activate the secondary display."):
+                Text("复制主屏可直接使用。首次使用扩展桌面时，Windows 会询问是否允许安装驱动。", "Mirroring is available immediately. Windows asks for permission to install the driver the first time you extend.");
+            return;
+        }
+        _hostStatus.Text=_readiness?.Describe()??Text("正在检查 Windows…", "Checking Windows…");
+    }
+
+    async Task PrepareWindows(string layout,bool installDriver=false)
+    {
+        SetStatus(()=>UiLanguage.Text("正在检查 Windows 串流环境…", "Checking the Windows streaming setup…"));
+        var extend=layout=="extend"&&!installDriver;
+        if(SetupPayload.Bundled)await _setup.Prepare(extend,installDriver);
+        if(VideoPort==0)
+            _readiness=await HostComponents.StartAndCheckAsync(ReceiverAddress(),extend);
+        else
+        {
+            if(extend&&WindowsDisplay.Find() is null)WindowsDisplay.TryEnableSecondary();
+            _readiness=await HostComponents.CheckAsync(ReceiverAddress(),ManagedCapture.VideoPort);
+        }
+        UpdateHostStatus();
+        _screen=_readiness.Display;
+        UpdateProfiles();
+        if(VideoPort==0&&!_readiness.Sunshine)
+        {
+            SetStatus(()=>UiLanguage.Text("服务已请求启动，但串流端口仍未响应。请检查 Sunshine 日志。", "Sunshine received the start request, but its streaming port is still unavailable. Check the Sunshine log."));
+            return;
+        }
+        if(extend&&_screen is null)
+        {
+            SetStatus(()=>UiLanguage.Text("Sunshine 已启动。Windows 识别到虚拟副屏后才能作为扩展屏使用。", "Sunshine has started. Windows must detect the virtual secondary display before it can be used as an extension."));
+            return;
+        }
+        SetStatus(()=>VideoPort==0?UiLanguage.Text("Sunshine 已就绪。可以从本窗口发起连接。", "Sunshine is ready. Start the connection from this window."):
+            UiLanguage.Text("发起连接时，窗口会自动启动串流组件。", "The streaming component starts automatically when you connect."));
+    }
+
+    async Task PairVideo()
+    {
+        await PrepareWindows(SelectedLayout);
+        var port=VideoPort;
+        if(port==0&&_readiness?.Sunshine!=true)return;
+        if(port!=0)
+        {
+            var info=await RequireManagedReceiver();
+            if((await Client.Status()).StreamProfile is not null)
+                throw new InvalidOperationException(UiLanguage.Text("请先暂停串流，再发起视频配对。", "Pause the stream before starting video pairing."));
+            await _capture.EnsureStarted(SelectedLayout,ReceiverAddress());
+            await Client.Presence("online");
+            await _capture.Pairing.Ensure(Client,Client.Address,info.DeviceId);
+            await Client.Stop();
+            SetStatus(()=>UiLanguage.Text("视频配对完成，可以发起连接。", "Video pairing is complete. You can connect now."));
+            return;
+        }
+        await Client.Presence("online");
+        var pairing=await Client.VideoPair(port);
+        await OpenPage("https://localhost:47990/");
+        MessageBox.Show(this,UiLanguage.Text($"在 Windows 的 Sunshine 网页打开 PIN 页面并输入 {pairing.VideoPin}。",$"Open the PIN page in Sunshine on Windows and enter {pairing.VideoPin}."),UiLanguage.Text("视频配对","Video pairing"),MessageBoxButtons.OK,MessageBoxIcon.Information);
+    }
+
+    async Task Pause()
+    {
+        var legacy=_desiredConnection;
+        _desiredConnection=false;
+        _resumePending.Remove(Client.Address.ToString());
+        _powerSent.Remove(Client.Address.ToString());
+        ChangePreferences(p=>p with {ResumeRequested=false},updateStartup:true);
+        try
+        {
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            await Client.Stop(deadline.Token);
+            SetStatus(()=>Text("已断开，默认方案已保留。","Disconnected. Default plan kept."));
+        }
+        finally
+        {
+            if(legacy&&_desiredVideoPort!=0)_capture.Stop();
+            if(legacy)ReleaseLegacyDisplay();
+            _multi.Stop();
+            if(_box is not null)_box=_box with { Outputs=[], StreamProfile=null };
+            UpdateOutputList();
+        }
+    }
+
+    async Task Unpair()
+    {
+        var client=Client;
+        var address=client.Address.ToString();
+        string? knownDeviceId=_box?.DeviceId;
+        var remoteUnpaired=false;
+        try
+        {
+            await Pause();
+            var managed=_capture.Available;
+            if(managed&&_capture.Pairing.Configured)
+            {
+                var info=await client.Info();
+                knownDeviceId=info.DeviceId;
+                if(SetupPayload.Bundled)await _setup.Prepare(extend:false);
+                await _capture.EnsureStarted("mirror",client.Address);
+                await _capture.Pairing.Revoke(info.DeviceId);
+                _capture.Stop();
+            }
+            await client.Unpair();
+            remoteUnpaired=true;
+        }
+        catch(Exception error) when(error is HttpRequestException or OperationCanceledException)
+        {
+            _capture.Stop();
+            ReleaseLegacyDisplay();
+            _multi.Stop();
+            var confirm=MessageBox.Show(this,
+                Text($"无法联系接收端 {address}。是否仅清除 Windows 本机保存的配对记录？\n（接收端恢复在线后可在其界面或重装后重新配对。）",
+                    $"Could not reach receiver {address}. Remove the saved pairing on this Windows PC anyway?"),
+                Text("移除离线接收端","Remove offline receiver"),
+                MessageBoxButtons.YesNo,MessageBoxIcon.Question);
+            if(confirm!=DialogResult.Yes)throw;
+        }
+        _preferences.Remove(client);
+        _drafts.Remove(client.Fingerprint);
+        if(knownDeviceId is {Length:32})_multi.RevokeOfflineOutputPairings(knownDeviceId);
+        ForgetReceiverAddress(address);
+        var directory=PairedFolder(address);
+        var saved=Path.Combine(directory,"device.json");
+        if(File.Exists(saved))File.Delete(saved);
+        if(File.Exists(_path)&&LegacyAddress()==address)File.Delete(_path);
+        SelectReceiver(_pairedReceivers.Keys.Order(StringComparer.Ordinal).FirstOrDefault());
+        UpdateProfiles();
+        SyncStartup();
+        SetStatus(()=>!remoteUnpaired?Text("已移除本机配对记录（接收端当时离线）。","Removed local pairing record (receiver was offline)."):
+            _capture.Available?Text("配对与串流授权已撤销。", "Pairing and streaming access were revoked."):
+            Text("控制配对已撤销。旧版 Sunshine 的视频授权可在其管理页中撤销。", "The receiver is unpaired. Revoke its video access in the legacy Sunshine settings."));
+    }
+
+    async Task<BoxInfo> RequireManagedReceiver()
+    {
+        var info=await Client.Info();
+        if(!info.AlternateStreaming)
+            throw new InvalidOperationException(UiLanguage.Text("请更新接收端以使用一键连接。", "Update the receiver to enable integrated display switching."));
+        return info;
+    }
+
+    BoxClient Client=>_client??throw new InvalidOperationException(UiLanguage.Text("请先配对接收端。","Pair the receiver first."));
+    async Task Act(Func<Task> action,bool userAction=false)
+    {
+        if(_busy)
+        {
+            if(!userAction||_waitingForAction)return;
+            _waitingForAction=true;
+            try { while(_busy&&!IsDisposed)await Task.Delay(100); }
+            finally { _waitingForAction=false; }
+            if(IsDisposed)return;
+        }
+        _busy=true;
+        _userBusy=userAction;
+        if(userAction)foreach(var button in _actionButtons)button.Enabled=false;
+        if(userAction){_actionMessage=null;_actionStatus.Text="";if(_settingsWindow.Visible)_settingsStatus.Text="";}
+        try{await action();}
+        catch(Exception ex)
+        {
+            _actionMessage=()=>ex.Message;
+            if(!IsDisposed)
+            {
+                _actionStatus.Text=_actionMessage();
+                if(_settingsWindow.Visible&&userAction)_settingsStatus.Text=_actionStatus.Text;
+            }
+        }
+        finally
+        {
+            _busy=false;
+            _userBusy=false;
+            if(userAction&&!IsDisposed)
+            {
+                foreach(var button in _actionButtons)button.Enabled=true;
+                try { UpdateDashboard(); }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException) { _actionStatus.Text=error.Message; }
+            }
+        }
+    }
+
+    async Task<BoxStatus> ReadInventory(BoxClient client,CancellationToken cancellation)
+    {
+        var address=client.Address.ToString();
+        try
+        {
+            var info=_receiverInfo.GetValueOrDefault(address)??await client.Info(cancellation);
+            var status=await client.Status(cancellation);
+            if(!status.Paired||!StringComparer.Ordinal.Equals(status.DeviceId,info.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
+            try
+            {
+                if(!_preferences.AdoptLegacy(client))
+                    _actionStatus.Text=Text("旧方案文件损坏，已保留原文件。请重新选择显示器。","The old plan was damaged and has been retained. Select the displays again.");
+                if(_unverifiedPlans.Remove(address)&&_launchHidden&&_preferences.Read(client).Resume)_resumePending.Add(address);
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException)
+            {
+                _actionStatus.Text=Text("暂时无法迁移旧方案，刷新后将重试。","The previous plan could not be migrated. Refresh to retry.");
+            }
+            _receiverInfo[address]=info;
+            _inventories[address]=status;
+            _offlineReceivers.Remove(address);
+            return status;
+        }
+        catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException)
+        {
+            _offlineReceivers.Add(address);
+            throw;
+        }
+    }
+
+    Task RefreshBox()=>RefreshBox(CancellationToken.None);
+
+    async Task RefreshBox(CancellationToken cancellation)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+        var client=Client;
+        try { _box=await ReadInventory(client,deadline.Token); }
+        catch(OperationCanceledException) when(cancellation.IsCancellationRequested) { throw; }
+        catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException)
+        {
+            UpdateOutputList();
+            throw new InvalidOperationException(error is BoxRequestException?error.Message:
+                Text("接收端暂时无法连接，请检查网络后刷新。","Receiver is unavailable. Check the network and refresh."),error);
+        }
+        _outputCapability=_receiverInfo[client.Address.ToString()].OutputStreaming;
+        _screen=WindowsDisplay.Find();UpdateProfiles();UpdateOutputList();UpdateHostStatus();
+        UpdatePowerOptions();
+        var box=_box;var screen=_screen;
+        var connectors=box.Displays is {Length:>0} ? string.Join(", ",box.Displays.Select(display=>display.Connector)) : box.Display.Connector;
+        SetStatus(()=>UiLanguage.Text($"接收端：{State(box.State)}  屏幕：{connectors}\n",$"Receiver: {State(box.State)}  Displays: {connectors}\n")+
+            (box.HostDisplay=="off"?Text("显示器已随 Windows 待机。\n", "Displays are following Windows standby.\n"):
+                box.PowerState=="standby"?Text("接收端显示器待机。\n", "Receiver displays are in standby.\n"):"")+
+            (_multi.Requested?Text("扩展桌面 · 各屏独立连接", "Extended desktop · independent displays"):
+                box.Display.Connector==""&&box.Displays?.Count(display=>display.Active)>1?Error("MULTI_DISPLAY_NEEDS_MAPPING"):
+                SelectedLayout=="mirror"?UiLanguage.Text("复制 Windows 主屏。","Mirror the Windows primary display."):
+                screen==null?UiLanguage.Text("Windows 尚未检测到活动的虚拟副屏。","Windows has no active virtual secondary display."):UiLanguage.Text($"Windows 副屏：{screen.Name}",$"Windows secondary display: {screen.Name}"))+
+            (box.LastError is {Length:>0} code ? "\n"+Error(code):""));
+    }
+
+    void UpdatePowerOptions()
+    {
+        _loadingIdle=true;
+        try
+        {
+            var available=_box?.PowerState is "on" or "standby";
+            if(_idleTimeout.Parent is { } row)row.Visible=available;
+            _idleLabel.Text=UiLanguage.Text("闲置熄屏", "Screen standby");
+            var entries=IdleOptions.Select(seconds=>seconds==0?UiLanguage.Text("保持亮屏","Never"):
+                UiLanguage.Text($"{seconds/60} 分钟",$"{seconds/60} min")).ToArray();
+            if(!_idleTimeout.Items.Cast<string>().SequenceEqual(entries))
+            {
+                _idleTimeout.Items.Clear();
+                _idleTimeout.Items.AddRange(entries);
+            }
+            _idleTimeout.SelectedIndex=Array.IndexOf(IdleOptions,_box?.IdleSeconds??120);
+        }
+        finally{_loadingIdle=false;}
+    }
+    async Task Poll()
+    {
+        await ApplyWindowsPower();
+        await RestoreConnections();
+        foreach(var (address,controller) in _outputControllers.Where(entry=>entry.Value.Requested&&entry.Key!=_client?.Address.ToString()).ToArray())
+        {
+            var client=_pairedReceivers[address];
+            var preferences=_preferences.Read(client);
+            if(_windowsPower.Asleep&&preferences.FollowWindows)continue;
+            try
+            {
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await controller.Poll(client,await ReadInventory(client,deadline.Token));
+            }
+            catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { HandleUnavailable(client,controller); }
+        }
+        if(_client is null)return;
+        if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+        try { await RefreshBox(); }
+        catch(InvalidOperationException error) when(error.InnerException is HttpRequestException or OperationCanceledException or BoxRequestException)
+        {
+            if(!_windowsPower.Asleep)HandleUnavailable(Client,_multi);
+            throw;
+        }
+        if(_multi.Requested&&_box is not null)
+        {
+            if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+            await _multi.Poll(Client,_box,Visible?ConfigureVirtualDisplays:null);
+            UpdateOutputList();UpdateDpi();
+            return;
+        }
+        if(!_desiredConnection||_desiredProfile==null||_box==null||_desiredLayout==null)return;
+        if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+        try
+        {
+            VerifyLayout(_desiredLayout,_desiredVideoPort);
+        }
+        catch(InvalidOperationException)
+        {
+            _desiredConnection=false;
+            if(_desiredVideoPort!=0)_capture.Stop();
+            await Client.Stop();
+            throw;
+        }
+        if(!_recovery.ShouldRetry(_box,Environment.TickCount64)||!ModesFor(_desiredLayout).Contains(_desiredProfile))return;
+        _recovery.RecordAttempt(Environment.TickCount64);
+        SetStatus(()=>UiLanguage.Text("正在重新连接接收端…", "Reconnecting to receiver…"));
+        if(_desiredLayout=="extend")WindowsDisplay.Apply(_screen!,_desiredProfile);
+        if(_desiredVideoPort!=0)await _capture.EnsureStarted(_desiredLayout,ReceiverAddress());
+        await Client.Presence("online");
+        await Client.Apply(_box.DisplayGeneration,_desiredProfile,_desiredLayout,_desiredVideoPort);
+    }
+
+    void HandleUnavailable(BoxClient client,MultiDisplay controller)
+    {
+        var requested=controller.Requested;
+        controller.Unreachable();
+        if(requested&&!controller.Requested&&_preferences.Read(client).ResumeRequested)
+            _resumePending.Add(client.Address.ToString());
+    }
+
+    async Task RestoreConnections()
+    {
+        if(_windowsPower.Asleep)return;
+        foreach(var address in _resumePending.Concat(_unverifiedPlans).Distinct(StringComparer.Ordinal).ToArray())
+        {
+            if(_resumeRetry.GetValueOrDefault(address)>Environment.TickCount64)continue;
+            _resumeRetry[address]=Environment.TickCount64+12_000;
+            var client=_pairedReceivers[address];
+            try
+            {
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                var status=await ReadInventory(client,deadline.Token);
+                _unverifiedPlans.Remove(address);
+                var preferences=_preferences.Read(client);
+                if(!_resumePending.Contains(address)||!preferences.ResumeRequested){_resumePending.Remove(address);continue;}
+                if(preferences.Eligible(status).Length==0)continue;
+                var capability=_receiverInfo[address];
+                if(!capability.OutputStreaming){_resumePending.Remove(address);continue;}
+                await ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false);
+                _resumePending.Remove(address);
+            }
+            catch(Exception error) when(error is InvalidOperationException or HttpRequestException or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
+            {
+                if(client==_client)SetStatus(()=>Text("正在等待恢复已选扩展屏。", "Waiting to reconnect selected displays."));
+            }
+        }
+    }
+    Profile[] ModesFor(string layout)
+    {
+        if(_box is null)return [];
+        if(layout=="extend")return _screen is null?[]:Profiles.Available(_box.Display,WindowsDisplay.Modes(_screen),_experimental.Checked);
+        return Profiles.Available(_box.Display,[new Mode(1920,1080,60)],false);
+    }
+    Profile? ManualProfile=>_profiles.SelectedIndex>0&&_profiles.SelectedIndex<=_choices.Length?_choices[_profiles.SelectedIndex-1]:null;
+    void UpdateProfiles()
+    {
+        var chosen=ManualProfile;
+        _choices=ModesFor(SelectedLayout);
+        _profiles.Items.Clear();
+        _profiles.Items.Add(Text("自动匹配", "Auto match"));
+        foreach(var p in _choices)_profiles.Items.Add($"{p.Width} × {p.Height} @ {p.Fps} Hz  ({p.BitrateKbps/1000} Mbps)");
+        _profiles.SelectedIndex=chosen is null?0:Array.IndexOf(_choices,chosen)+1;
+        _profiles.Enabled=!_multi.Requested;
+        UpdateDpi();
+    }
+    void UpdateDpi()
+    {
+        _dpi.Visible=!_outputList.Visible;
+        if(!_dpi.Visible)return;
+        if(_box?.Displays is {Length:>0} displays&&(_multi.Requested||displays.Length>1&&_box.Display.Connector==""))
+        {
+            _dpi.AutoSize=true;
+            _dpi.MaximumSize=new Size(490,0);
+            _dpi.Text=string.Join("\n",displays.Select(display =>
+            {
+                var remote=_box.Outputs?.FirstOrDefault(output=>output.Connector==display.Connector);
+                var message=_multi.Errors.GetValueOrDefault(display.Connector) ?? (remote?.LastError is { } code?Error(code):null);
+                if(message is not null)return $"{display.Connector} · {message}";
+                if(remote?.StreamProfile is { } route)
+                    return $"{DescribeDisplay(display,route)} · {State(remote.State)}";
+                return DescribeDisplay(display);
+            }));
+            return;
+        }
+        _dpi.AutoSize=false;
+        _dpi.Height=43;
+        var profile=ManualProfile??_choices.FirstOrDefault();
+        if(_box is not null&&profile is not null)
+        {
+            var scaling=Profiles.RecommendDpi(_box.Display,profile);
+            _dpi.Text=scaling is null
+                ? UiLanguage.Text("显示器未报告可靠物理尺寸，缩放请在 Windows 设置中选。","The screen did not report a reliable size. Choose scaling in Windows Settings.")
+                : UiLanguage.Text($"推荐 DPI 缩放 {scaling}%。可在 Windows 显示设置中调整。",$"Recommended scaling: {scaling}%. Adjust it in Windows display settings.");
+        }
+        else _dpi.Text=UiLanguage.Text("等待双端显示模式。","Waiting for compatible display modes.");
+    }
+
+    static string DescribeDisplay(DisplayInfo display,Profile? profile=null)
+    {
+        var mode=display.Preferred??display.Current;
+        var scaling=Profiles.RecommendDpi(display,profile??new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0));
+        var dpi=scaling is null?UiLanguage.Text("缩放待手动设置","manual scaling"):UiLanguage.Text($"建议缩放 {scaling}%",$"{scaling}% scaling suggested");
+        return $"{display.Connector} · {profile?.Width??mode.Width} × {profile?.Height??mode.Height} @ {(profile?.Fps??mode.Rate):0.##} Hz · {dpi}";
+    }
+    async Task ConnectFromTray()
+    {
+        if(_connectCancellation is null)await RunConnect(useDraft:false);
+    }
+
+    async Task Connect(CancellationToken cancellation,bool useDraft=true)
+    {
+        var client=Client;
+        var layout=SelectedLayout;
+        var preferred=ManualProfile;
+        SetStatus(()=>Text("正在检查接收端和显示器…","Checking the receiver and its displays…"));
+        var initial=await ReadInventory(client,cancellation);
+        var info=_receiverInfo[client.Address.ToString()];
+        BoxInfo? capability=null;
+        if(layout=="extend"&&VideoPort!=0)
+        {
+            capability=info.AlternateStreaming?info:throw new InvalidOperationException(Text("请更新接收端以使用一键连接。","Update the receiver to enable integrated display switching."));
+            if(capability.OutputStreaming)
+            {
+                var prefs=_preferences.Read(client);
+                var draft=useDraft?_drafts.GetValueOrDefault(client.Fingerprint):null;
+                if(draft is not null)prefs=prefs with {Selected=draft};
+                if(prefs.Selected is not {Length:>0})
+                {
+                    if(_multi.Requested&&prefs.Selected is [])
+                    {
+                        await Pause();
+                        if(draft is not null)SaveDraft();
+                        return;
+                    }
+                    throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
+                }
+                await ConnectOutputs(client,initial,prefs,capability.ExactOutputModes,allowElevation:true,cancellation);
+                _desiredConnection=false;
+                if(draft is not null)SaveDraft();
+                ChangePreferences(p=>p with {ResumeRequested=true},updateStartup:true);
+                _resumePending.Remove(client.Address.ToString());
+                SetStatus(()=>Text("正在等待接收端画面。","Waiting for the receiver picture."));
+                await RefreshBox();
+                return;
+            }
+        }
+        if(_multi.Requested)await Pause();
+        if(layout=="extend"&&_outputControllers.Values.Any(controller=>controller.Requested))
+            throw new InvalidOperationException(Text("此接收端需要升级后，才能与其他接收端同时扩展。", "Update this receiver to extend alongside other receivers."));
+        if(_desiredConnection&&_desiredLayout!=layout)
+        {
+            _desiredConnection=false;
+            await client.Stop(cancellation);
+        }
+        await PrepareWindows(layout);
+        cancellation.ThrowIfCancellationRequested();
+        var port=VideoPort;
+        if(port==0&&_readiness?.Sunshine!=true)return;
+        await RefreshBox(cancellation);
+        if(_box?.PowerState=="standby")
+        {
+            await client.WakeDisplay(cancellation);
+            await RefreshBox(cancellation);
+        }
+        if(_box?.Display.Connector==""&&_box.Displays?.Count(display=>display.Active)>1)
+            throw new BoxRequestException("MULTI_DISPLAY_NEEDS_MAPPING");
+        VerifyLayout(layout,port);
+        var receiver=port!=0?capability??await RequireManagedReceiver():null;
+        var modes=ModesFor(layout);
+        var selected=preferred??modes.FirstOrDefault();
+        if(_box==null||selected==null||!modes.Contains(selected))throw new InvalidOperationException(UiLanguage.Text("所选档位目前无法在双端使用。","The selected mode is no longer available on both displays."));
+        _desiredConnection=false;
+        if(_box.StreamProfile is not null&&(_box.Layout!=layout||_box.StreamProfile!=selected||port!=0&&!_capture.IsReady(layout)))await client.Stop(cancellation);
+        try
+        {
+            if(layout=="extend")
+            {
+                WindowsDisplay.Apply(_screen!,selected);
+                _legacyDisplay=_screen?.MonitorId;
+            }
+            if(receiver is not null)await _capture.EnsureStarted(layout,client.Address,cancellation);
+            await client.Presence("online",cancellation);
+            if(receiver is not null)await _capture.Pairing.Ensure(client,client.Address,receiver.DeviceId,cancellation);
+            _box=await client.Status(cancellation);
+            await client.Apply(_box.DisplayGeneration,selected,layout,port,cancellation);
+        }
+        catch
+        {
+            if(port!=0)_capture.Stop();
+            ReleaseLegacyDisplay();
+            using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            try { await client.Stop(cleanup.Token); }
+            catch(Exception error) when(error is OperationCanceledException or HttpRequestException or BoxRequestException or IOException) { }
+            throw;
+        }
+        _recovery.Reset();
+        _desiredProfile=selected;_desiredLayout=layout;_desiredVideoPort=port;_desiredConnection=true;await RefreshBox();
+    }
+
+    async Task ConnectOutputs(BoxClient client,BoxStatus initial,ReceiverPreferences preferences,bool exact,bool allowElevation,CancellationToken cancellation=default)
+    {
+        var local=preferences.Eligible(initial).Length;
+        if(local==0)throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
+        var controller=_outputControllers[client.Address.ToString()];
+        var needed=_reservations.Required(initial.DeviceId,local);
+        var existing=WindowsDisplay.FindVirtualDisplays().Select(display=>display.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            cancellation.ThrowIfCancellationRequested();
+            if(SetupPayload.Bundled)await _setup.EnsureCapture();
+            cancellation.ThrowIfCancellationRequested();
+            if(WindowsDisplay.FindVirtualDisplays().Count<needed)
+            {
+                if(!allowElevation)
+                {
+                    WindowsDisplay.TryEnableVirtualDisplays(needed);
+                    if(WindowsDisplay.FindVirtualDisplays().Count<needed)
+                        throw new InvalidOperationException(Text("正在等待 Windows 启用虚拟屏。", "Waiting for Windows to activate the virtual displays."));
+                }
+                else
+                {
+                    SetStatus(()=>Text($"正在分配 {needed} 块虚拟屏。", $"Allocating {needed} virtual displays."));
+                    if(!WindowsDisplay.HasInstalledDriver())await _setup.Prepare(extend:false,installDriver:true);
+                    cancellation.ThrowIfCancellationRequested();
+                    await ConfigureVirtualDisplays(needed,cancellation);
+                }
+            }
+            if(initial.StreamProfile is not null||initial.Layout!="outputs"&&initial.State=="video_pairing")
+            {
+                await client.Stop(cancellation);
+                if(client==_client)_capture.Stop();
+            }
+            _reservations.TrackEnabled(existing);
+            await client.Presence("online",cancellation);
+            if(initial.PowerState=="standby"||initial.HostDisplay=="off")await client.WakeDisplay(cancellation);
+            var ready=await client.Status(cancellation);
+            if(exact)
+            {
+                var current=preferences.Eligible(ready);
+                var desired=current.Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>()
+                    .Select(profile=>new Mode(profile.Width,profile.Height,profile.Fps)).ToArray();
+                var modeSets=WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
+                var missing=desired.Distinct().Where(mode=>!modeSets.Any(modes=>
+                    modes.Any(candidate=>Profiles.Supports(candidate,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0))))).ToArray();
+                if(missing.Length>0&&allowElevation)
+                {
+                    SetStatus(()=>Text("正在为所选显示器添加分辨率。虚拟屏会短暂重连。", "Preparing resolutions for the selected displays. Virtual displays will reconnect briefly."));
+                    await DriverSetup.RequestVirtualDisplays(needed,missing);
+                    cancellation.ThrowIfCancellationRequested();
+                    var deadline=Stopwatch.StartNew();
+                    do
+                    {
+                        WindowsDisplay.TryEnableVirtualDisplays(needed);
+                        if(WindowsDisplay.FindVirtualDisplays().Count>=needed)break;
+                        await Task.Delay(400,cancellation);
+                    }while(deadline.Elapsed<TimeSpan.FromSeconds(12));
+                    ready=await client.Status(cancellation);
+                }
+            }
+            SetStatus(()=>Text("正在启动所选显示器的串流。","Starting streams for the selected displays."));
+            await controller.Connect(client,ready,preferences,exact,cancellation);
+        }
+        finally { _reservations.TrackEnabled(existing);_reservations.Trim(); }
+    }
+
+    void VerifyLayout(string layout,int port)
+    {
+        if(port!=0){_capture.VerifyDisplay(layout);return;}
+        if(layout=="mirror"){CaptureGuard.VerifyMirror();return;}
+        throw new InvalidOperationException(UiLanguage.Text("扩展模式需要已通过副屏失效停流验收的 Sunshine 组件。", "Extend mode requires a Sunshine component verified to stop streaming when the virtual display is lost."));
+    }
+    Task ConfigureVirtualDisplays(int needed)=>ConfigureVirtualDisplays(needed,CancellationToken.None);
+
+    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation)
+    {
+        if(WindowsDisplay.TryEnableVirtualDisplays(needed))return;
+        for(var attempt=0;attempt<5;attempt++)
+        {
+            await Task.Delay(500,cancellation);
+            if(WindowsDisplay.FindVirtualDisplays().Count>=needed)return;
+        }
+        if(VirtualDisplaySetup.ConfiguredCapacity()>=needed)
+            throw new InvalidOperationException(Text("Windows 未启用全部所选扩展屏。重新点击连接可重试。", "Windows did not activate all selected displays. Select Connect to retry."));
+        cancellation.ThrowIfCancellationRequested();
+        await DriverSetup.RequestVirtualDisplays(needed);
+        cancellation.ThrowIfCancellationRequested();
+        var timer=Stopwatch.StartNew();
+        WindowsDisplay.TryEnableVirtualDisplays(needed);
+        while(WindowsDisplay.FindVirtualDisplays().Count<needed&&timer.Elapsed<TimeSpan.FromSeconds(12))await Task.Delay(600,cancellation);
+        if(WindowsDisplay.FindVirtualDisplays().Count<needed)
+            throw new InvalidOperationException(Text("驱动已配置，请在 Windows 显示设置中启用所需的扩展屏。", "The driver is configured. Enable the required extended displays in Windows Display Settings."));
+    }
+
+    void ReleaseLegacyDisplay()
+    {
+        if(_legacyDisplay is not { } monitor)return;
+        var target=WindowsDisplay.FindVirtualDisplays().FirstOrDefault(display=>display.MonitorId==monitor);
+        if(target is null){_legacyDisplay=null;return;}
+        WindowsDisplay.Recall(target);
+        if(WindowsDisplay.DetachVirtualDisplay(target))_legacyDisplay=null;
+    }
+    record HostState(string Ip,string Fingerprint,string EncryptedToken);
+    internal static void SavePairing(string folder,string ip,string fingerprint,string token)
+    {
+        Directory.CreateDirectory(folder);
+        var temporary=Path.Combine(folder,$"device-{Guid.NewGuid():N}.tmp");
+        try
+        {
+            File.WriteAllText(temporary,JsonSerializer.Serialize(new HostState(ip,fingerprint,Protect(token))));
+            File.Move(temporary,Path.Combine(folder,"device.json"),overwrite:true);
+        }
+        finally { if(File.Exists(temporary))File.Delete(temporary); }
+    }
+    internal static (string Ip,string Fingerprint,BoxClient Client) ReadPairing(string path)
+    {
+        var state=JsonSerializer.Deserialize<HostState>(File.ReadAllText(path)) ?? throw new InvalidDataException();
+        return (state.Ip,state.Fingerprint,new BoxClient(state.Ip,state.Fingerprint,Unprotect(state.EncryptedToken)));
+    }
+    string PairedFolder(string address)=>Path.Combine(_settingsFolder,"receivers",IPAddress.Parse(address).ToString());
+
+    string? LegacyAddress()
+    {
+        try
+        {
+            var ip=JsonSerializer.Deserialize<HostState>(File.ReadAllText(_path))?.Ip;
+            return IPAddress.TryParse(ip,out var address)?address.ToString():null;
+        }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException) { return null; }
+    }
+
+    void RegisterReceiver(BoxClient client)
+    {
+        var key=client.Address.ToString();
+        if(_pairedReceivers.Remove(key,out var previous))previous.Dispose();
+        _pairedReceivers[key]=client;
+        if(!_outputControllers.ContainsKey(key))_outputControllers[key]=new MultiDisplay(_settingsFolder,_setup,_reservations);
+    }
+
+    void SelectReceiver(string? address)
+    {
+        if(address!=_client?.Address.ToString())_expandedDisplay=null;
+        _client=address is not null?_pairedReceivers.GetValueOrDefault(address):null;
+        _box=address is null?null:_inventories.GetValueOrDefault(address);
+        _outputCapability=address is not null&&(_receiverInfo.GetValueOrDefault(address)?.OutputStreaming??_box?.Displays is not null);
+        _statusMessage=null;_status.Text="";
+        if(_client is not null)
+        {
+            try
+            {
+                Directory.CreateDirectory(_settingsFolder);
+                var path=Path.Combine(_settingsFolder,"last-receiver.txt");
+                File.WriteAllText(path+".pending",_client.Fingerprint);
+                File.Move(path+".pending",path,overwrite:true);
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+        }
+        UpdateProfiles();
+        UpdateOutputList();
+    }
+
+    void LoadState()
+    {
+        var anyFailed=false;
+        try
+        {
+            var directory=Path.Combine(_settingsFolder,"receivers");
+            var paths=Directory.Exists(directory)?Directory.EnumerateDirectories(directory).Select(dir=>Path.Combine(dir,"device.json")).Where(File.Exists).ToArray():[];
+            if(File.Exists(_path))paths=[_path,..paths];
+            foreach(var path in paths.OrderBy(path=>path==_path).ThenByDescending(File.GetLastWriteTimeUtc))
+            {
+                try
+                {
+                    var state=ReadPairing(path);
+                    if(_pairedReceivers.ContainsKey(state.Client.Address.ToString())||
+                        _pairedReceivers.Values.Any(client=>client.Fingerprint==state.Client.Fingerprint))
+                    {
+                        state.Client.Dispose();
+                        continue;
+                    }
+                    if(path==_path&&File.Exists(Path.Combine(PairedFolder(state.Client.Address.ToString()),"device.json")))
+                    {
+                        state.Client.Dispose();
+                        continue;
+                    }
+                    RegisterReceiver(state.Client);
+                }
+                catch { anyFailed=true; }
+            }
+            foreach(var (address,client) in _pairedReceivers)
+            {
+                try
+                {
+                    if(_preferences.HasLegacy(client))_unverifiedPlans.Add(address);
+                    else if(_launchHidden&&_preferences.Read(client).Resume)_resumePending.Add(address);
+                }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException) { anyFailed=true; }
+            }
+            var last=Path.Combine(_settingsFolder,"last-receiver.txt");
+            string? fingerprint=null;
+            try { if(File.Exists(last))fingerprint=File.ReadAllText(last).Trim(); }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+            SelectReceiver(_pairedReceivers.FirstOrDefault(pair=>pair.Value.Fingerprint==fingerprint).Key??_pairedReceivers.Keys.Order(StringComparer.Ordinal).FirstOrDefault());
+            if(anyFailed)
+            {
+                _actionMessage=()=>Text("部分配对凭据无法读取，可重新添加对应接收端。","Some saved pairings could not be loaded. Add the affected receivers again.");
+                _actionStatus.Text=_actionMessage();
+            }
+        }
+        catch{SetStatus(()=>Text("无法读取本机配对凭据，请重新配对。","Could not read the saved credentials. Pair again."));}
+    }
+    [StructLayout(LayoutKind.Sequential)]struct Blob {public int Size;public IntPtr Data;}
+    [DllImport("crypt32.dll",SetLastError=true)]static extern bool CryptProtectData(ref Blob input,string? description,IntPtr entropy,IntPtr reserved,IntPtr prompt,uint flags,out Blob output);
+    [DllImport("crypt32.dll",SetLastError=true)]static extern bool CryptUnprotectData(ref Blob input,IntPtr description,IntPtr entropy,IntPtr reserved,IntPtr prompt,uint flags,out Blob output);
+    [DllImport("kernel32.dll")]static extern IntPtr LocalFree(IntPtr ptr);
+    internal static string Protect(string value)=>Convert.ToBase64String(Crypt(Encoding.UTF8.GetBytes(value),true));internal static string Unprotect(string value)=>Encoding.UTF8.GetString(Crypt(Convert.FromBase64String(value),false));
+    static byte[] Crypt(byte[] bytes,bool protect){var input=new Blob{Size=bytes.Length,Data=Marshal.AllocHGlobal(bytes.Length)};try{Marshal.Copy(bytes,0,input.Data,bytes.Length);Blob output;bool ok=protect?CryptProtectData(ref input,"Wyse receiver token",IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,1,out output):CryptUnprotectData(ref input,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,IntPtr.Zero,1,out output);if(!ok)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());try{var result=new byte[output.Size];Marshal.Copy(output.Data,result,0,result.Length);return result;}finally{if(output.Data!=IntPtr.Zero&&output.Size>0)Marshal.Copy(new byte[output.Size],0,output.Data,output.Size);LocalFree(output.Data);}}finally{if(input.Data!=IntPtr.Zero&&input.Size>0)Marshal.Copy(new byte[input.Size],0,input.Data,input.Size);Marshal.FreeHGlobal(input.Data);CryptographicOperations.ZeroMemory(bytes);}}
+}

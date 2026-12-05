@@ -1,0 +1,116 @@
+using System.Net.Http.Json;
+using System.Net.Security;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace ScreenBridge;
+
+public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps);
+public sealed record Mode(int Width, int Height, double Rate);
+public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mode Current, Mode[]? Modes,
+    Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false);
+public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
+    string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
+    string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null);
+public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false);
+public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
+public sealed record VideoPairing(string VideoPin);
+
+public static class Profiles
+{
+    public static readonly Profile Baseline = new(1920, 1080, 60, 20000);
+    public static readonly Profile[] Catalog = [new(2560,1440,75,40000), new(2560,1440,60,30000), new(1920,1080,75,25000), Baseline];
+    public static bool Supports(Mode mode, Profile profile) => mode.Width == profile.Width && mode.Height == profile.Height &&
+        (Math.Abs(mode.Rate-profile.Fps)<=0.2 || (profile.Fps==60 && Math.Abs(mode.Rate-59)<=0.2));
+    public static Profile[] Available(DisplayInfo display, IEnumerable<Mode> windows, bool experimental) => Catalog.Where(profile =>
+        (experimental || profile == Baseline) && (display.Modes ?? []).Any(m => Supports(m,profile)) && windows.Any(m => Supports(m,profile))).ToArray();
+    public static int? RecommendDpi(DisplayInfo display, Profile profile)
+    {
+        if(display.WidthMm is < 50 or > 2500 || display.HeightMm is < 50 or > 2500) return null;
+        var ppi = Math.Sqrt((double)profile.Width*profile.Width+(double)profile.Height*profile.Height) /
+            (Math.Sqrt((double)display.WidthMm*display.WidthMm+(double)display.HeightMm*display.HeightMm)/25.4);
+        return ppi switch { <100=>100, <120=>125, <155=>150, _=>175 };
+    }
+}
+
+public sealed class BoxClient : IDisposable
+{
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower };
+    readonly HttpClient _http;
+    readonly string _token;
+    internal System.Net.IPAddress Address { get; }
+    internal string Fingerprint { get; }
+    internal string PairingToken => _token;
+    public BoxClient(string ip, string fingerprint, string token="")
+    {
+        if(!System.Net.IPAddress.TryParse(ip,out var address) || address.AddressFamily!=System.Net.Sockets.AddressFamily.InterNetwork) throw new ArgumentException(UiLanguage.Text("请输入接收端的 IPv4 地址。", "Enter the receiver IPv4 address."));
+        fingerprint=string.Concat(fingerprint.Where(c=>!char.IsWhiteSpace(c)&&c!=':')).ToLowerInvariant();
+        if(fingerprint.Length!=64 || !fingerprint.All(Uri.IsHexDigit)) throw new ArgumentException(UiLanguage.Text("请从接收端屏幕核对完整的 64 位指纹。", "Verify the full 64-character fingerprint on the receiver display."));
+        var expected=Convert.FromHexString(fingerprint);
+        var handler=new HttpClientHandler { UseProxy=false, AllowAutoRedirect=false, ServerCertificateCustomValidationCallback=(_,cert,_,_)=>
+            cert!=null && CryptographicOperations.FixedTimeEquals(expected,SHA256.HashData(cert.PublicKey.ExportSubjectPublicKeyInfo())) };
+        _http=new HttpClient(handler) { BaseAddress=new Uri($"https://{address}:47995"), Timeout=TimeSpan.FromSeconds(23) };
+        _token=token;
+        Address=address;
+        Fingerprint=fingerprint;
+    }
+    internal BoxClient AtAddress(System.Net.IPAddress address)=>new(address.ToString(),Fingerprint,_token);
+    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default)
+    {
+        using var request=new HttpRequestMessage(method,path);
+        if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
+        if(payload!=null) request.Content=JsonContent.Create(payload, options:Json);
+        using var response=await _http.SendAsync(request,cancellation);
+        if(!response.IsSuccessStatusCode)
+        {
+            var body=await response.Content.ReadAsStringAsync(cancellation);
+            string? code=null;
+            try
+            {
+                using var doc=JsonDocument.Parse(body);
+                if(doc.RootElement.ValueKind==JsonValueKind.Object&&doc.RootElement.TryGetProperty("error",out var err)&&err.ValueKind==JsonValueKind.String)
+                    code=err.GetString();
+            }
+            catch(JsonException) { }
+            throw new BoxRequestException(string.IsNullOrWhiteSpace(code) ? $"HTTP {(int)response.StatusCode}" : code);
+        }
+        return (await response.Content.ReadFromJsonAsync<T>(Json,cancellation)) ?? throw new InvalidOperationException(UiLanguage.Text("接收端未返回有效数据。", "The receiver returned no valid data."));
+    }
+    public Task<BoxInfo> Info(CancellationToken cancellation=default)=>Send<BoxInfo>(HttpMethod.Get,"/v1/info",cancellation:cancellation);
+    public async Task<string> Pair(string pin,CancellationToken cancellation=default)
+    {
+        if(pin.Length!=6||!pin.All(char.IsAsciiDigit)) throw new ArgumentException(UiLanguage.Text("请输入六位连接码。", "Enter the six-digit pairing code."));
+        var response=await Send<Dictionary<string,string>>(HttpMethod.Post,"/v1/pair",new{pin},cancellation);
+        if(!response.TryGetValue("token",out var token)||string.IsNullOrWhiteSpace(token))
+            throw new InvalidOperationException(UiLanguage.Text("接收端未返回有效配对凭据。", "The receiver did not return a valid pairing token."));
+        return token;
+    }
+    public Task<BoxStatus> Status(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Get,"/v1/status",cancellation:cancellation);
+    public Task<BoxStatus> WakeDisplay(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Post,"/v1/display/wake",cancellation:cancellation);
+    public Task<BoxStatus> SetIdleTimeout(int seconds)=>Send<BoxStatus>(HttpMethod.Put,"/v1/display/power",new {idle_seconds=seconds});
+    internal Task<BoxStatus> HostDisplayPower(bool asleep,CancellationToken cancellation=default) =>
+        Send<BoxStatus>(HttpMethod.Put,"/v2/display/host-power",new {state=asleep?"off":"on"},cancellation);
+    public Task<BoxStatus> Presence(string state,CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Put,"/v1/host/presence",new{state},cancellation);
+    public Task<VideoPairing> VideoPair(int videoPort=0,CancellationToken cancellation=default)=>Send<VideoPairing>(HttpMethod.Post,"/v1/video/pair",videoPort==0?null:new{video_port=videoPort},cancellation);
+    internal Task<VideoPairing> PairOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
+        Send<VideoPairing>(HttpMethod.Post, "/v2/output/pair", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort),cancellation);
+    internal Task<BoxStatus> ApplyOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
+        Send<BoxStatus>(HttpMethod.Put, "/v2/output/apply", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort, route.Profile),cancellation);
+    internal Task<BoxStatus> StopOutput(string connector,CancellationToken cancellation=default) =>
+        Send<BoxStatus>(HttpMethod.Post, "/v2/output/stop", new { connector },cancellation);
+    public Task<BoxStatus> Apply(long generation,Profile profile,string layout="extend",int videoPort=0,CancellationToken cancellation=default)
+    {
+        var request=new ApplyRequest(Guid.NewGuid().ToString("N"),generation,profile,layout,videoPort);
+        return Send<BoxStatus>(HttpMethod.Put,"/v1/session/apply",request,cancellation);
+    }
+
+    sealed record ApplyRequest(string RequestId,long DisplayGeneration,Profile StreamProfile,string Layout,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)] int VideoPort);
+    sealed record OutputRequest(string Connector, string EdidSha256, long DisplayGeneration, int VideoPort,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] Profile? StreamProfile = null);
+    public Task<BoxStatus> Stop(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Post,"/v1/session/stop",cancellation:cancellation);
+    public Task<Dictionary<string,object>> Unpair()=>Send<Dictionary<string,object>>(HttpMethod.Post,"/v1/unpair");
+    public void Dispose()=>_http.Dispose();
+}

@@ -1,0 +1,796 @@
+using ScreenBridge;
+using System.Net;
+using System.Runtime.InteropServices;
+using System.Text;
+
+Console.OutputEncoding=Encoding.UTF8;
+
+if(args.SequenceEqual(["--dual-output-markers"]))
+{
+    Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+    var targets=WindowsDisplay.FindVirtualDisplays().OrderBy(target=>target.MonitorId,StringComparer.OrdinalIgnoreCase).ToArray();
+    Require(targets.Length==2,"Two active independent virtual displays are required");
+    using var context=new ApplicationContext();
+    var colors=new[]{Color.Red,Color.Lime};
+    var windows=targets.Select((target,index)=>new Form{FormBorderStyle=FormBorderStyle.None,StartPosition=FormStartPosition.Manual,
+        Bounds=target.Bounds,TopMost=true,ShowInTaskbar=false,BackColor=colors[index]}).ToArray();
+    using var timer=new System.Windows.Forms.Timer{Interval=60_000};
+    timer.Tick+=(_,_)=>context.ExitThread();
+    try
+    {
+        foreach(var window in windows)window.Show();
+        Console.WriteLine("Two independent marker windows are visible");
+        timer.Start();
+        Application.Run(context);
+    }
+    finally{foreach(var window in windows)window.Dispose();}
+    return;
+}
+
+if(args.Contains("--marker"))
+{
+    Application.EnableVisualStyles();
+    var target=Screen.PrimaryScreen??throw new Exception("No primary display");
+    var testFault=args.Contains("--secondary");
+    var testExtend=testFault||args.Contains("--secondary-only");
+    var secondary=testExtend?Screen.AllScreens.Single(screen=>!screen.Primary):null;
+    var bounds=(secondary??target).Bounds;
+    var windowed=args.Contains("--windowed");
+    if(windowed)bounds=new Rectangle(bounds.X+16,bounds.Y+16,640,360);
+    using var primaryMarker=new Form{FormBorderStyle=FormBorderStyle.None,StartPosition=FormStartPosition.Manual,Bounds=target.Bounds,TopMost=true,ShowInTaskbar=false,BackColor=Color.Magenta};
+    using var frame=new MarkerWindow(windowed){FormBorderStyle=FormBorderStyle.None,StartPosition=FormStartPosition.Manual,Bounds=bounds,TopMost=true,ShowInTaskbar=false};
+    if(testFault){primaryMarker.Show();primaryMarker.Activate();}
+    void MaintainMarker()
+    {
+        if(testFault&&secondary is not null&&Screen.AllScreens.All(s=>s.DeviceName!=secondary.DeviceName))
+        {
+            frame.Hide();primaryMarker.TopMost=true;primaryMarker.BringToFront();
+        }
+    }
+    int phase=0;
+    frame.Paint+=(_,e)=>{var w=frame.ClientSize.Width/2;var h=frame.ClientSize.Height/2;e.Graphics.FillRectangle(Brushes.Red,0,0,w,h);e.Graphics.FillRectangle(Brushes.Lime,w,0,w,h);e.Graphics.FillRectangle(Brushes.Blue,0,h,w,h);e.Graphics.FillRectangle(Brushes.Yellow,w,h,w,h);if(args.Contains("--dynamic")){e.Graphics.FillRectangle(Brushes.White,phase%Math.Max(1,w-200),80,180,50);e.Graphics.FillRectangle(Brushes.Black,w+(phase*2)%Math.Max(1,w-180),h+80,160,50);}};
+    using var animate=new System.Windows.Forms.Timer{Interval=15};animate.Tick+=(_,_)=>{MaintainMarker();phase+=33;frame.Invalidate();};if(args.Contains("--dynamic")||testExtend)animate.Start();
+    using var keepVisible=new System.Windows.Forms.Timer{Interval=400};keepVisible.Tick+=(_,_)=>frame.RaiseWithoutActivation();if(windowed)keepVisible.Start();
+    var duration=Array.FindIndex(args,arg=>arg=="--duration");
+    using var timer=new System.Windows.Forms.Timer{Interval=duration>=0?checked(int.Parse(args[duration+1])*1000):args.Contains("--long")?75000:40000};
+    timer.Tick+=(_,_)=>frame.Close();timer.Start();frame.Shown+=(_,_)=>Console.WriteLine("Marker displayed");Application.Run(frame);return;
+}
+
+static void Require(bool condition, string message) { if(!condition) throw new Exception(message); }
+static IEnumerable<Control> Children(Control parent)
+{
+    foreach(Control child in parent.Controls)
+    {
+        yield return child;
+        foreach(var nested in Children(child))yield return nested;
+    }
+}
+static void VisitSettings(MainWindow window,Action<Form> visit)
+{
+    var entry=Children(window).OfType<Button>().Single(button=>button.Name=="OpenSettings");
+    VisitDialog(entry,"SettingsWindow",visit);
+}
+
+static void VisitDialog(Button entry,string name,Action<Form> visit)
+{
+    Exception? failure=null;
+    var opened=false;
+    entry.BeginInvoke(() => {
+        var dialog=Application.OpenForms.Cast<Form>().FirstOrDefault(form=>form.Name==name&&form.Visible);
+        if(dialog is null)return;
+        opened=true;
+        try { visit(dialog); }
+        catch(Exception error) { failure=error; }
+        finally
+        {
+            if(dialog.CancelButton is Button close)close.PerformClick();
+            if(dialog.Visible)dialog.DialogResult=DialogResult.Cancel;
+        }
+    });
+    Require(entry.Visible&&entry.Enabled,$"{name} must be available");
+    entry.PerformClick();
+    Require(opened,$"{name} did not open");
+    if(failure is not null)throw new Exception($"{name} interaction failed",failure);
+}
+if(args is ["--dashboard-readonly",var pairingPath,var screenshotPath])
+{
+    Application.EnableVisualStyles();
+    Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+    var data=Directory.CreateTempSubdirectory("screenbridge-dashboard-");
+    var copiedPairing=Path.Combine(data.FullName,"device.json");
+    File.Copy(pairingPath,copiedPairing);
+    File.WriteAllText(Path.Combine(data.FullName,"language.txt"),"zh-CN");
+    using var client=MainWindow.ReadPairing(copiedPairing).Client;
+    var manifest=new ReceiverPreferenceStore(data.FullName);
+    using var window=new MainWindow(data.FullName);
+    Exception? failure=null;
+    window.Shown+=async (_,_)=>{
+        try
+        {
+            var controls=Children(window).ToArray();
+            var grid=controls.OfType<DataGridView>().Single();
+            var save=controls.OfType<Button>().Single(button=>button.Name=="SaveDisplayPlan");
+            var primary=controls.OfType<Button>().Single(button=>button.Name=="ConnectDisplays");
+            var details=controls.OfType<Label>().Single(label=>label.Name=="DisplayDetails");
+            for(var retry=0;retry<80&&(grid.Rows.Count<2||!grid.Visible);retry++)await Task.Delay(100);
+            Require(grid.Visible&&grid.Rows.Count>=2,"Two physical displays were not loaded into the dashboard");
+            var row=grid.Rows.Cast<DataGridViewRow>().Single(item=>item.Tag is OutputSelection selection&&selection.Connector=="DP1");
+            Require(row.Cells[2].Value?.ToString()?.Contains("1280 × 800")==true,"Expected DP1 actual output in the grid");
+            Require(row.Cells[2].ToolTipText.Contains("1366 × 768"),"DP1 native mode was not kept separate");
+            grid.CurrentCell=row.Cells[4];
+            grid.Focus();
+            var enter=Message.Create(grid.Handle,0x0100,(nint)Keys.Enter,0);
+            Require(grid.PreProcessMessage(ref enter),"The grid should consume Enter on a details button");
+            Require(details.Visible&&details.Text.Contains("1366 × 768")&&details.Text.Contains("1280 × 800"),"Enter should expand DP1 mode details");
+            row.Cells[0].Value=true;
+            Require(manifest.Read(client).Selected is null&&save.Visible&&primary.Text=="保存并连接","Checking a display must produce an unsaved draft");
+            await Task.Delay(2250);
+            Require(row.Cells[0].Value is true&&details.Visible,"A refresh erased the draft or the open details");
+            save.PerformClick();
+            for(var retry=0;retry<50&&manifest.Read(client).Selected is null;retry++)await Task.Delay(100);
+            var saved=manifest.Read(client);
+            Require(saved.Selected?.Single().Connector=="DP1"&&!saved.ResumeRequested,"Saving must persist only DP1 without initiating a session");
+            Require(primary.Text=="连接 1 块显示器","The primary action should connect only the saved output");
+            Require(controls.OfType<RoundedCard>().Count(card=>card.Visible)==3&&primary is RoundedButton&&details is RoundedLabel,
+                "Dashboard surface controls are missing");
+            var add=controls.OfType<Button>().Single(button=>button.Name=="AddReceiver");
+            Require(add.Text=="+"&&add.AccessibleName=="添加接收端","The paired dashboard should keep a labelled add shortcut");
+            DashboardSnapshot.Save(window,screenshotPath);
+            VisitSettings(window,settings=>{
+                var items=Children(settings).ToArray();
+                Require(items.OfType<RoundedButton>().Single(button=>button.Name=="LanguageChinese").Selected,
+                    "The current language must be marked in Settings");
+                DashboardSnapshot.Save(settings,Path.ChangeExtension(screenshotPath,"settings.png"));
+                items.OfType<Button>().Single(button=>button.Name=="LanguageEnglish").PerformClick();
+                items.OfType<Button>().Single(button=>button.Name=="DeviceSettingsTab").PerformClick();
+                Require(items.OfType<ComboBox>().Single(box=>box.Name=="DisplayMode").Enabled&&
+                    items.OfType<Label>().Any(label=>label.Visible&&label.Text.Contains("192.168.9.18")),"Settings must identify the current device");
+                DashboardSnapshot.Save(settings,Path.ChangeExtension(screenshotPath,"diagnostics.png"));
+            });
+            window.ClientSize=new Size(820,570);
+            await Task.Delay(150);
+            var gridBounds=grid.RectangleToScreen(grid.ClientRectangle);
+            var primaryBounds=primary.RectangleToScreen(primary.ClientRectangle);
+            Require(primary.Text=="Connect 1 display"&&primaryBounds.Top>gridBounds.Bottom&&primaryBounds.Width>100,
+                "The English default plan should move below the display list in a narrow window");
+            Require(details.Visible&&details.Text.Contains("EDID native resolution"),"Open display details should translate in place");
+            if(OperatingSystem.IsWindowsVersionAtLeast(10,0,17763)&&!SystemInformation.HighContrast)
+                Require(WindowChrome.IsDark(window),"DWM did not accept the dark title bar setting");
+            Console.WriteLine("Passed live dashboard, saved plan, settings pages, English layout and dark Windows title bar. No stream was started.");
+        }
+        catch(Exception error) { failure=error; }
+        finally { window.Close(); }
+    };
+    try { Application.Run(window); }
+    finally
+    {
+        File.Delete(copiedPairing);
+        File.Delete(Path.Combine(data.FullName,"language.txt"));
+        File.Delete(Path.Combine(data.FullName,"last-receiver.txt"));
+        manifest.Remove(client);
+        var plans=Path.Combine(data.FullName,"receiver-plans");
+        if(Directory.Exists(plans))Directory.Delete(plans);
+        data.Delete();
+    }
+    if(failure is not null)throw new Exception("Dashboard read-only verification failed",failure);
+    return;
+}
+if(args is ["--isolated-capture-families",var testFolder])
+{
+    var production=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge");
+    var setup=new SetupPayload(production);
+    var displays=await setup.ReadDisplayOutputs();
+    var target=WindowsDisplay.Find()??throw new InvalidOperationException("Expected the existing isolated virtual display");
+    var id=SetupPayload.FindOutput(displays,target.MonitorId,target.Name)??Guid.Empty;
+    var main=SetupPayload.FindOutput(displays,WindowsDisplay.PrimaryMonitorId(),Screen.PrimaryScreen?.DeviceName);
+    Require(id!=Guid.Empty&&main is not null&&main!=id,"A non-primary virtual capture is required");
+    var source=Path.Combine(production,"capture");
+    var paths=new[]{49021,49053}.ToDictionary(port=>port,port=>Path.Combine(testFolder,port.ToString()));
+    foreach(var root in paths.Values)
+    {
+        Directory.CreateDirectory(root);
+        File.Copy(Path.Combine(source,"sunshine.exe"),Path.Combine(root,"sunshine.exe"),overwrite:true);
+        foreach(var asset in Directory.EnumerateFiles(Path.Combine(source,"assets"),"*",SearchOption.AllDirectories))
+        {
+            var path=Path.Combine(root,Path.GetRelativePath(source,asset));
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.Copy(asset,path,overwrite:true);
+        }
+    }
+    var receiver=IPAddress.Parse("192.168.9.18");
+    using var first=new ManagedCapture(production);
+    using var second=new ManagedCapture(production);
+    await first.Start(id,SetupPayload.CaptureHash,receiver,49021,paths[49021]);
+    await second.Start(id,SetupPayload.CaptureHash,receiver,49053,paths[49053]);
+    var address=HostComponents.LocalAddress(receiver)??throw new Exception("No LAN route");
+    Require(await HostComponents.SunshineResponds(address,48989)&&await HostComponents.SunshineResponds(address,49021)&&
+        await HostComponents.SunshineResponds(address,49053),"The production and isolated GameStream port families must coexist");
+    var cert1=File.ReadAllBytes(Path.Combine(paths[49021],"config","credentials","cacert.pem"));
+    var cert2=File.ReadAllBytes(Path.Combine(paths[49053],"config","credentials","cacert.pem"));
+    Require(!cert1.SequenceEqual(cert2),"The route servers must have independent credentials");
+    first.Stop();
+    Require(second.Running&&await HostComponents.SunshineResponds(address,49053)&&await HostComponents.SunshineResponds(address,48989),
+        "Stopping an isolated output stopped another capture server");
+    Console.WriteLine("Passed: production Sunshine and two isolated GameStream port families ran concurrently with separate identities.");
+    return;
+}
+if(args.SequenceEqual(["--offline-setup-probe"]))
+{
+    Require(SetupPayload.Bundled,"The Windows setup bundle has no payload");
+    using var driver=SetupPayload.Read("Driver");
+    Require(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(driver))==SetupPayload.DriverHash,"The signed driver archive changed");
+    var folder=Directory.CreateTempSubdirectory("wyse-setup-test-");
+    try
+    {
+        var setup=new SetupPayload(folder.FullName);
+        await setup.Prepare(extend:false);
+        using var capture=new ManagedCapture(folder.FullName);
+        Require(capture.Available,"No automatic display mapping was saved");
+        capture.VerifyDisplay("mirror");
+        await capture.EnsureStarted("mirror",IPAddress.Parse("192.168.9.18"));
+        Require(capture.IsReady("mirror"),"The bundled runtime could not start");
+        if(WindowsDisplay.Find() is not null)
+        {
+            await setup.Prepare(extend:true);
+            await capture.EnsureStarted("extend",IPAddress.Parse("192.168.9.18"));
+            Require(capture.IsReady("extend"),"The detected virtual screen could not start");
+        }
+        Console.WriteLine("Passed: clean user folder, offline payload, exact monitor binding and bundled capture startup");
+    }
+    finally { folder.Delete(recursive:true); }
+    return;
+}
+if(args.SequenceEqual(["--discover-wyse"]))
+{
+    var devices=await ReceiverDiscovery.Find();
+    foreach(var device in devices)Console.WriteLine($"Discovered Wyse at {device.Address}");
+    Require(devices.Any(device=>device.Address.Equals(IPAddress.Parse("192.168.9.18"))),"Automatic discovery did not find the live Wyse");
+    return;
+}
+if(args.SequenceEqual(["--enable-two-test-displays"]))
+{
+    Require(WindowsDisplay.TryEnableVirtualDisplays(2),"Could not activate two independent virtual displays without driver restart");
+    Console.WriteLine("Two independent virtual displays activated");
+    return;
+}
+if(args.SequenceEqual(["--check-exact-virtual-modes"]))
+{
+    var displays=WindowsDisplay.FindVirtualDisplays();
+    Require(displays.Count==2,"Expected two active virtual screens");
+    foreach(var display in displays)
+    {
+        var modes=WindowsDisplay.Modes(display);
+        Require(modes.Contains(new Mode(1366,768,60))&&modes.Contains(new Mode(1280,800,60)),"The reloaded driver did not expose both prepared modes");
+        Console.WriteLine($"{display.Name}: both 1366x768 and 1280x800 are available; current {WindowsDisplay.Current(display)}");
+    }
+    return;
+}
+if(args.SequenceEqual(["--detach-test-display"]))
+{
+    Require(WindowsDisplay.TryDetachSecondary(),"Windows could not detach the virtual secondary display");
+    Console.WriteLine("Detached virtual secondary display");
+    return;
+}
+if(args.SequenceEqual(["--display-identities"]))
+{
+    Console.WriteLine($"PrimaryMonitorId: {WindowsDisplay.PrimaryMonitorId()}");
+    Console.WriteLine($"VirtualDeviceId: {WindowsDisplay.Find()?.Id}");
+    Console.WriteLine($"VirtualMonitorId: {WindowsDisplay.Find()?.MonitorId}");
+    return;
+}
+if(args.SequenceEqual(["--receiver-status"]))
+{
+    var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge","device.json");
+    using var client=MainWindow.ReadPairing(path).Client;
+    var status=await client.Status();
+    var info=await client.Info();
+    Console.WriteLine($"Receiver: {status.State}, paired: {status.Paired}, alternate streaming: {info.AlternateStreaming}, {status.Display.Connector} {status.Display.Current.Width}x{status.Display.Current.Height} {status.Display.Current.Rate}Hz");
+    if(status.PowerState!=null)Console.WriteLine($"Display power: {status.PowerState}, idle timeout: {status.IdleSeconds}s");
+    foreach(var output in status.Displays??[])
+        Console.WriteLine($"Physical output {output.Connector}: {output.Current.Width}x{output.Current.Height} at ({output.X},{output.Y}), active={output.Active}, reported modes={output.Modes?.Length}, EDID={output.EdidSha256 is not null}");
+    return;
+}
+if(args.SequenceEqual(["--standby-cycle"]))
+{
+    var settings=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge");
+    using var client=MainWindow.ReadPairing(Path.Combine(settings,"device.json")).Client;
+    var initial=await client.Status();
+    Require(initial.State=="paused"&&initial.PowerState is "on" or "standby","Receiver must be paused with DPMS available");
+    var display=WindowsDisplay.Find()??throw new Exception("Virtual display missing");
+    using var capture=new ManagedCapture(settings);
+    try
+    {
+        await capture.EnsureStarted("extend",client.Address);
+        await ClientWaitForPower("standby",await client.SetIdleTimeout(60));
+        Console.WriteLine("STANDBY");
+        await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        var before=await client.Status();
+        Require(before.State=="paused"&&before.PowerState=="standby","Status or presence woke the display");
+        WindowsDisplay.Apply(display,Profiles.Baseline);
+        await client.Presence("online");
+        var applied=await client.Apply(before.DisplayGeneration,Profiles.Baseline,"extend",ManagedCapture.VideoPort);
+        Require(applied.PowerState=="on","Connect did not wake the receiver");
+        var readiness=System.Diagnostics.Stopwatch.StartNew();
+        while(readiness.Elapsed<TimeSpan.FromSeconds(20))
+        {
+            await Task.Delay(300);
+            applied=await client.Status();
+            if(applied.LastError is not null)throw new BoxRequestException(applied.LastError);
+            if(applied.State is "rendering_unverified" or "streaming")break;
+        }
+        Require(applied.PowerState=="on"&&applied.State is "rendering_unverified" or "streaming","Wyse did not decode after waking");
+        Console.WriteLine($"STREAMING {readiness.Elapsed.TotalSeconds:F2}s");
+        await Task.Delay(TimeSpan.FromSeconds(65));
+        var streaming=await client.Status();
+        Require(streaming.PowerState=="on"&&streaming.State is "rendering_unverified" or "streaming","Display powered down during streaming");
+        Console.WriteLine("ACTIVE 65s");
+        await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        await ClientWaitForPower("standby",await client.Stop());
+        Console.WriteLine("STANDBY AFTER PAUSE");
+        await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(15));
+    }
+    finally
+    {
+        await client.Stop();
+        await client.SetIdleTimeout(initial.IdleSeconds??120);
+    }
+    return;
+
+    async Task ClientWaitForPower(string expected,BoxStatus status)
+    {
+        var elapsed=System.Diagnostics.Stopwatch.StartNew();
+        while(status.PowerState!=expected&&elapsed.Elapsed<TimeSpan.FromSeconds(72))
+        {
+            await Task.Delay(1000);
+            status=await client.Status();
+        }
+        Require(status.PowerState==expected,$"Expected {expected}, got {status.PowerState}");
+    }
+}
+if((args.Length is 1 or 2)&&args[0]=="--managed-window-cycle")
+{
+    var folder=Environment.GetEnvironmentVariable("WYSE_TEST_SETTINGS")??Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge");
+    using var client=MainWindow.ReadPairing(Path.Combine(folder,"device.json")).Client;
+    Require((await client.Status()).State=="paused","The receiver is already in use");
+    var completion=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var thread=new Thread(()=>
+    {
+        Application.EnableVisualStyles();
+        using var window=new MainWindow(folder);
+        window.Shown+=async (_,_)=>
+        {
+            try
+            {
+                var layout=window;
+                var connect=Children(window).OfType<Button>().Single(button=>button.Name=="ConnectDisplays");
+                async Task ClickWhenReady(Button button)
+                {
+                    for(var retry=0;retry<50&&!button.Enabled;retry++)await Task.Delay(100);
+                    Require(button.Enabled&&button.Visible,$"Windows action is unavailable: {button.Text}");
+                    button.PerformClick();
+                }
+                foreach(var index in new[]{1,0,1,0})
+                {
+                    VisitSettings(window,settings=>{
+                        Children(settings).OfType<Button>().Single(button=>button.Name=="DeviceSettingsTab").PerformClick();
+                        Children(settings).OfType<ComboBox>().Single(box=>box.Name=="DisplayMode").SelectedIndex=index;
+                    });
+                    var expected=index==1?"mirror":"extend";
+                    var timer=System.Diagnostics.Stopwatch.StartNew();
+                    await ClickWhenReady(connect);
+                    BoxStatus status;
+                    do
+                    {
+                        await Task.Delay(500);
+                        status=await client.Status();
+                        if(status.LastError is not null)throw new BoxRequestException(status.LastError);
+                        if(status.Layout==expected&&status.State is "rendering_unverified" or "streaming")break;
+                    } while(timer.Elapsed<TimeSpan.FromSeconds(40));
+                    var labels=string.Join(" | ",Children(layout).OfType<Label>().Where(label=>label.Text.Contains('\n')||label.ForeColor==ScreenBridgeTheme.Warning).Select(label=>label.Text.Replace('\n',' ')));
+                    Require(status.Layout==expected&&status.State is "rendering_unverified" or "streaming",$"The Windows window did not start {expected}. Receiver {status.State}. {labels}");
+                    Console.WriteLine($"Windows window selected {expected}, decoded after {timer.Elapsed.TotalSeconds:F2} s");
+                    await Task.Delay(800);
+                }
+                if(args.Contains("--fault-recovery"))
+                {
+                    var previous=(await client.Status()).RequestId;
+                    Console.WriteLine("RECOVERY ARMED");
+                    await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                    var timer=System.Diagnostics.Stopwatch.StartNew();
+                    BoxStatus status;
+                    do
+                    {
+                        await Task.Delay(500);
+                        status=await client.Status();
+                    } while((status.RequestId==previous||status.Layout!="extend"||status.State is not ("rendering_unverified" or "streaming"))&&timer.Elapsed<TimeSpan.FromSeconds(35));
+                    Require(status.RequestId!=previous&&status.Layout=="extend"&&status.State is "rendering_unverified" or "streaming","The Windows window did not recover after the Wyse player stopped");
+                    Console.WriteLine($"Windows restored the extended stream in {timer.Elapsed.TotalSeconds:F2} s");
+                }
+                await ClickWhenReady(connect);
+                await Task.Delay(3500);
+                Require((await client.Status()).State=="paused","The Windows window did not leave the receiver paused");
+                Console.WriteLine("Mirror / extend switching and pause passed from the Windows window");
+                completion.TrySetResult();
+            }
+            catch(Exception error) { completion.TrySetException(error); }
+            finally { window.Close(); }
+        };
+        Application.Run(window);
+    });
+    thread.SetApartmentState(ApartmentState.STA);
+    thread.IsBackground=true;
+    thread.Start();
+    try { await completion.Task.WaitAsync(TimeSpan.FromMinutes(4)); }
+    finally
+    {
+        await client.Stop();
+        Require(thread.Join(TimeSpan.FromSeconds(8)),"The managed Windows window did not shut down");
+    }
+    return;
+}
+if(args.SequenceEqual(["--secondary-marker-check"]))
+{
+    var virtualScreen=WindowsDisplay.Find()??throw new Exception("VDD target missing");
+    var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge","device.json");
+    using var client=MainWindow.ReadPairing(path).Client;
+    var current=await client.Status();Require(current.State=="paused","The receiver is already in use");
+    WindowsDisplay.Apply(virtualScreen,Profiles.Baseline);
+    try
+    {
+        await client.Presence("online");
+        await client.Apply(current.DisplayGeneration,Profiles.Baseline,"extend");
+        for(int i=0;i<30;i++)
+        {
+            await Task.Delay(400);current=await client.Status();
+            if(current.LastError is not null)throw new BoxRequestException(current.LastError);
+            if(current.State=="rendering_unverified")break;
+        }
+        Require(current.State=="rendering_unverified","Secondary stream decoder did not start");
+        Console.WriteLine("Secondary stream active");
+        await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+        current=await client.Status();Console.WriteLine($"Receiver state before stop: {current.State}");
+    }
+    finally { await client.Stop(); }
+    return;
+}
+if(args.Length==2&&args[0]=="--mirror-cycle")
+{
+    var count=int.Parse(args[1]);Require(count is >=1 and <=12,"Expected 1–12 cycles");
+    var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge","device.json");
+    using var client=MainWindow.ReadPairing(path).Client;
+    Require((await client.Status()).State=="paused","The receiver is already in use");
+    CaptureGuard.VerifyMirror();
+    for(int i=0;i<count;i++)
+    {
+        var elapsed=System.Diagnostics.Stopwatch.StartNew();
+        var current=await client.Status();
+        try
+        {
+            await client.Presence("online");
+            var applied=await client.Apply(current.DisplayGeneration,Profiles.Baseline,"mirror");
+            Require(applied.Layout=="mirror"&&applied.State=="starting","Mirror request did not start");
+            for(int sample=0;sample<40;sample++)
+            {
+                await Task.Delay(350);current=await client.Status();
+                if(current.LastError!=null)throw new BoxRequestException(current.LastError);
+                if(current.State is "rendering_unverified" or "streaming")break;
+            }
+            Require(current.State is "rendering_unverified" or "streaming","The decoder did not start");
+            Console.WriteLine($"Cycle {i+1}: decoded remote stream in {elapsed.ElapsedMilliseconds} ms");
+            await Task.Delay(1200);
+        }
+        finally { Require((await client.Stop()).State=="paused","Windows could not pause the session"); }
+        Require((await client.Presence("online")).State=="paused","Presence unexpectedly resumed a paused receiver");
+    }
+    Console.WriteLine($"Passed: {count} Windows-initiated mirror cycles with pause and explicit reconnect.");
+    return;
+}
+if(args.SequenceEqual(["--mirror-reconnect"]))
+{
+    var path=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge","device.json");
+    using var client=MainWindow.ReadPairing(path).Client;
+    var current=await client.Status();Require(current.State=="paused","The receiver is already in use");
+    CaptureGuard.VerifyMirror();
+    try
+    {
+        await client.Presence("online");
+        var applied=await client.Apply(current.DisplayGeneration,Profiles.Baseline,"mirror");
+        Require(applied.Layout=="mirror"&&applied.State=="starting","Mirror request did not start");
+        for(int i=0;i<20;i++)
+        {
+            await Task.Delay(700);current=await client.Status();
+            if(current.LastError!=null)throw new BoxRequestException(current.LastError);
+            if(current.State is "rendering_unverified" or "streaming")break;
+        }
+        Require(current.State is "rendering_unverified" or "streaming","Saved pairing could not start mirror");
+        Console.WriteLine("Mirror active");
+        await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(20));
+    }
+    finally { Require((await client.Stop()).State=="paused","Windows could not stop mirror"); }
+    return;
+}
+if(args.Length==2&&args[0] is "--host-status" or "--prepare-host")
+{
+    var address=IPAddress.Parse(args[1]);
+    var readiness=args[0]=="--host-status"?await HostComponents.CheckAsync(address):await HostComponents.StartAndCheckAsync(address);
+    Console.WriteLine($"Sunshine: {readiness.Sunshine}, virtual driver: {readiness.DriverPresent}, active virtual display: {readiness.Display is not null}, route: {readiness.Address}");
+    Require(readiness.Sunshine,"Sunshine did not pass GameStream health check");
+    return;
+}
+if(args.Length==3&&args[0] is "--probe" or "--mirror-handoff")
+{
+    var fingerprint=args[2];var pin=Console.ReadLine()??throw new Exception("Missing temporary test PIN");
+    using var publicClient=new BoxClient(args[1],fingerprint);var info=await publicClient.Info();Require(info.Pairing,"Temporary receiver not available for pairing");
+    var token=await publicClient.Pair(pin);using var pairedClient=new BoxClient(args[1],fingerprint,token);
+    var status=await pairedClient.Status();Require(status.Paired&&status.Display.Current.Width==1920,"Unexpected receiver mode or state");
+    if(args[0]=="--mirror-handoff")
+    {
+        bool retained=false;
+        try
+        {
+            CaptureGuard.VerifyMirror();
+            await pairedClient.Presence("online");
+            var applied=await pairedClient.Apply(status.DisplayGeneration,Profiles.Baseline,"mirror");
+            Require(applied.Layout=="mirror"&&applied.State=="starting","Mirror request did not start");
+            for(int i=0;i<20;i++)
+            {
+                await Task.Delay(700);status=await pairedClient.Status();
+                if(status.LastError!=null)throw new BoxRequestException(status.LastError);
+                if(status.State is "rendering_unverified" or "streaming")break;
+            }
+            Require(status.State is "rendering_unverified" or "streaming","Receiver did not start decoding");
+            Console.WriteLine("Windows started the verified mirror session without receiver input.");
+            await Task.Delay(4800);
+            var paused=await pairedClient.Stop();Require(paused.State=="paused","Windows could not stop the mirror session");
+            MainWindow.SavePairing(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge"),args[1],fingerprint,token);
+            retained=true;
+            Console.WriteLine("Windows stopped the session, and the receiver pairing was saved for the tray.");
+        }
+        finally { if(!retained)await pairedClient.Unpair(); }
+        return;
+    }
+    Require((await pairedClient.Stop()).State=="paused","Pause failed");Require((await pairedClient.Presence("online")).State=="paused","Presence resumed paused box");
+    await pairedClient.Unpair();try{await pairedClient.Status();throw new Exception("Revoked credential accepted");}catch(BoxRequestException ex) when(ex.Code=="AUTH_EXPIRED"){}
+    Console.WriteLine("Passed: real Windows-to-Wyse TLS pinning, pairing, display status, pause, presence and revocation.");return;
+}
+var screen=new DisplayInfo("DP-3",597,336,new Mode(2560,1440,59.94),[new(2560,1440,59.94),new(1920,1080,60)]);
+var primaryCapture=Guid.NewGuid();
+var virtual1=Guid.NewGuid();
+var virtual2=Guid.NewGuid();
+var virtual3=Guid.NewGuid();
+var lowMode=new Mode(1280,720,59.94);
+var display2=new DisplayInfo("HDMI1",0,0,new Mode(1366,768,59.79),[new Mode(1366,768,59.79),lowMode],EdidSha256:"output-2");
+var display3=screen with {Connector="DP-4",EdidSha256="output-3"};
+DisplayLayoutPlan.VirtualDisplay[] virtuals=[new("monitor-1",virtual1,[new(1920,1080,60)]),
+    new("monitor-2",virtual2,[new(1280,720,60)]),new("monitor-3",virtual3,[new(1920,1080,60)])];
+DisplayLayoutPlan.Binding[] bindings=[new("DP-3",null,"monitor-1",0),new("HDMI1","output-2","monitor-2",2),new("DP-4","output-3","monitor-3",1)];
+var plan=DisplayLayoutPlan.Create([display3,display2,screen],virtuals,bindings,primaryCapture);
+Require(plan.Routes.Count==3&&plan.Unavailable.Count==0,"Three independently mapped displays did not get routes");
+Require(plan.Routes.Select(route=>route.VideoPort).SequenceEqual([48989,49021,49053]),"Sunshine port families overlap or depend on enumeration order");
+Require(plan.Routes.Single(route=>route.Connector=="HDMI1").Profile.Width==1280,"Second display did not negotiate its shared 720p mode");
+var missing=DisplayLayoutPlan.Create([screen,display2,display3],virtuals[..2],bindings,primaryCapture);
+Require(missing.Routes.Count==2&&missing.Unavailable.SequenceEqual(["DP-4"]),"An absent virtual display affected independent routes");
+Require(missing.Routes.Single(route=>route.Connector=="HDMI1").VideoPort==49053,"An unrelated display loss changed a surviving port");
+var wrong=DisplayLayoutPlan.Create([screen,display2],virtuals,bindings,virtual1);
+Require(wrong.Unavailable.Contains("DP-3")&&!wrong.Routes.Any(route=>route.CaptureId==virtual1),"A route selected the physical primary capture target");
+var duplicate=DisplayLayoutPlan.Create([screen,display2],virtuals,[new("DP-3",null,"monitor-1",0),new("HDMI1","output-2","monitor-1",1)],primaryCapture);
+Require(duplicate.Routes.Count==0,"A virtual monitor was assigned to multiple outputs");
+var replaced=DisplayLayoutPlan.Create([screen,display2 with {EdidSha256="replacement"}],virtuals,bindings,primaryCapture);
+Require(replaced.Unavailable.SequenceEqual(["HDMI1"]),"A replacement monitor inherited a verified binding");
+var reassigned=DisplayLayoutPlan.Bind([screen,display3],virtuals[..2],bindings);
+Require(reassigned.Single(binding=>binding.Connector=="DP-3")==bindings[0]&&
+    reassigned.Single(binding=>binding.Connector=="DP-4").MonitorPath=="monitor-2", "Hot-plugged output should use a free monitor without renumbering a healthy route");
+var reservations=new DisplayReservations();
+var deskA=reservations.Bind("receiver-a",[screen,display2],virtuals,[]);
+var deskB=reservations.Bind("receiver-b",[screen],virtuals,[]);
+Require(deskA.Length==2&&deskB.Length==1&&reservations.Required("receiver-a",1)==2&&
+    deskA.All(binding=>binding.Slot!=deskB[0].Slot&&binding.MonitorPath!=deskB[0].MonitorPath),
+    "Two receivers with the same connector name received conflicting Windows resources");
+var stillConnected=reservations.Bind("receiver-a",[screen],virtuals,deskA);
+var reused=reservations.Bind("receiver-c",[screen],virtuals,[]);
+Require(stillConnected.Single()==deskA.Single(binding=>binding.Connector==screen.Connector)&&reused.Length==1,
+    "The released screen should be available to another receiver without moving the surviving display");
+var savedOptions=new ReceiverPreferences([OutputSelection.From(display2)],ResumeAtSignIn:true,ResumeRequested:true);
+var inventory=new BoxStatus("test",1,"waiting_host",screen,null,null,null,true,null,null,[screen,display2,display3]);
+Require(savedOptions.Eligible(inventory).SequenceEqual([display2]),"Only checked physical outputs may use a virtual display");
+var movedScreen=display2 with {Connector="DP1",Active=true,Native=new(1366,768,59.79),Current=new(1366,768,59.79),Modes=[new(1024,768,60)]};
+Require(savedOptions.Eligible(inventory with {Displays=[screen,movedScreen]}).SequenceEqual([movedScreen]),
+    "A unique EDID must retain the physical screen selection after a port change");
+Require(savedOptions.Eligible(inventory with {Displays=[movedScreen,movedScreen with {Connector="DP2"}]}).Length==0,
+    "Duplicate EDIDs are insufficient for migrating a connector selection");
+var movedBindings=DisplayLayoutPlan.FollowDisplayIdentities(bindings,[screen,movedScreen]);
+var restoredRoute=DisplayLayoutPlan.Create([screen,movedScreen],virtuals,movedBindings,primaryCapture).Routes.Single(route=>route.Connector=="DP1");
+Require(restoredRoute.VideoPort==49053&&restoredRoute.CaptureId==virtual2&&restoredRoute.Profile.Width==1280,
+    "Hotplug must preserve the stream identity and distinguish scaling from the physical scan-out resolution");
+var exactPlan=DisplayLayoutPlan.Create([movedScreen],[virtuals[1] with {Modes=[new(1366,768,60)]}],movedBindings,primaryCapture,exact:true);
+Require(exactPlan.Routes.Single().Profile is {Width:1366,Height:768,Fps:60},"An available 1366x768 scan-out must produce a matching capture and stream");
+Require(DisplayLayoutPlan.Create([movedScreen],virtuals,movedBindings,primaryCapture,exact:true).Routes.Count==0,"An exact output route must not silently rescale to 720p");
+Require(savedOptions.Eligible(inventory with {Displays=[movedScreen with {SharedEdid=true}]}).Length==0,"A previously duplicated EDID must not migrate even when one screen is unplugged");
+Require(VirtualDisplaySetup.TryParseMode("1366x768@60",out var customMode)&&customMode==new Mode(1366,768,60)&&
+    !VirtualDisplaySetup.TryParseMode("1367x768@60",out _),"Virtual driver mode configuration must accept validated even dimensions");
+Require(savedOptions.Eligible(inventory with { Displays=[screen,display2 with { EdidSha256="replacement" }] }).Length==0,
+    "A different monitor must not inherit a saved selection through the same connector");
+Require((savedOptions with {Selected=[]}).Eligible(inventory).Length==0,"An explicitly empty selection must survive reload");
+var prefFolder=Directory.CreateTempSubdirectory("screenbridge-preferences-");
+try
+{
+    var store=new ReceiverPreferenceStore(prefFolder.FullName);
+    using var first=new BoxClient("192.0.2.1",new string('a',64));
+    using var second=new BoxClient("192.0.2.2",new string('b',64));
+    store.Save(first,savedOptions);
+    store.Save(second,new ReceiverPreferences([],FollowWindows:false));
+    var restored=new ReceiverPreferenceStore(prefFolder.FullName);
+    Require(restored.Read(first).Resume&&restored.Read(first).Eligible(inventory).SequenceEqual([display2])&&
+        !restored.Read(second).Resume&&!restored.Read(second).FollowWindows,"Selections and sign-in intent must remain independent per receiver");
+    store.Save(first,savedOptions with {ResumeRequested=false});
+    Require(!restored.Read(first).Resume&&restored.Read(first).Eligible(inventory).SequenceEqual([display2]),"Disconnect must clear restart intent while retaining selection");
+    using var moved=first.AtAddress(second.Address);
+    Require(restored.Read(moved).Selected!.SequenceEqual(savedOptions.Selected!)&&restored.Read(second).Selected!.Length==0,
+        "A receiver moving addresses must retain its selection without inheriting another receiver's plan");
+    var oldPath=Path.Combine(prefFolder.FullName,"receivers","192.0.2.9","preferences.json");
+    Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!);
+    File.WriteAllText(oldPath,System.Text.Json.JsonSerializer.Serialize(savedOptions));
+    using var legacy=new BoxClient("192.0.2.9",new string('c',64));
+    Require(store.HasLegacy(legacy)&&store.Read(legacy).Selected is null,"Legacy plan must await authenticated migration");
+    store.AdoptLegacy(legacy);
+    Require(store.Read(legacy).Resume&&store.Read(legacy).Selected!.SequenceEqual(savedOptions.Selected!),"Verified legacy plan was not migrated");
+}
+finally { prefFolder.Delete(recursive:true); }
+using(var windowsPower=new WindowsPower())
+{
+    var data=Marshal.AllocHGlobal(24);
+    try
+    {
+        Marshal.StructureToPtr(new Guid("2b84c20e-ad23-4ddf-93db-05ffbd7efca5"),data,false);
+        Marshal.WriteInt32(data,16,4);
+        var displayEvent=Message.Create(IntPtr.Zero,0x0218,(nint)0x8013,data);
+        Marshal.WriteInt32(data,20,0);
+        Require(windowsPower.Process(displayEvent)&&windowsPower.Asleep,"Windows display-off was not propagated");
+        windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,4,0));
+        Marshal.WriteInt32(data,20,2);
+        Require(!windowsPower.Process(displayEvent)&&windowsPower.Asleep,"Dimmed display must not cancel system suspend");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,0x12,0))&&!windowsPower.Asleep,"Resume did not restore the powered-on display state");
+    }
+    finally { Marshal.FreeHGlobal(data); }
+}
+var driverConfig=System.Xml.Linq.XDocument.Parse("<vdd_settings><monitors><count>1</count></monitors><resolutions><resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution></resolutions></vdd_settings>");
+VirtualDisplaySetup.Apply(driverConfig,3);
+VirtualDisplaySetup.Apply(driverConfig,2);
+Require((int?)driverConfig.Descendants("count").Single()==3&&driverConfig.Descendants("resolution").Count()==2&&
+    driverConfig.Descendants("width").Select(width=>(int)width).SequenceEqual([1920,1280]), "Configuring the virtual display count or 720p mode was not idempotent");
+Console.WriteLine("Passed: three independent output routes, stable ports, per-output profiles, hot-plug reassignment and virtual driver configuration.");
+var testId=Guid.NewGuid();
+var detectedOutput=new SetupPayload.DisplayOutput(@"\\.\DISPLAY1","known monitor",testId);
+Require(SetupPayload.FindOutput([detectedOutput],"Known monitor",@"\\.\display1")==testId,"Exact monitor matching failed");
+Require(SetupPayload.FindOutput([detectedOutput,detectedOutput with { Monitor="mirrored monitor", Id=Guid.NewGuid() }],"known monitor",detectedOutput.Source)==null,"Cloned capture source accepted");
+Require(SetupPayload.FindOutput([detectedOutput],"another monitor",detectedOutput.Source)==null,"Wrong monitor accepted");
+var scan=ReceiverDiscovery.Subnet(IPAddress.Parse("192.168.9.40"),24).ToArray();
+Require(scan.Length==253&&scan.Contains(IPAddress.Parse("192.168.9.18"))&&!scan.Contains(IPAddress.Parse("192.168.9.40")),"Private subnet is wrong");
+Require(!ReceiverDiscovery.Subnet(IPAddress.Parse("8.8.8.8"),24).Any(),"A public subnet became accessible to discovery");
+var recovery=new StreamRecovery();
+var waiting=new BoxStatus("test",1,"waiting_host",screen,null,"PLAYER_EXIT",null,true,null,null);
+Require(recovery.ShouldRetry(waiting,1000),"Unexpected player exit did not trigger recovery");
+recovery.RecordAttempt(1000);
+Require(!recovery.ShouldRetry(waiting,2500)&&recovery.ShouldRetry(waiting,3000),"Recovery backoff was not respected");
+recovery.RecordAttempt(3000);
+Require(!recovery.ShouldRetry(waiting with {LastError="FIRST_FRAME_TIMEOUT"},5000),"Backoff did not increase after repeated errors");
+Require(recovery.ShouldRetry(waiting with {LastError="FIRST_FRAME_TIMEOUT"},7000),"First-frame timeout did not trigger recovery");
+Require(!recovery.ShouldRetry(waiting with {State="paused"},7000),"Recovery would resume an explicitly paused session");
+Require(!recovery.ShouldRetry(waiting with {LastError="VIDEO_PAIR_REQUIRED"},7000),"Recovery would retry missing video authorization");
+var active=waiting with {State="rendering_unverified",LastError=null};
+Require(!recovery.ShouldRetry(active,8000)&&!recovery.ShouldRetry(active,23000),"Recovery retried an active decoder");
+Require(recovery.ShouldRetry(waiting,24000),"Recovery was not available after the stream worked again");
+recovery.RecordAttempt(24000);
+Require(recovery.ShouldRetry(waiting,26000),"Stable playback did not reset the recovery backoff");
+var hostModes=new Mode[]{new(2560,1440,60),new(1920,1080,60)};
+Require(Profiles.Available(screen,hostModes,false).SequenceEqual([Profiles.Baseline]),"Unverified 2K profile exposed");
+Require(Profiles.Available(screen,hostModes,true).SequenceEqual([new Profile(2560,1440,60,30000),Profiles.Baseline]),"Intersection is wrong");
+Require(Profiles.Available(screen,[new(1280,720,60)],true).Length==0,"Unsupported mode allowed");
+Require(Profiles.RecommendDpi(screen,new Profile(2560,1440,60,30000))==125,"27-inch QHD recommendation is wrong");
+Require(Profiles.RecommendDpi(screen with {WidthMm=0},Profiles.Baseline)==null,"Invalid EDID dimensions accepted");
+Require(Profiles.Supports(new Mode(1920,1080,59.94),Profiles.Baseline),"59.94 should match 60 fps");
+Require(Profiles.Supports(new Mode(1920,1080,59),Profiles.Baseline),"Windows integer 59 Hz should match 60 fps");
+Require(ReceiverDiscovery.Subnet(IPAddress.Parse("169.254.10.2"),24).Contains(IPAddress.Parse("169.254.10.1")),"Link-local direct-cable subnet should be scannable");
+Require(ReceiverDiscovery.IsScanCandidateInterface(System.Net.NetworkInformation.NetworkInterfaceType.GigabitEthernet,"Ethernet","Realtek USB GbE")&&
+    !ReceiverDiscovery.IsScanCandidateInterface(System.Net.NetworkInformation.NetworkInterfaceType.Ethernet,"vEthernet (WSL)","Hyper-V Virtual Ethernet Adapter"),"Network interface scan filter failed");
+var cacheDir=Directory.CreateTempSubdirectory("wyse-hash-cache-");
+try
+{
+    var sample=Path.Combine(cacheDir.FullName,"probe.bin");
+    File.WriteAllBytes(sample,[1,2,3,4]);
+    var h1=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData([1,2,3,4]));
+    Require(SetupPayload.Matches(sample,h1)&&SetupPayload.Matches(sample,h1),"Cached hash check failed");
+    File.WriteAllBytes(sample,[1,2,3,4,5]);
+    Require(!SetupPayload.Matches(sample,h1),"Stale hash cache was not invalidated on size change");
+    var multiDir=Path.Combine(cacheDir.FullName,"capture-outputs","49021","config");
+    Directory.CreateDirectory(multiDir);
+    var stateFile=Path.Combine(multiDir,"sunshine_state.json");
+    File.WriteAllText(stateFile,"""{"root":{"uniqueid":"u1","named_certs":[{"name":"Wyse 0123456789abcdef0123456789abcdef","uuid":"a"},{"name":"Other Client","uuid":"b"}]}}""");
+    using var cleanupController=new MultiDisplay(cacheDir.FullName,new SetupPayload(cacheDir.FullName),new DisplayReservations());
+    cleanupController.RevokeOfflineOutputPairings("0123456789abcdef0123456789abcdef");
+    var updatedState=File.ReadAllText(stateFile);
+    Require(!updatedState.Contains("0123456789abcdef0123456789abcdef")&&updatedState.Contains("Other Client"),"Offline multi-output pairing revocation failed");
+}
+finally { cacheDir.Delete(recursive:true); }
+try { using var client=new BoxClient("192.168.1.99","deadbeef"); throw new Exception("Short fingerprint accepted"); }
+catch(ArgumentException) { }
+Require(UiLanguage.FromCulture("zh-Hans-CN")=="zh-CN"&&UiLanguage.FromCulture("en-US")=="en","Incorrect language defaults");
+using(var good=new MemoryStream(Encoding.UTF8.GetBytes("<root status_code=\"200\"><hostname>test</hostname></root>")))
+    Require(HostComponents.IsSunshineResponse(good),"Valid Sunshine health response rejected");
+using(var error=new MemoryStream(Encoding.UTF8.GetBytes("<root status_code=\"503\"/>")))
+    Require(!HostComponents.IsSunshineResponse(error),"Valid HTTP transport misidentified as Sunshine readiness");
+using(var other=new MemoryStream(Encoding.UTF8.GetBytes("<root status_code=\"200\"><hostname>old-process</hostname></root>")))
+    Require(!HostComponents.IsSunshineResponse(other,"new-process"),"A different Sunshine process was accepted for managed capture");
+using(var owned=new MemoryStream(Encoding.UTF8.GetBytes("<root status_code=\"200\"><hostname>new-process</hostname></root>")))
+    Require(HostComponents.IsSunshineResponse(owned,"new-process"),"The managed Sunshine readiness name was rejected");
+var languageTest=Directory.CreateTempSubdirectory("wyse-language-test-");
+try
+{
+    var setting=Path.Combine(languageTest.FullName,"language.txt");
+    File.WriteAllText(setting,"zh-CN");
+    using(var window=new MainWindow(languageTest.FullName))
+    {
+        Require(window.Text=="屏桥 · ScreenBridge","Chinese startup title missing");
+        window.Show();
+        var addButtons=Children(window).OfType<Button>().Where(button=>button.Name is "AddReceiver" or "AddFirstReceiver").ToArray();
+        Require(addButtons.Length==2,"A new setup must have two add-receiver entries");
+        foreach(var add in addButtons)VisitDialog(add,"PairReceiver",dialog=>
+            Require(Children(dialog).OfType<TextBox>().Any(input=>input.Name=="ReceiverIp"&&input.Visible),"Add receiver should open IPv4 entry"));
+        VisitSettings(window,settings=>{
+            Children(settings).OfType<Button>().Single(c=>c.Name=="LanguageEnglish").PerformClick();
+            Children(settings).OfType<Button>().Single(c=>c.Name=="DeviceSettingsTab").PerformClick();
+            Require(!Children(settings).OfType<ComboBox>().Single(c=>c.Name=="DisplayMode").Enabled,"Receiver settings should be disabled without a receiver");
+            Require(Children(settings).OfType<Button>().Any(button=>button.Name=="PrepareWindows"&&button.Text=="Prepare Windows"&&button.Enabled),
+                "Windows setup should remain available without a receiver");
+        });
+        Require(window.Text=="ScreenBridge"&&Children(window).OfType<Button>().Any(c=>c.Text=="Add receiver"),"Live English update failed");
+        Require(UiLanguage.State("paused")=="Paused"&&new BoxRequestException("AUTH_EXPIRED").Message.Contains("Pair again"),"English status or error missing");
+    }
+    using(var window=new MainWindow(languageTest.FullName))
+    {
+        Require(window.Text=="ScreenBridge","English preference did not survive reload");
+        window.Show();
+        VisitSettings(window,settings=>Children(settings).OfType<Button>().Single(c=>c.Name=="LanguageChinese").PerformClick());
+        Require(window.Text=="屏桥 · ScreenBridge"&&File.ReadAllText(setting)=="zh-CN","Chinese switch back failed");
+    }
+}
+finally{if(File.Exists(Path.Combine(languageTest.FullName,"language.txt")))File.Delete(Path.Combine(languageTest.FullName,"language.txt"));languageTest.Delete();}
+Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
+Console.WriteLine("Passed: Windows Chinese/English interface switch and saved language reload.");
+Console.WriteLine("Passed: automatic retry backoff, stable recovery, and pause isolation.");
+
+static class DashboardSnapshot
+{
+    internal static void Save(Form form,string path)
+    {
+        form.Refresh();
+        using var image=new Bitmap(form.Width,form.Height);
+        using(var graphic=Graphics.FromImage(image))
+        {
+            var dc=graphic.GetHdc();
+            bool printed;
+            try { printed=PrintWindow(form.Handle,dc,2); }
+            finally { graphic.ReleaseHdc(dc); }
+            if(!printed)form.DrawToBitmap(image,new Rectangle(Point.Empty,image.Size));
+        }
+        image.Save(path,System.Drawing.Imaging.ImageFormat.Png);
+    }
+
+    [DllImport("user32.dll")]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool PrintWindow(nint window,nint dc,uint flags);
+}
+
+sealed class MarkerWindow(bool windowed) : Form
+{
+    protected override bool ShowWithoutActivation => windowed;
+
+    internal void RaiseWithoutActivation()
+    {
+        const uint NoMoveOrResizeOrActivate=0x13;
+        SetWindowPos(Handle,new IntPtr(-1),0,0,0,0,NoMoveOrResizeOrActivate);
+    }
+
+    [DllImport("user32.dll")]
+    static extern bool SetWindowPos(IntPtr window, IntPtr insertAfter, int x, int y, int width, int height, uint flags);
+}

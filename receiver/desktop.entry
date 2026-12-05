@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=ScreenBridge Receiver
+Name[zh_CN]=屏桥接收端
+Comment=Pair with Sunshine and test an extended display
+Comment[zh_CN]=配对 Sunshine 并测试局域网扩展屏
+TryExec=/usr/bin/wyse-receiver
+Exec=/usr/bin/wyse-receiver panel
+Icon=video-display
+Terminal=false
+Categories=AudioVideo;Network;

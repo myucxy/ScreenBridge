@@ -1,0 +1,240 @@
+name: Auto Tag & Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional semantic version override (without v prefix, e.g. 0.2.1). Defaults to VERSION file.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: screenbridge-release
+  cancel-in-progress: false
+
+jobs:
+  resolve-and-tag:
+    name: Resolve Version & Check Tag
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and validate SemVer
+        id: check
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          IS_TAG_PUSH="false"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            IS_TAG_PUSH="true"
+            TAG="${GITHUB_REF#refs/tags/}"
+            VERSION="${TAG#v}"
+          elif [[ -n "${INPUT_VERSION}" ]]; then
+            VERSION="${INPUT_VERSION#v}"
+            TAG="v${VERSION}"
+          else
+            VERSION="$(tr -d ' \t\r\n' < VERSION)"
+            TAG="v${VERSION}"
+          fi
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ ]]; then
+            echo "Invalid SemVer version: ${VERSION}" >&2
+            exit 1
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+          if [[ "${IS_TAG_PUSH}" == "true" ]]; then
+            echo "Manual tag push verified: ${TAG}"
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on remote; skipping auto-tag and release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Tag ${TAG} does not exist yet; will verify, tag, and publish release."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-receiver:
+    name: Build Debian Receiver (.deb)
+    needs: resolve-and-tag
+    if: needs.resolve-and-tag.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+
+      - name: Test & build receiver .deb
+        working-directory: receiver
+        run: |
+          set -euo pipefail
+          go test -race ./...
+          go vet ./...
+          mkdir -p ../dist/receiver
+          GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
+            go build -buildvcs=false -trimpath -ldflags="-s -w" -o ../dist/receiver/wyse-receiver-agent .
+          DEB_VERSION="$(awk -F': ' '/^Version:/ {print $2; exit}' control)"
+          DEB_PATH="../dist/receiver/wyse-3040-receiver_${DEB_VERSION}_amd64.deb"
+          if [[ -f ../assets/receiver/moonlight-output-final ]]; then
+            python3 build.py "${DEB_PATH}" ../assets/receiver/moonlight-output-final --agent ../dist/receiver/wyse-receiver-agent
+          else
+            python3 build.py "${DEB_PATH}" --agent ../dist/receiver/wyse-receiver-agent
+          fi
+          dpkg-deb --info "${DEB_PATH}"
+
+      - name: Upload receiver artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: receiver-deb
+          path: dist/receiver/*.deb
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows Host (.exe)
+    needs: resolve-and-tag
+    if: needs.resolve-and-tag.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Test & publish Windows client
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release -o work/ci-tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          dotnet work/ci-tests/ScreenBridge.Tests.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $publishArgs = @(
+            'publish', 'host/ScreenBridge/ScreenBridge.csproj',
+            '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
+            '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
+            '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None',
+            "-p:Version=$env:VERSION", '-o', 'dist/windows'
+          )
+          if (Test-Path 'assets/windows-setup/capture.zip') {
+            $publishArgs += '-p:WyseSetupAssets=assets/windows-setup'
+          }
+          dotnet @publishArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Rename-Item -LiteralPath 'dist/windows/ScreenBridge.exe' -NewName "ScreenBridge-$env:VERSION-Windows-x64.exe"
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/windows/*.exe
+          if-no-files-found: error
+
+  publish-release:
+    name: Push Tag & Publish GitHub Release
+    needs: [resolve-and-tag, build-receiver, build-windows]
+    if: needs.resolve-and-tag.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum *.exe *.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create and push Git tag if needed
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        env:
+          TAG: ${{ needs.resolve-and-tag.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Remote tag ${TAG} already exists; refusing to overwrite existing tag/release." >&2
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.resolve-and-tag.outputs.tag }}
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$(mktemp)"
+          cat > "$NOTES_FILE" <<EOF
+          ## ScreenBridge ${TAG}
+
+          Automated release built from commit \`${GITHUB_SHA}\`.
+
+          ### Artifacts
+          - **Windows Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (standalone .NET 10 win-x64 single-file client; for the offline all-in-one package with bundled VDD + patched Sunshine, build locally with \`assets/windows-setup/\` or attach it to this release)
+          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (for the package with bundled patched \`moonlight-output\`, build locally with \`assets/receiver/moonlight-output-final\` or attach it to this release)
+          - **Checksums**: \`SHA256SUMS.txt\`
+
+          ### SHA-256
+          \`\`\`
+          $(cat dist/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; refusing to clobber existing release." >&2
+            exit 1
+          fi
+
+          PRERELEASE_FLAG=""
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${TAG}" dist/*.exe dist/*.deb dist/SHA256SUMS.txt \
+            --title "ScreenBridge ${TAG}" \
+            --notes-file "$NOTES_FILE" \
+            ${PRERELEASE_FLAG}

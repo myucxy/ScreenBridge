@@ -1,0 +1,103 @@
+diff --git a/src/video.cpp b/src/video.cpp
+index 843a19a..de9f266 100644
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -1502,9 +1502,22 @@ namespace video {
+    * @param display_names The list of display names to repopulate.
+    * @param current_display_index The current display index or -1 if not yet known.
+    */
+-  void refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
++  bool refresh_displays(platf::mem_type_e dev_type, std::vector<std::string> &display_names, int &current_display_index) {
+     // It is possible that the output name may be empty even if it wasn't before (device disconnected) or vice-versa
+     const auto output_name {display_device::map_output_name(config::video.output_name)};
++    // An explicitly configured target must never fall back to a different display.
++    if (!config::video.output_name.empty()) {
++      const auto available = platf::display_names(dev_type);
++      if (output_name.empty() || std::find(available.begin(), available.end(), output_name) == available.end()) {
++        display_names.clear();
++        current_display_index = -1;
++        BOOST_LOG(error) << "Configured capture target unavailable; refusing fallback"sv;
++        return false;
++      }
++      display_names.assign(1, output_name);
++      current_display_index = 0;
++      return true;
++    }
+     std::string current_display_name;
+ 
+     // If we have a current display index, let's start with that
+@@ -1520,7 +1533,7 @@ namespace video {
+     if (display_names.empty() && !old_display_names.empty()) {
+       BOOST_LOG(error) << "No displays were found after reenumeration!"sv;
+       display_names = std::move(old_display_names);
+-      return;
++      return true;
+     } else if (display_names.empty()) {
+       display_names.emplace_back(output_name);
+     }
+@@ -1533,7 +1546,7 @@ namespace video {
+       for (int x = 0; x < display_names.size(); ++x) {
+         if (display_names[x] == current_display_name) {
+           current_display_index = x;
+-          return;
++          return true;
+         }
+       }
+ 
+@@ -1543,10 +1556,11 @@ namespace video {
+       for (int x = 0; x < display_names.size(); ++x) {
+         if (display_names[x] == output_name) {
+           current_display_index = x;
+-          return;
++          return true;
+         }
+       }
+     }
++    return true;
+   }
+ 
+   /**
+@@ -1590,7 +1604,9 @@ namespace video {
+     // get the most up-to-date list available monitors
+     std::vector<std::string> display_names;
+     int display_p = -1;
+-    refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++    if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p)) {
++      return;
++    }
+     auto disp = platf::display(encoder.platform_formats->dev_type, display_names[display_p], capture_ctxs.front().config);
+     if (!disp) {
+       return;
+@@ -1779,7 +1795,9 @@ namespace video {
+               disp.reset();
+ 
+               // Refresh display names since a display removal might have caused the reinitialization
+-              refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++              if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p)) {
++                return;
++              }
+ 
+               // Process any pending display switch with the new list of displays
+               if (switch_display_event->peek()) {
+@@ -2705,7 +2723,9 @@ namespace video {
+ 
+     while (encode_session_ctx_queue.running()) {
+       // Refresh display names since a display removal might have caused the reinitialization
+-      refresh_displays(encoder.platform_formats->dev_type, display_names, display_p);
++      if (!refresh_displays(encoder.platform_formats->dev_type, display_names, display_p)) {
++        return encode_e::error;
++      }
+ 
+       // Process any pending display switch with the new list of displays
+       if (switch_display_event->peek()) {
+@@ -3067,6 +3087,10 @@ namespace video {
+    */
+   bool validate_encoder(encoder_t &encoder, bool expect_failure) {
+     const auto output_name {display_device::map_output_name(config::video.output_name)};
++    if (!config::video.output_name.empty() && output_name.empty()) {
++      BOOST_LOG(error) << "Configured capture target unavailable; skipping encoder probe"sv;
++      return false;
++    }
+     std::shared_ptr<platf::display_t> disp;
+ 
+     BOOST_LOG(info) << "Trying encoder ["sv << encoder.name << ']';

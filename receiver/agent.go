@@ -1,0 +1,1232 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"math"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+type Mode struct {
+	Width  int     `json:"width"`
+	Height int     `json:"height"`
+	Rate   float64 `json:"rate"`
+}
+type Profile struct {
+	Width   int `json:"width"`
+	Height  int `json:"height"`
+	FPS     int `json:"fps"`
+	Bitrate int `json:"bitrate_kbps"`
+}
+type Display struct {
+	Connector  string `json:"connector"`
+	WidthMM    int    `json:"width_mm"`
+	HeightMM   int    `json:"height_mm"`
+	Current    Mode   `json:"current"`
+	Modes      []Mode `json:"modes"`
+	Preferred  *Mode  `json:"preferred,omitempty"`
+	Native     *Mode  `json:"native,omitempty"`
+	Active     bool   `json:"active"`
+	Primary    bool   `json:"primary"`
+	X          int    `json:"x"`
+	Y          int    `json:"y"`
+	EDIDHash   string `json:"edid_sha256,omitempty"`
+	Number     int    `json:"number,omitempty"`
+	LinkBad    bool   `json:"link_bad,omitempty"`
+	SharedEDID bool   `json:"shared_edid,omitempty"`
+}
+type Status struct {
+	DeviceID    string         `json:"device_id"`
+	Generation  uint64         `json:"display_generation"`
+	State       string         `json:"state"`
+	Display     Display        `json:"display"`
+	Displays    []Display      `json:"displays"`
+	Profile     *Profile       `json:"stream_profile,omitempty"`
+	LastError   string         `json:"last_error,omitempty"`
+	Host        string         `json:"host,omitempty"`
+	Paired      bool           `json:"paired"`
+	RequestID   string         `json:"request_id,omitempty"`
+	Layout      string         `json:"layout,omitempty"`
+	PowerState  string         `json:"power_state,omitempty"`
+	IdleSeconds *int           `json:"idle_seconds,omitempty"`
+	SleepAt     int64          `json:"sleep_at,omitempty"`
+	Outputs     []outputStatus `json:"outputs,omitempty"`
+	HostDisplay string         `json:"host_display,omitempty"`
+}
+type Saved struct {
+	DeviceID      string          `json:"device_id"`
+	TokenHash     string          `json:"token_hash,omitempty"`
+	Host          string          `json:"host,omitempty"`
+	Paused        bool            `json:"paused"`
+	LastGood      *Profile        `json:"last_good,omitempty"`
+	IdleSeconds   *int            `json:"idle_seconds,omitempty"`
+	OutputNumbers map[string]int  `json:"output_numbers,omitempty"`
+	SharedEDIDs   map[string]bool `json:"shared_edids,omitempty"`
+}
+type Apply struct {
+	RequestID  string  `json:"request_id"`
+	Generation uint64  `json:"display_generation"`
+	Profile    Profile `json:"stream_profile"`
+	Layout     string  `json:"layout"`
+	VideoPort  int     `json:"video_port,omitempty"`
+}
+
+const managedVideoPort = 48989
+
+func videoAddress(host string, port int) (string, bool) {
+	switch port {
+	case 0:
+		return host, true
+	case managedVideoPort:
+		return net.JoinHostPort(host, strconv.Itoa(port)), true
+	default:
+		return "", false
+	}
+}
+
+type Agent struct {
+	mu                             sync.Mutex
+	saved                          Saved
+	status                         Status
+	stateDir, dataDir, fingerprint string
+	pin                            string
+	pinExpiry                      time.Time
+	attempts                       int
+	proc                           *exec.Cmd
+	cancel                         context.CancelFunc
+	done                           chan struct{}
+	legacyTimer                    *time.Timer
+	job                            uint64
+	previous                       Mode
+	ready                          bool
+	displayKey                     string
+	apply                          *Apply
+	lastLocal                      string
+	power                          displayPower
+	standbyOutputs                 map[string]struct{}
+	standbyAttempt                 string
+	standbyRetry                   time.Time
+	standbyFailures                int
+	hotplugKey                     string
+	manageStandbyOutputs           bool
+	outputs                        map[string]*outputSession
+	hostSleepUntil                 time.Time
+	logMu                          sync.Mutex
+}
+
+var outputLine = regexp.MustCompile(`^(\S+)\s+connected(?:\s+(primary))?(?:\s+(\d+)x(\d+)([+-]\d+)([+-]\d+))?`)
+var compactConnector = regexp.MustCompile(`^([A-Za-z]+)(\d+)$`)
+var physicalSize = regexp.MustCompile(`(\d+)mm x (\d+)mm`)
+var modeLine = regexp.MustCompile(`^\s+(\d+)x(\d+)\s+(.+)$`)
+var rateToken = regexp.MustCompile(`^(\d+\.\d+)([+*]*)$`)
+var allowedID = regexp.MustCompile(`^[A-Za-z0-9-]{1,80}$`)
+
+func parseDisplayOutputs(text string) []Display {
+	candidates := make([]Display, 0, 2)
+	var current *Display
+	for _, line := range strings.Split(text, "\n") {
+		if len(line) > 0 && line[0] != ' ' && line[0] != '\t' {
+			current = nil
+			if m := outputLine.FindStringSubmatch(line); m != nil {
+				d := Display{Connector: m[1], Primary: m[2] == "primary", Active: m[3] != ""}
+				if d.Active {
+					d.Current.Width, _ = strconv.Atoi(m[3])
+					d.Current.Height, _ = strconv.Atoi(m[4])
+					d.X, _ = strconv.Atoi(m[5])
+					d.Y, _ = strconv.Atoi(m[6])
+				}
+				if size := physicalSize.FindStringSubmatch(line); size != nil {
+					d.WidthMM, _ = strconv.Atoi(size[1])
+					d.HeightMM, _ = strconv.Atoi(size[2])
+				}
+				candidates = append(candidates, d)
+				current = &candidates[len(candidates)-1]
+			}
+			continue
+		}
+		if current == nil {
+			continue
+		}
+		if strings.TrimSpace(line) == "link-status: Bad" {
+			current.LinkBad = true
+		}
+		if m := modeLine.FindStringSubmatch(line); m != nil {
+			w, _ := strconv.Atoi(m[1])
+			h, _ := strconv.Atoi(m[2])
+			for _, field := range strings.Fields(m[3]) {
+				if r := rateToken.FindStringSubmatch(field); r != nil {
+					rate, _ := strconv.ParseFloat(r[1], 64)
+					mode := Mode{w, h, rate}
+					current.Modes = append(current.Modes, mode)
+					if current.Active && strings.Contains(r[2], "*") {
+						current.Current = mode
+					}
+					if current.Preferred == nil && strings.Contains(r[2], "+") {
+						current.Preferred = &mode
+					}
+				}
+			}
+		}
+	}
+	return candidates
+}
+
+func selectSoloDisplay(outputs []Display) Display {
+	var selected Display
+	for _, output := range outputs {
+		if !output.Active {
+			continue
+		}
+		if selected.Active {
+			return Display{}
+		}
+		selected = output
+	}
+	if len(outputs) == 1 {
+		return outputs[0]
+	}
+	return selected
+}
+
+func displaySnapshot() []Display {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "xrandr", "--query", "--prop")
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
+	if err != nil {
+		return []Display{}
+	}
+	displays := parseDisplayOutputs(string(out))
+	for index := range displays {
+		display := &displays[index]
+		// The Intel DDX often reports 0 mm through RandR even when DRM has EDID.
+		name := compactConnector.ReplaceAllString(display.Connector, "$1-$2")
+		if strings.HasPrefix(name, "HDMI-") && !strings.HasPrefix(name, "HDMI-A-") {
+			name = strings.Replace(name, "HDMI-", "HDMI-A-", 1)
+		}
+		paths, _ := filepath.Glob(filepath.Join("/sys/class/drm", "card*-"+name, "edid"))
+		if len(paths) != 1 {
+			continue
+		}
+		raw, err := os.ReadFile(paths[0])
+		if err != nil || !validEDID(raw) {
+			continue
+		}
+		hash := sha256.Sum256(raw)
+		display.EDIDHash = hex.EncodeToString(hash[:])
+		if display.WidthMM == 0 || display.HeightMM == 0 {
+			display.WidthMM, display.HeightMM = edidDimensions(raw)
+		}
+		display.Native = edidNativeMode(raw)
+	}
+	return displays
+}
+
+func validEDID(raw []byte) bool {
+	if len(raw) < 128 || hex.EncodeToString(raw[:8]) != "00ffffffffffff00" {
+		return false
+	}
+	var checksum byte
+	for _, v := range raw[:128] {
+		checksum += v
+	}
+	return checksum == 0
+}
+
+func edidNativeMode(raw []byte) *Mode {
+	if !validEDID(raw) {
+		return nil
+	}
+	clock := (int(raw[54]) + int(raw[55])<<8) * 10000
+	w, h := int(raw[56])+(int(raw[58]&0xf0)<<4), int(raw[59])+(int(raw[61]&0xf0)<<4)
+	blankW, blankH := int(raw[57])+(int(raw[58]&0x0f)<<8), int(raw[60])+(int(raw[61]&0x0f)<<8)
+	if clock == 0 || w == 0 || h == 0 || raw[71]&0x80 != 0 {
+		return nil
+	}
+	rate := float64(clock) / float64((w+blankW)*(h+blankH))
+	return &Mode{w, h, math.Round(rate*100) / 100}
+}
+
+func edidDimensions(raw []byte) (int, int) {
+	if !validEDID(raw) {
+		return 0, 0
+	}
+	for offset := 54; offset+18 <= 126; offset += 18 {
+		d := raw[offset : offset+18]
+		if d[0] == 0 && d[1] == 0 {
+			continue
+		}
+		w, h := int(d[12])+(int(d[14]&0xf0)<<4), int(d[13])+(int(d[14]&0x0f)<<8)
+		if w >= 50 && h >= 50 {
+			return w, h
+		}
+	}
+	return int(raw[21]) * 10, int(raw[22]) * 10
+}
+
+func displayIdentity(displays []Display) string {
+	identity := slices.Clone(displays)
+	for index := range identity {
+		identity[index].Current = Mode{}
+		identity[index].X = 0
+		identity[index].Y = 0
+		if len(identity) == 1 {
+			identity[index].Active = false
+		}
+	}
+	slices.SortFunc(identity, func(a, b Display) int { return strings.Compare(a.Connector, b.Connector) })
+	data, _ := json.Marshal(identity)
+	return string(data)
+}
+func (d Display) match(p Profile) (Mode, bool) {
+	best := Mode{}
+	distance := 1.0
+	for _, m := range d.Modes {
+		if m.Width == p.Width && m.Height == p.Height && math.Abs(m.Rate-float64(p.FPS)) < distance {
+			best = m
+			distance = math.Abs(m.Rate - float64(p.FPS))
+		}
+	}
+	return best, distance <= 0.2
+}
+func (p Profile) valid() bool {
+	return ((p.Width == 1920 && p.Height == 1080) || (p.Width == 2560 && p.Height == 1440)) &&
+		(p.FPS == 60 || p.FPS == 75) && p.Bitrate >= 8000 && p.Bitrate <= 50000
+}
+func randomBytes(n int) []byte {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return b
+}
+func digest(v string) string { h := sha256.Sum256([]byte(v)); return hex.EncodeToString(h[:]) }
+func atomicWrite(name string, data []byte) error {
+	tmp, err := os.CreateTemp(filepath.Dir(name), ".pending-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err = tmp.Write(data); err == nil {
+		err = tmp.Sync()
+	}
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), name)
+}
+func (a *Agent) persistLocked() error {
+	b, e := json.Marshal(a.saved)
+	if e != nil {
+		return e
+	}
+	return atomicWrite(filepath.Join(a.stateDir, "agent.json"), b)
+}
+func (a *Agent) snapshotLocked() Status {
+	s := a.status
+	s.DeviceID = a.saved.DeviceID
+	s.Paired = a.saved.TokenHash != ""
+	s.Host = a.saved.Host
+	s.PowerState = a.power.state
+	if a.hostDisplayOff(time.Now()) {
+		s.HostDisplay = "off"
+	}
+	s.Outputs = a.outputSnapshotLocked()
+	if s.Layout == "outputs" {
+		for _, state := range []string{"rendering_unverified", "starting", "video_pairing"} {
+			if slices.ContainsFunc(s.Outputs, func(output outputStatus) bool { return output.State == state }) {
+				s.State = state
+				break
+			}
+		}
+	}
+	if a.power.state != "" {
+		seconds := a.idleSeconds()
+		s.IdleSeconds = &seconds
+	}
+	if !a.power.sleepAt.IsZero() {
+		s.SleepAt = a.power.sleepAt.Unix()
+	}
+	return s
+}
+
+func (a *Agent) idleSeconds() int {
+	if a.saved.IdleSeconds != nil && supportedIdle(*a.saved.IdleSeconds) {
+		return *a.saved.IdleSeconds
+	}
+	return defaultIdleSeconds
+}
+
+func (a *Agent) updatePowerLocked() {
+	if a.hostDisplayOff(time.Now()) && a.power.run != nil && a.power.state != "unsupported" {
+		_ = a.power.sleep()
+		return
+	}
+	idle := a.saved.TokenHash != "" && a.proc == nil && !a.hasOutputPlayersLocked() && (a.status.State == "paused" || a.status.State == "waiting_host")
+	a.power.update(time.Now(), idle, a.idleSeconds())
+}
+
+func (a *Agent) hostDisplayOff(now time.Time) bool { return now.Before(a.hostSleepUntil) }
+
+func (a *Agent) appendPlayerLog(line string) {
+	if a.dataDir == "" {
+		return
+	}
+	a.logMu.Lock()
+	defer a.logMu.Unlock()
+	if err := os.MkdirAll(a.dataDir, 0700); err != nil {
+		return
+	}
+	logPath := filepath.Join(a.dataDir, "player.log")
+	if info, err := os.Stat(logPath); err == nil && info.Size() > 512*1024 {
+		_ = os.Rename(logPath, logPath+".prev")
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	_, _ = fmt.Fprintf(f, "%s %s\n", time.Now().Format(time.RFC3339), line)
+	_ = f.Close()
+}
+
+func (a *Agent) wakeDisplayLocked() error {
+	wasAsleep := a.power.state == "standby"
+	if err := a.power.wake(time.Now()); err != nil {
+		log.Printf("display wake: %v", err)
+		return err
+	}
+	if wasAsleep {
+		if a.manageStandbyOutputs {
+			time.Sleep(250 * time.Millisecond)
+		}
+		a.refreshOutputsLocked()
+	}
+	return nil
+}
+func (a *Agent) publishLocked() {
+	local := struct {
+		Status
+		PIN         string `json:"pin,omitempty"`
+		Fingerprint string `json:"fingerprint"`
+		Pairing     bool   `json:"pairing"`
+	}{a.snapshotLocked(), "", a.fingerprint, a.saved.TokenHash == ""}
+	if local.Pairing && time.Now().Before(a.pinExpiry) && a.attempts < 5 {
+		local.PIN = a.pin
+	}
+	b, _ := json.Marshal(local)
+	if string(b) == a.lastLocal {
+		return
+	}
+	if err := atomicWrite(filepath.Join(a.stateDir, "local.json"), b); err != nil {
+		log.Printf("local status: %v", err)
+	} else {
+		a.lastLocal = string(b)
+	}
+}
+func (a *Agent) rotatePINLocked() {
+	n, e := rand.Int(rand.Reader, big.NewInt(1000000))
+	if e != nil {
+		panic(e)
+	}
+	a.pin = fmt.Sprintf("%06d", n.Int64())
+	a.pinExpiry = time.Now().Add(2 * time.Minute)
+	a.attempts = 0
+}
+
+func ensureTLS(dir string) (tls.Certificate, string, error) {
+	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
+	if _, err := os.Stat(certPath); errors.Is(err, os.ErrNotExist) {
+		key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if e != nil {
+			return tls.Certificate{}, "", e
+		}
+		serial, e := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+		if e != nil {
+			return tls.Certificate{}, "", e
+		}
+		now := time.Now()
+		template := x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Wyse Receiver"}, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(15, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		der, e := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
+		if e != nil {
+			return tls.Certificate{}, "", e
+		}
+		priv, e := x509.MarshalPKCS8PrivateKey(key)
+		if e != nil {
+			return tls.Certificate{}, "", e
+		}
+		if e = atomicWrite(keyPath, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: priv})); e != nil {
+			return tls.Certificate{}, "", e
+		}
+		if e = atomicWrite(certPath, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})); e != nil {
+			return tls.Certificate{}, "", e
+		}
+	}
+	pair, e := tls.LoadX509KeyPair(certPath, keyPath)
+	if e != nil {
+		return pair, "", e
+	}
+	leaf, e := x509.ParseCertificate(pair.Certificate[0])
+	if e != nil {
+		return pair, "", e
+	}
+	hash := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	return pair, hex.EncodeToString(hash[:]), nil
+}
+
+func localMode(d Display, m Mode) error {
+	if d.Connector == "" || m.Width == 0 {
+		return errors.New("output unavailable")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "xrandr", "--output", d.Connector, "--mode", fmt.Sprintf("%dx%d", m.Width, m.Height), "--rate", fmt.Sprintf("%.2f", m.Rate))
+	if err := cmd.Run(); err != nil {
+		return err
+	}
+	index := slices.IndexFunc(displaySnapshot(), func(output Display) bool {
+		return output.Connector == d.Connector && output.Current.Width == m.Width && output.Current.Height == m.Height && math.Abs(output.Current.Rate-m.Rate) <= 0.2
+	})
+	if index < 0 {
+		return errors.New("output read-back mismatch")
+	}
+	return nil
+}
+
+func (a *Agent) stopLocked(next string) {
+	if a.proc != nil || a.status.State != next {
+		a.power.idleFrom = time.Time{}
+		a.power.sleepAt = time.Time{}
+	}
+	a.job++
+	if a.legacyTimer != nil {
+		a.legacyTimer.Stop()
+		a.legacyTimer = nil
+	}
+	if a.cancel != nil {
+		a.cancel()
+	}
+	if a.done != nil {
+		<-a.done
+	}
+	a.proc = nil
+	a.cancel = nil
+	a.done = nil
+	a.ready = false
+	a.apply = nil
+	a.status.State = next
+	a.status.Profile = nil
+	a.status.RequestID = ""
+	a.status.Layout = ""
+	a.status.LastError = ""
+}
+func (a *Agent) failLocked(code string) {
+	a.stopLocked("waiting_host")
+	a.status.LastError = code
+	a.publishLocked()
+}
+func (a *Agent) startLocked(args []string, pair bool) error {
+	player := filepath.Join(a.dataDir, "moonlight-6.2.0", "AppRun")
+	pinned := !pair && a.supportsOutputSessions()
+	if pinned {
+		player = a.outputPlayer()
+	}
+	if _, err := os.Stat(player); err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cmd := exec.CommandContext(ctx, player, args...)
+	configureChildProcess(cmd)
+	cmd.WaitDelay = 3 * time.Second
+	cmd.Dir = filepath.Dir(player)
+	cmd.Env = append(os.Environ(), "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true", "SDL_AUDIODRIVER=dummy")
+	if pinned {
+		d := a.status.Display
+		cmd.Env = append(cmd.Env, "SDL_VIDEODRIVER=x11", "WYSE_CONTROLLER=1",
+			fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", d.X, d.Y, d.Current.Width, d.Current.Height))
+	}
+	if saved, err := os.ReadFile(filepath.Join(a.stateDir, "language")); err == nil {
+		switch strings.TrimSpace(string(saved)) {
+		case "en":
+			cmd.Env = append(cmd.Env, "LC_ALL=C.UTF-8", "LANGUAGE=en")
+		case "zh-CN":
+			cmd.Env = append(cmd.Env, "LC_ALL=zh_CN.UTF-8", "LANGUAGE=zh_CN")
+		}
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		cancel()
+		return err
+	}
+	cmd.Stdout = writer
+	cmd.Stderr = writer
+	if err := cmd.Start(); err != nil {
+		cancel()
+		reader.Close()
+		writer.Close()
+		return err
+	}
+	writer.Close()
+	a.proc = cmd
+	a.cancel = cancel
+	done := make(chan struct{})
+	a.done = done
+	a.job++
+	id := a.job
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		scanner.Buffer(make([]byte, 4096), 256*1024)
+		placed := !pinned
+		for scanner.Scan() {
+			line := scanner.Text()
+			a.appendPlayerLog("[legacy] " + line)
+			placed = placed || strings.Contains(line, "Wyse pinned output ready")
+			a.mu.Lock()
+			if a.job != id {
+				a.mu.Unlock()
+				continue
+			}
+			if !pair && placed && a.status.Profile != nil && strings.Contains(line, fmt.Sprintf("Reinit context to %dx", a.status.Profile.Width)) && strings.Contains(line, "pix_fmt: vaapi") && a.status.State == "starting" {
+				a.ready = true
+				a.status.State = "rendering_unverified"
+				if a.legacyTimer != nil {
+					a.legacyTimer.Stop()
+					a.legacyTimer = nil
+				}
+				a.publishLocked()
+			}
+			if !pair && a.status.State == "starting" && (strings.Contains(line, "Please open Moonlight to pair") || strings.Contains(line, "未配对")) {
+				a.status.LastError = "VIDEO_PAIR_REQUIRED"
+				a.publishLocked()
+			}
+			// Global render stats appear at decoder teardown and cannot prove live presentation.
+			a.mu.Unlock()
+		}
+		reader.Close()
+	}()
+	go func() {
+		err := cmd.Wait()
+		close(done)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if id != a.job {
+			return
+		}
+		if a.legacyTimer != nil {
+			a.legacyTimer.Stop()
+			a.legacyTimer = nil
+		}
+		a.proc = nil
+		a.cancel = nil
+		a.done = nil
+		a.ready = false
+		a.apply = nil
+		a.status.Profile = nil
+		a.status.Layout = ""
+		a.status.State = "waiting_host"
+		a.power.idleFrom = time.Time{}
+		a.updatePowerLocked()
+		if err != nil && a.status.LastError == "" {
+			a.status.LastError = "PLAYER_EXIT"
+		}
+		a.publishLocked()
+	}()
+	if !pair {
+		if a.legacyTimer != nil {
+			a.legacyTimer.Stop()
+		}
+		a.legacyTimer = time.AfterFunc(15*time.Second, func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if id == a.job && !a.ready {
+				previous := a.previous
+				d := a.status.Display
+				code := a.status.LastError
+				if code == "" {
+					code = "FIRST_FRAME_TIMEOUT"
+				}
+				a.failLocked(code)
+				if previous.Width != 0 {
+					_ = localMode(d, previous)
+				}
+			}
+		})
+	}
+	return nil
+}
+
+func (a *Agent) refresh() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.power.state != "standby" {
+		a.refreshOutputsLocked()
+	} else if a.manageStandbyOutputs {
+		displays := displaySnapshot()
+		if a.noteHotplugLocked(displays) {
+			_ = a.wakeDisplayLocked()
+		} else {
+			a.checkOutputsLocked(displays)
+			a.updateDisplaysLocked(displays)
+		}
+	}
+	a.updatePowerLocked()
+	if a.saved.TokenHash == "" && time.Now().After(a.pinExpiry) {
+		a.rotatePINLocked()
+	}
+	a.publishLocked()
+}
+
+func (a *Agent) updateDisplaysLocked(displays []Display) {
+	if a.manageStandbyOutputs {
+		a.numberDisplaysLocked(displays)
+	}
+	topology := slices.Clone(displays)
+	for index := range topology {
+		_, waiting := a.standbyOutputs[topology[index].Connector]
+		if waiting || len(topology) > 1 && !topology[index].Active {
+			output := topology[index]
+			topology[index] = Display{Connector: output.Connector, EDIDHash: output.EDIDHash}
+		}
+	}
+	key := displayIdentity(topology)
+	target := selectSoloDisplay(topology)
+	if a.displayKey != key {
+		a.displayKey = key
+		a.status.Generation++
+		if a.proc != nil && !a.saved.Paused && displayIdentity([]Display{a.status.Display}) != displayIdentity([]Display{target}) {
+			a.stopLocked("waiting_host")
+			a.status.LastError = "DISPLAY_CHANGED"
+		}
+	}
+	a.status.Display = target
+	a.status.Displays = displays
+}
+func reply(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+func fail(w http.ResponseWriter, status int, code string) {
+	reply(w, status, map[string]string{"error": code})
+}
+func readJSON(w http.ResponseWriter, r *http.Request, target any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, 8192)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	if e := decoder.Decode(target); e != nil {
+		fail(w, 400, "INVALID_REQUEST")
+		return false
+	}
+	if decoder.Decode(&struct{}{}) != io.EOF {
+		fail(w, 400, "INVALID_REQUEST")
+		return false
+	}
+	return true
+}
+func (a *Agent) auth(r *http.Request) bool {
+	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && a.saved.TokenHash != "" && len(token) == 64 && subtle.ConstantTimeCompare([]byte(digest(token)), []byte(a.saved.TokenHash)) == 1
+}
+func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
+	// Bounded requests and exact method/path dispatch keep the LAN interface narrow.
+	// Read JSON request bodies before acquiring a.mu so slow network clients cannot block the agent.
+	route := r.Method + " " + r.URL.Path
+	if route == "GET /v1/info" {
+		a.mu.Lock()
+		info := map[string]any{"protocol": "1.2", "device_id": a.saved.DeviceID, "fingerprint": a.fingerprint, "pairing": a.saved.TokenHash == "", "alternate_streaming": true, "output_streaming": a.supportsOutputSessions(), "host_display_power": a.power.run != nil, "exact_output_modes": true}
+		a.mu.Unlock()
+		reply(w, 200, info)
+		return
+	}
+	if route == "POST /v1/pair" {
+		var in struct {
+			PIN string `json:"pin"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.saved.TokenHash != "" {
+			fail(w, 409, "ALREADY_PAIRED")
+			return
+		}
+		if a.attempts >= 5 || time.Now().After(a.pinExpiry) {
+			fail(w, 429, "PAIR_RATE_LIMITED")
+			return
+		}
+		a.attempts++
+		if subtle.ConstantTimeCompare([]byte(in.PIN), []byte(a.pin)) != 1 {
+			a.publishLocked()
+			fail(w, 401, "PAIR_CODE_INVALID")
+			return
+		}
+		host, _, e := net.SplitHostPort(r.RemoteAddr)
+		if e != nil || net.ParseIP(host) == nil {
+			fail(w, 400, "INVALID_HOST")
+			return
+		}
+		token := hex.EncodeToString(randomBytes(32))
+		prevHost, prevState := a.saved.Host, a.status.State
+		a.saved.TokenHash = digest(token)
+		a.saved.Host = host
+		a.status.State = "waiting_host"
+		if e = a.persistLocked(); e != nil {
+			a.saved.TokenHash = ""
+			a.saved.Host = prevHost
+			a.status.State = prevState
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+		a.updatePowerLocked()
+		a.publishLocked()
+		reply(w, 200, map[string]string{"token": token, "device_id": a.saved.DeviceID})
+		return
+	}
+	a.mu.Lock()
+	authorized := a.auth(r)
+	a.mu.Unlock()
+	if !authorized {
+		fail(w, 401, "AUTH_EXPIRED")
+		return
+	}
+	switch route {
+	case "GET /v1/status":
+		a.mu.Lock()
+		snap := a.snapshotLocked()
+		a.mu.Unlock()
+		reply(w, 200, snap)
+	case "PUT /v2/display/host-power":
+		var in struct {
+			State string `json:"state"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.power.run == nil || a.power.state == "unsupported" {
+			fail(w, 409, "POWER_UNAVAILABLE")
+			return
+		}
+		switch in.State {
+		case "off":
+			a.hostSleepUntil = time.Now().Add(75 * time.Second)
+			if err := a.power.sleep(); err != nil {
+				a.hostSleepUntil = time.Time{}
+				fail(w, 503, "POWER_UNAVAILABLE")
+				return
+			}
+		case "on":
+			wasOff := !a.hostSleepUntil.IsZero()
+			a.hostSleepUntil = time.Time{}
+			if wasOff || a.power.state == "standby" {
+				if err := a.wakeDisplayLocked(); err != nil {
+					fail(w, 503, "DISPLAY_WAKE_FAILED")
+					return
+				}
+			}
+		default:
+			fail(w, 422, "INVALID_REQUEST")
+			return
+		}
+		a.updatePowerLocked()
+		a.publishLocked()
+		reply(w, 200, a.snapshotLocked())
+	case "POST /v2/output/stop":
+		var in struct {
+			Connector string `json:"connector"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.handleOutputStopLocked(w, in.Connector)
+	case "POST /v2/output/pair", "PUT /v2/output/apply":
+		var in outputRequest
+		if !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.handleOutputLocked(w, in, route)
+	case "PUT /v1/display/power":
+		var in struct {
+			IdleSeconds *int `json:"idle_seconds"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if in.IdleSeconds == nil || !supportedIdle(*in.IdleSeconds) {
+			fail(w, 422, "INVALID_IDLE_TIMEOUT")
+			return
+		}
+		if a.power.state == "" || a.power.state == "unsupported" {
+			fail(w, 409, "POWER_UNAVAILABLE")
+			return
+		}
+		previous := a.saved.IdleSeconds
+		a.saved.IdleSeconds = in.IdleSeconds
+		if err := a.persistLocked(); err != nil {
+			a.saved.IdleSeconds = previous
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+		a.updatePowerLocked()
+		a.publishLocked()
+		reply(w, 200, a.snapshotLocked())
+	case "POST /v1/display/wake":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.hostSleepUntil = time.Time{}
+		if err := a.wakeDisplayLocked(); err != nil {
+			fail(w, 503, "DISPLAY_WAKE_FAILED")
+			return
+		}
+		a.updatePowerLocked()
+		a.publishLocked()
+		reply(w, 200, a.snapshotLocked())
+	case "PUT /v1/host/presence":
+		var in struct {
+			State string `json:"state"`
+		}
+		if !readJSON(w, r, &in) {
+			return
+		}
+		host, _, _ := net.SplitHostPort(r.RemoteAddr)
+		if net.ParseIP(host) == nil {
+			fail(w, 400, "INVALID_HOST")
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if host != a.saved.Host {
+			prevHost := a.saved.Host
+			a.saved.Host = host
+			if e := a.persistLocked(); e != nil {
+				a.saved.Host = prevHost
+				fail(w, 500, "SAVE_FAILED")
+				return
+			}
+		}
+		a.publishLocked()
+		reply(w, 200, a.snapshotLocked())
+	case "POST /v1/video/pair":
+		var in struct {
+			VideoPort int `json:"video_port"`
+		}
+		if r.ContentLength != 0 && !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		videoHost, ok := videoAddress(a.saved.Host, in.VideoPort)
+		if !ok {
+			fail(w, 422, "INVALID_VIDEO_PORT")
+			return
+		}
+		if a.proc != nil || a.hasOutputPlayersLocked() {
+			fail(w, 409, "PLAYER_BUSY")
+			return
+		}
+		if err := a.wakeDisplayLocked(); err != nil {
+			fail(w, 503, "DISPLAY_WAKE_FAILED")
+			return
+		}
+		pin, e := rand.Int(rand.Reader, big.NewInt(10000))
+		if e != nil {
+			fail(w, 500, "PLAYER_START_FAILED")
+			return
+		}
+		videoPIN := fmt.Sprintf("%04d", pin.Int64())
+		if err := a.disableStandbyOutputs(); err != nil {
+			fail(w, 503, "OUTPUT_MODE_FAILED")
+			return
+		}
+		if e := a.startLocked([]string{"pair", videoHost, "--pin", videoPIN}, true); e != nil {
+			a.failLocked("PLAYER_START_FAILED")
+			fail(w, 503, "PLAYER_START_FAILED")
+			return
+		}
+		a.status.State = "video_pairing"
+		a.status.LastError = ""
+		a.updatePowerLocked()
+		a.publishLocked()
+		job := a.job
+		time.AfterFunc(2*time.Minute, func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.job == job && a.status.State == "video_pairing" {
+				a.stopLocked("waiting_host")
+				a.publishLocked()
+			}
+		})
+		reply(w, 202, map[string]string{"video_pin": videoPIN})
+	case "PUT /v1/session/apply":
+		var in Apply
+		if !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.hasOutputPlayersLocked() {
+			fail(w, 409, "PLAYER_BUSY")
+			return
+		}
+		if !allowedID.MatchString(in.RequestID) || !in.Profile.valid() {
+			fail(w, 422, "MODE_UNSUPPORTED")
+			return
+		}
+		if in.Layout == "" {
+			in.Layout = "extend"
+		}
+		if in.Layout != "mirror" && in.Layout != "extend" {
+			fail(w, 422, "MODE_UNSUPPORTED")
+			return
+		}
+		videoHost, ok := videoAddress(a.saved.Host, in.VideoPort)
+		if !ok {
+			fail(w, 422, "INVALID_VIDEO_PORT")
+			return
+		}
+		if in.Generation != a.status.Generation {
+			fail(w, 409, "DISPLAY_CHANGED")
+			return
+		}
+		if err := a.wakeDisplayLocked(); err != nil {
+			fail(w, 503, "DISPLAY_WAKE_FAILED")
+			return
+		}
+		if in.Generation != a.status.Generation {
+			a.updatePowerLocked()
+			a.publishLocked()
+			fail(w, 409, "DISPLAY_CHANGED")
+			return
+		}
+		if a.status.Display.Connector == "" && len(a.status.Displays) > 1 {
+			fail(w, 422, "MULTI_DISPLAY_NEEDS_MAPPING")
+			return
+		}
+		m, ok := a.status.Display.match(in.Profile)
+		if !ok {
+			fail(w, 422, "MODE_UNSUPPORTED")
+			return
+		}
+		if a.apply != nil && a.apply.Generation == in.Generation && a.apply.Profile == in.Profile && a.apply.Layout == in.Layout && a.apply.VideoPort == in.VideoPort && a.proc != nil {
+			reply(w, 200, a.snapshotLocked())
+			return
+		}
+		display := a.status.Display
+		if err := a.disableStandbyOutputs(); err != nil {
+			fail(w, 503, "OUTPUT_MODE_FAILED")
+			return
+		}
+		if a.status.Display.Connector != display.Connector || a.status.Display.EDIDHash != display.EDIDHash {
+			a.publishLocked()
+			fail(w, 409, "DISPLAY_CHANGED")
+			return
+		}
+		m, ok = a.status.Display.match(in.Profile)
+		if !ok {
+			a.publishLocked()
+			fail(w, 422, "MODE_UNSUPPORTED")
+			return
+		}
+		a.stopLocked("starting")
+		a.previous = a.status.Display.Current
+		if !a.supportsOutputSessions() {
+			if e := localMode(a.status.Display, m); e != nil {
+				if a.previous.Width != 0 {
+					_ = localMode(a.status.Display, a.previous)
+				}
+				a.failLocked("OUTPUT_MODE_FAILED")
+				fail(w, 503, "OUTPUT_MODE_FAILED")
+				return
+			}
+		}
+		prevPaused := a.saved.Paused
+		a.saved.Paused = false
+		if e := a.persistLocked(); e != nil {
+			a.saved.Paused = prevPaused
+			if !a.supportsOutputSessions() && a.previous.Width != 0 {
+				_ = localMode(a.status.Display, a.previous)
+			}
+			a.failLocked("SAVE_FAILED")
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+		a.apply = &in
+		a.status.RequestID = in.RequestID
+		a.status.Profile = &in.Profile
+		a.status.Layout = in.Layout
+		a.status.LastError = ""
+		args := streamArguments(videoHost, in.Profile)
+		if e := a.startLocked(args, false); e != nil {
+			if a.previous.Width != 0 {
+				_ = localMode(a.status.Display, a.previous)
+			}
+			a.failLocked("PLAYER_START_FAILED")
+			fail(w, 503, "PLAYER_START_FAILED")
+			return
+		}
+		a.publishLocked()
+		reply(w, 202, a.snapshotLocked())
+	case "POST /v1/session/stop":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.hostSleepUntil = time.Time{}
+		a.clearOutputsLocked()
+		a.stopLocked("paused")
+		a.saved.Paused = true
+		if e := a.persistLocked(); e != nil {
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+		a.updatePowerLocked()
+		a.publishLocked()
+		reply(w, 200, a.snapshotLocked())
+	case "POST /v1/unpair":
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.hostSleepUntil = time.Time{}
+		a.clearOutputsLocked()
+		a.stopLocked("unpaired")
+		if e := os.RemoveAll(filepath.Join(a.stateDir, "video-outputs")); e != nil {
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+		a.saved.TokenHash = ""
+		a.saved.Host = ""
+		a.saved.Paused = false
+		if e := a.persistLocked(); e != nil {
+			fail(w, 500, "SAVE_FAILED")
+			return
+		}
+		a.rotatePINLocked()
+		a.updatePowerLocked()
+		a.publishLocked()
+		reply(w, 200, map[string]any{"ok": true, "video_authorization_cleanup_required": true})
+	default:
+		fail(w, 404, "UNKNOWN_ENDPOINT")
+	}
+}
+
+func main() {
+	home, e := os.UserHomeDir()
+	if e != nil {
+		log.Fatal(e)
+	}
+	config := os.Getenv("XDG_CONFIG_HOME")
+	if config == "" {
+		config = filepath.Join(home, ".config")
+	}
+	data := os.Getenv("XDG_DATA_HOME")
+	if data == "" {
+		data = filepath.Join(home, ".local", "share")
+	}
+	a := &Agent{stateDir: filepath.Join(config, "wyse-receiver"), dataDir: filepath.Join(data, "wyse-receiver")}
+	if e = os.MkdirAll(a.stateDir, 0700); e != nil {
+		log.Fatal(e)
+	}
+	statePath := filepath.Join(a.stateDir, "agent.json")
+	if b, err := os.ReadFile(statePath); err == nil {
+		if e = json.Unmarshal(b, &a.saved); e != nil {
+			log.Fatal(e)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		log.Fatal(err)
+	}
+	if a.saved.DeviceID == "" {
+		a.saved.DeviceID = hex.EncodeToString(randomBytes(16))
+		if e = a.persistLocked(); e != nil {
+			log.Fatal(e)
+		}
+	}
+	pair, fingerprint, e := ensureTLS(a.stateDir)
+	if e != nil {
+		log.Fatal(e)
+	}
+	a.fingerprint = fingerprint
+	a.status.State = "unpaired"
+	if a.saved.TokenHash != "" {
+		a.status.State = "waiting_host"
+	}
+	if a.saved.Paused {
+		a.status.State = "paused"
+	}
+	a.rotatePINLocked()
+	if os.Getenv("WYSE_MANAGE_DPMS") == "1" && os.Getenv("DISPLAY") != "" {
+		a.power.run = xset
+		a.power.initialize()
+		a.manageStandbyOutputs = true
+	}
+	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	a.refresh()
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				a.refresh()
+			}
+		}
+	}()
+	address := os.Getenv("WYSE_CONTROL_LISTEN")
+	if address == "" {
+		address = ":47995"
+	}
+	server := &http.Server{Addr: address, Handler: http.HandlerFunc(a.handle), TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192}
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutdownCtx)
+		a.mu.Lock()
+		a.clearOutputsLocked()
+		a.stopLocked("waiting_host")
+		a.mu.Unlock()
+	}()
+	log.Printf("Wyse control service listening on %s", address)
+	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatal(err)
+	}
+}

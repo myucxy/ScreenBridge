@@ -1,0 +1,125 @@
+namespace ScreenBridge;
+
+static class DisplayLayoutPlan
+{
+    internal sealed record VirtualDisplay(string MonitorPath, Guid CaptureId, Mode[] Modes);
+    internal sealed record Binding(string Connector, string? Edid, string MonitorPath, int Slot);
+    internal sealed record Route(string Connector, string? Edid, Guid CaptureId, Profile Profile, int VideoPort);
+    internal sealed record Result(IReadOnlyList<Route> Routes, IReadOnlyList<string> Unavailable);
+
+    internal const int PortInterval = 32;
+    internal const int MaximumOutputs = (65514 - ManagedCapture.VideoPort) / PortInterval + 1;
+    static readonly Profile SmallDisplay = new(1280, 720, 60, 10000);
+
+    internal static Profile? ExactProfile(DisplayInfo display)
+    {
+        var mode=display.Current;
+        var fps=(int)Math.Round(mode.Rate);
+        if(!display.Active||display.LinkBad||mode.Width is <640 or >2560||mode.Height is <480 or >1440||
+            (mode.Width&1)!=0||(mode.Height&1)!=0||fps is <24 or >75)return null;
+        var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,40000);
+        return new Profile(mode.Width,mode.Height,fps,bitrate);
+    }
+
+    internal static Binding[] FollowDisplayIdentities(IEnumerable<Binding> saved, DisplayInfo[] displays)
+    {
+        var history=saved.ToArray();
+        return displays.Select(display=>{
+            var matching=history.Where(binding=>StringComparer.OrdinalIgnoreCase.Equals(binding.Edid,display.EdidSha256)).ToArray();
+            var original=matching.FirstOrDefault(binding=>binding.Connector==display.Connector);
+            if(original is null&&!display.SharedEdid&&!string.IsNullOrEmpty(display.EdidSha256)&&matching.Length==1&&
+                displays.Count(other=>StringComparer.OrdinalIgnoreCase.Equals(other.EdidSha256,display.EdidSha256))==1)
+                original=matching[0];
+            return original is null?null:original with {Connector=display.Connector};
+        }).OfType<Binding>().ToArray();
+    }
+
+    internal static Binding[] Bind(IEnumerable<DisplayInfo> connected, IEnumerable<VirtualDisplay> sources, IEnumerable<Binding> saved)
+    {
+        var bindings = saved.ToList();
+        var displays = connected.ToArray();
+        var connectedNames = displays.Select(display => display.Connector).ToHashSet(StringComparer.Ordinal);
+        var paths = sources.Select(source => source.MonitorPath).OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
+        foreach (var display in displays.OrderByDescending(display => display.Primary).ThenBy(display => display.Connector, StringComparer.Ordinal))
+        {
+            var old = bindings.FindIndex(binding => binding.Connector == display.Connector);
+            if (old >= 0 && paths.Contains(bindings[old].MonitorPath, StringComparer.OrdinalIgnoreCase))
+            {
+                bindings[old] = bindings[old] with { Edid = display.EdidSha256 };
+                continue;
+            }
+            var path = paths.FirstOrDefault(candidate => !bindings.Any(binding =>
+                candidate.Equals(binding.MonitorPath, StringComparison.OrdinalIgnoreCase)));
+            if (path is null)
+            {
+                var vacant = bindings.FirstOrDefault(binding => !connectedNames.Contains(binding.Connector) &&
+                    paths.Contains(binding.MonitorPath, StringComparer.OrdinalIgnoreCase));
+                if (vacant is not null)
+                {
+                    path = vacant.MonitorPath;
+                    bindings.Remove(vacant);
+                    old = bindings.FindIndex(binding => binding.Connector == display.Connector);
+                }
+            }
+            if (path is null) continue;
+            if (old >= 0)
+            {
+                bindings[old] = bindings[old] with { Edid = display.EdidSha256, MonitorPath = path };
+                continue;
+            }
+            var slot = 0;
+            while (bindings.Any(binding => binding.Slot == slot)) slot++;
+            bindings.Add(new(display.Connector, display.EdidSha256, path, slot));
+        }
+        return bindings.ToArray();
+    }
+
+    // Explicit monitor paths identify virtual screens even when Windows renumbers DISPLAY names.
+    internal static Result Create(IEnumerable<DisplayInfo> outputs, IEnumerable<VirtualDisplay> virtualDisplays,
+        IEnumerable<Binding> bindings, Guid primaryCaptureId, bool experimental = false, bool exact = false)
+    {
+        var byConnector = outputs.Where(output => !string.IsNullOrWhiteSpace(output.Connector))
+            .ToLookup(output => output.Connector, StringComparer.Ordinal);
+        var byPath = virtualDisplays.Where(display => !string.IsNullOrWhiteSpace(display.MonitorPath))
+            .ToLookup(display => display.MonitorPath, StringComparer.OrdinalIgnoreCase);
+        var assignments = bindings.ToArray();
+        var assignedOutputs = assignments.ToLookup(binding => binding.Connector, StringComparer.Ordinal);
+        var assignedPaths = assignments.ToLookup(binding => binding.MonitorPath, StringComparer.OrdinalIgnoreCase);
+        var assignedSlots = assignments.ToLookup(binding => binding.Slot);
+        var captureIds = byPath.SelectMany(group => group).ToLookup(display => display.CaptureId);
+        var routes = new List<Route>();
+        var unavailable = new SortedSet<string>(StringComparer.Ordinal);
+
+        foreach (var output in byConnector.OrderBy(group => group.Key, StringComparer.Ordinal))
+        {
+            var pair = assignedOutputs[output.Key].ToArray();
+            if (output.Count() != 1 || pair.Length != 1 || assignedPaths[pair[0].MonitorPath].Count() != 1 ||
+                assignedSlots[pair[0].Slot].Count() != 1 || byPath[pair[0].MonitorPath].Count() != 1)
+            {
+                unavailable.Add(output.Key);
+                continue;
+            }
+            var sink = output.Single();
+            var binding = pair[0];
+            var source = byPath[binding.MonitorPath].Single();
+            var profile = exact ? ExactProfile(sink) : Profiles.Available(sink, source.Modes, experimental).FirstOrDefault();
+            if(exact && profile is not null && !source.Modes.Any(mode=>Profiles.Supports(mode,profile)))profile=null;
+            if (!exact && profile is null && ((sink.Modes ?? []).Any(mode => Profiles.Supports(mode, SmallDisplay)) ||
+                sink.Active && sink.Current.Width >= 1024 && sink.Current.Height >= 720 && Math.Abs(sink.Current.Rate - 60) <= .3) &&
+                source.Modes.Any(mode => Profiles.Supports(mode, SmallDisplay)))
+                profile = SmallDisplay;
+
+            // Port families occupy base −5 through base +21. Stop before the valid port range ends.
+            var port = ManagedCapture.VideoPort + (long)binding.Slot * PortInterval;
+            if (primaryCaptureId == Guid.Empty || source.CaptureId == Guid.Empty || source.CaptureId == primaryCaptureId ||
+                captureIds[source.CaptureId].Count() != 1 || !StringComparer.OrdinalIgnoreCase.Equals(sink.EdidSha256, binding.Edid) ||
+                profile is null || binding.Slot < 0 || binding.Slot >= MaximumOutputs)
+            {
+                unavailable.Add(output.Key);
+                continue;
+            }
+            routes.Add(new Route(sink.Connector, sink.EdidSha256, source.CaptureId, profile, (int)port));
+        }
+        return new Result(routes, unavailable.ToArray());
+    }
+}

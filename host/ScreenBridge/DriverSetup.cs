@@ -1,0 +1,220 @@
+using System.ComponentModel;
+using System.Diagnostics;
+using System.IO.Compression;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
+using static ScreenBridge.UiLanguage;
+
+namespace ScreenBridge;
+
+static class DriverSetup
+{
+    public const string InstallSwitch = "--install-screenbridge-display-driver";
+    public const string NetworkSwitch = "--allow-screenbridge-private-network";
+    internal const string OutputNetworkSwitch = "--allow-screenbridge-output-network";
+    const string HardwareId = @"Root\MttVDD";
+    static readonly Guid DisplayClass = new("4d36e968-e325-11ce-bfc1-08002be10318");
+
+    public static async Task RequestInstall(string capture, bool installDriver)
+        => await Request(installDriver?InstallSwitch:NetworkSwitch, capture);
+
+    internal static async Task RequestVirtualDisplays(int count, IEnumerable<Mode>? modes=null)
+        => await Request(VirtualDisplaySetup.Switch,[count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            ..(modes??[]).Select(mode=>FormattableString.Invariant($"{mode.Width}x{mode.Height}@{mode.Rate:0}"))]);
+
+    internal static async Task RequestOutputNetwork(string[] captures)
+        => await Request(OutputNetworkSwitch, captures);
+
+    static async Task Request(string command, params string[] values)
+    {
+        if(!SetupPayload.Bundled)throw new InvalidOperationException(Text("请使用 Windows 一体安装包。", "Use the all-in-one Windows setup package."));
+        var executable=Environment.ProcessPath??throw new InvalidOperationException();
+        var start=new ProcessStartInfo(executable){UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden};
+        start.ArgumentList.Add(command);
+        foreach(var value in values)start.ArgumentList.Add(value);
+        try
+        {
+            using var child=Process.Start(start)??throw new InvalidOperationException();
+            await child.WaitForExitAsync();
+            if(child.ExitCode==3010)throw new InvalidOperationException(Text("驱动已安装。请重启 Windows 后再连接。", "The driver is installed. Restart Windows, then connect again."));
+            if(child.ExitCode==1260)throw new InvalidOperationException(Text("Windows 防火墙策略阻止添加局域网规则。请在高级设置检查网络。", "Windows Firewall policy blocked the local network rules. Check the network under Advanced."));
+            if(child.ExitCode==5)throw new InvalidOperationException(Text("需要管理员权限才能完成此操作。", "Administrator permission is required for this operation."));
+            if(child.ExitCode==1150)throw new InvalidOperationException(Text("当前系统版本不受支持，需要 Windows 10 22H2 或 Windows 11 x64。", "Unsupported Windows version. Windows 10 22H2 or Windows 11 x64 is required."));
+            if(child.ExitCode==1168)throw new InvalidOperationException(Text("未找到匹配的虚拟显示驱动（25.7.23），请先在高级设置中准备 Windows 驱动。", "The expected virtual display driver (25.7.23) was not found. Run Prepare Windows under Advanced."));
+            if(child.ExitCode==1460)throw new InvalidOperationException(Text("重启虚拟显示驱动超时，请稍后重试。", "Timed out restarting the virtual display driver. Try again."));
+            if(child.ExitCode==1618)throw new InvalidOperationException(Text("另一项 Windows 驱动配置正在进行中，请稍候重试。", "Another Windows driver setup is already in progress. Try again shortly."));
+            if(child.ExitCode!=0)throw new InvalidOperationException(Text($"Windows 配置失败（错误码 {child.ExitCode}）。", $"Windows setup failed (code {child.ExitCode})."));
+        }
+        catch(Win32Exception error) when(error.NativeErrorCode==1223)
+        {
+            throw new InvalidOperationException(Text("已取消 Windows 授权，可重新点「一键准备 Windows」。", "Windows authorization was canceled. Select Prepare Windows to try again."));
+        }
+    }
+
+    internal static int InstallElevated(string capture, bool installDriver)
+    {
+        using var identity=WindowsIdentity.GetCurrent();
+        if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))return 5;
+        using var installLock=new Mutex(false,@"Global\ScreenBridgeVirtualDisplaySetup");
+        try
+        {
+            if(!installLock.WaitOne(TimeSpan.FromSeconds(8)))return 1618;
+        }
+        catch(AbandonedMutexException) { }
+        try
+        {
+            capture=Path.GetFullPath(capture);
+            if(!CapturePathExpected(capture)||!SetupPayload.Matches(capture,SetupPayload.CaptureHash))return 13;
+            var result=installDriver&&!WindowsDisplay.HasInstalledDriver()?InstallDriver():0;
+            if(result==3010){ConfigureFirewall(capture);return result;}
+            if(result!=0)return result;
+            return ConfigureFirewall(capture)?result:1260;
+        }
+        catch(Win32Exception error){return error.NativeErrorCode;}
+        catch(IOException){return 13;}
+        catch(InvalidOperationException){return 13;}
+        catch(UnauthorizedAccessException){return 5;}
+        finally{installLock.ReleaseMutex();}
+    }
+
+    static int InstallDriver()
+    {
+        if(RuntimeInformation.OSArchitecture!=Architecture.X64||!OperatingSystem.IsWindowsVersionAtLeast(10,0,19045))return 1150;
+        var staging=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),$"WyseDriver-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(staging);
+        try
+        {
+            using var payload=SetupPayload.Read("Driver");
+            if(Convert.ToHexString(SHA256.HashData(payload))!=SetupPayload.DriverHash)return 13;
+            payload.Position=0;
+            using var archive=new ZipArchive(payload);
+            foreach(var file in new[]{"MttVDD.inf","MttVDD.dll","mttvdd.cat"})
+            {
+                var entry=archive.Entries.Single(candidate=>candidate.Name.Equals(file,StringComparison.OrdinalIgnoreCase));
+                entry.ExtractToFile(Path.Combine(staging,file));
+            }
+            return AddDevice(Path.Combine(staging,"MttVDD.inf"));
+        }
+        finally { try { if(Directory.Exists(staging))Directory.Delete(staging,recursive:true); } catch(Exception error) when(error is IOException or UnauthorizedAccessException) { } }
+    }
+
+    public static bool HasFirewallRules(string capture)
+    {
+        capture=Path.GetFullPath(capture);
+        if(!CapturePathExpected(capture))return false;
+        var policyType=Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+        if(policyType is null)return false;
+        try
+        {
+            dynamic policy=Activator.CreateInstance(policyType)!;
+            foreach(var (protocol,ports) in FirewallPorts(capture))
+            {
+                dynamic rule=policy.Rules.Item(FirewallRuleName(capture,protocol));
+                if(!(bool)rule.Enabled||(int)rule.Profiles!=2||(int)rule.Direction!=1||(int)rule.Action!=1||
+                    (int)rule.Protocol!=protocol||!ports.Equals((string)rule.LocalPorts,StringComparison.Ordinal)||
+                    !capture.Equals((string)rule.ApplicationName,StringComparison.OrdinalIgnoreCase)||
+                    !"LocalSubnet".Equals((string)rule.RemoteAddresses,StringComparison.OrdinalIgnoreCase))return false;
+            }
+            return true;
+        }
+        catch(COMException){return false;}
+    }
+
+    static bool CapturePathExpected(string path) => !path.StartsWith(@"\\",StringComparison.Ordinal) && CapturePort(path) != 0;
+
+    static int CapturePort(string path)
+    {
+        if(path.EndsWith(@"\ScreenBridge\capture\sunshine.exe", StringComparison.OrdinalIgnoreCase) ||
+            path.EndsWith(@"\WyseHost\capture\sunshine.exe", StringComparison.OrdinalIgnoreCase))return ManagedCapture.VideoPort;
+        if(!Path.GetFileName(path).Equals("sunshine.exe",StringComparison.OrdinalIgnoreCase))return 0;
+        var slot=Path.GetDirectoryName(path);
+        if(slot is null || !int.TryParse(Path.GetFileName(slot),out var port) || port<ManagedCapture.VideoPort ||
+            port>65514 || (port-ManagedCapture.VideoPort)%DisplayLayoutPlan.PortInterval!=0)return 0;
+        var parent=Path.GetDirectoryName(slot);
+        return parent?.EndsWith(@"\ScreenBridge\capture-outputs",StringComparison.OrdinalIgnoreCase)==true ||
+            parent?.EndsWith(@"\WyseHost\capture-outputs",StringComparison.OrdinalIgnoreCase)==true ? port : 0;
+    }
+
+    static (int Protocol,string Ports)[] FirewallPorts(string capture)
+    {
+        var port=CapturePort(capture);
+        return [(6,$"{port-5},{port},{port+21}"),(17,$"{port+9}-{port+11}")];
+    }
+
+    static string FirewallRuleName(string capture,int protocol)
+    {
+        var suffix=Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(capture.ToUpperInvariant())))[..12];
+        return $"ScreenBridge LAN Display {suffix} {protocol}";
+    }
+
+    static bool ConfigureFirewall(string capture)
+    {
+        var policyType=Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+        var ruleType=Type.GetTypeFromProgID("HNetCfg.FWRule");
+        if(policyType is null||ruleType is null)return false;
+        try
+        {
+            dynamic policy=Activator.CreateInstance(policyType)!;
+            foreach(var (protocol,ports) in FirewallPorts(capture))
+            {
+                var ruleName=FirewallRuleName(capture,protocol);
+                try { policy.Rules.Remove(ruleName); }
+                catch(COMException error) when(error.HResult==unchecked((int)0x80070002)) { }
+                dynamic rule=Activator.CreateInstance(ruleType)!;
+                rule.Name=ruleName;
+                rule.ApplicationName=capture;
+                rule.Protocol=protocol;
+                rule.LocalPorts=ports;
+                rule.RemoteAddresses="LocalSubnet";
+                rule.Profiles=2;
+                rule.Direction=1;
+                rule.Action=1;
+                rule.EdgeTraversal=false;
+                rule.Enabled=true;
+                policy.Rules.Add(rule);
+            }
+            return true;
+        }
+        catch(COMException){return false;}
+    }
+
+    static int AddDevice(string inf)
+    {
+        var driverClass=DisplayClass;
+        var devices=SetupDiCreateDeviceInfoList(ref driverClass,IntPtr.Zero);
+        if(devices==new IntPtr(-1))throw new Win32Exception();
+        var info=new DeviceInfo { Size=Marshal.SizeOf<DeviceInfo>() };
+        var registered=false;
+        var installed=false;
+        try
+        {
+            const uint generateId=1, hardwareIdProperty=1, register=0x19;
+            if(!SetupDiCreateDeviceInfo(devices,"Display",ref driverClass,null,IntPtr.Zero,generateId,ref info))throw new Win32Exception();
+            var hardware=Encoding.Unicode.GetBytes(HardwareId+"\0\0");
+            if(!SetupDiSetDeviceRegistryProperty(devices,ref info,hardwareIdProperty,hardware,hardware.Length)||
+                !SetupDiCallClassInstaller(register,devices,ref info))throw new Win32Exception();
+            registered=true;
+            const uint nonInteractive=4;
+            if(!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero,HardwareId,inf,nonInteractive,out var reboot))throw new Win32Exception();
+            installed=true;
+            return reboot?3010:0;
+        }
+        finally
+        {
+            if(registered&&!installed)SetupDiCallClassInstaller(5,devices,ref info);
+            SetupDiDestroyDeviceInfoList(devices);
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DeviceInfo { public int Size; public Guid Class; public uint Device; public UIntPtr Reserved; }
+
+    [DllImport("setupapi.dll", SetLastError=true)] static extern IntPtr SetupDiCreateDeviceInfoList(ref Guid driverClass,IntPtr window);
+    [DllImport("setupapi.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool SetupDiCreateDeviceInfo(IntPtr list,string name,ref Guid driverClass,string? description,IntPtr window,uint flags,ref DeviceInfo result);
+    [DllImport("setupapi.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool SetupDiSetDeviceRegistryProperty(IntPtr list,ref DeviceInfo info,uint property,byte[] value,int length);
+    [DllImport("setupapi.dll", SetLastError=true)] static extern bool SetupDiCallClassInstaller(uint operation,IntPtr list,ref DeviceInfo info);
+    [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr list);
+    [DllImport("newdev.dll", CharSet=CharSet.Unicode, SetLastError=true)] static extern bool UpdateDriverForPlugAndPlayDevices(IntPtr window,string hardwareId,string inf,uint flags,out bool reboot);
+}

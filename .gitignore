@@ -1,0 +1,15 @@
+bin/
+obj/
+host/publish/
+*.exe
+*.deb
+*.iso
+*.key
+*.pem
+__pycache__/
+receiver/wyse-receiver-agent
+assets/
+upstream/
+work/
+outputs/
+docs/migration-manifest.json

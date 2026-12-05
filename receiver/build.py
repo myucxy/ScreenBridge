@@ -1,0 +1,99 @@
+"""Build a Debian binary package using reproducible ustar and ar members."""
+
+import argparse
+import gzip
+import hashlib
+import io
+from pathlib import Path
+import tarfile
+
+
+ROOT = Path(__file__).resolve().parent
+EPOCH = 1796428800
+FILES = {
+    "etc/X11/xorg.conf.d/90-wyse3040-intel.conf": ("intel-xorg.conf", 0o644),
+    "usr/bin/wyse-receiver": ("receiver.py", 0o755),
+    "usr/bin/wyse-receiver-session": ("session.sh", 0o755),
+    "usr/share/applications/wyse-3040-receiver.desktop": ("desktop.entry", 0o644),
+    "usr/share/xsessions/wyse-3040-receiver.desktop": ("session.entry", 0o644),
+    "usr/share/doc/wyse-3040-receiver/README.md": ("README.md", 0o644),
+    "usr/share/doc/wyse-3040-receiver/copyright": ("copyright", 0o644),
+    "usr/bin/wyse-receiver-agent": ("wyse-receiver-agent", 0o755),
+}
+
+
+def text_file(name):
+    return (ROOT / name).read_text(encoding="utf-8").encode("utf-8")
+
+
+def compressed_tar(entries):
+    output = io.BytesIO()
+    with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as zipped:
+        with tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            directories = {"."}
+            for name in entries:
+                directories.update(map(str, Path(name).parents))
+            for path in sorted(directories):
+                name = path.replace("\\", "/")
+                directory = tarfile.TarInfo("." if name == "." else f"./{name}")
+                directory.type = tarfile.DIRTYPE
+                directory.mode = 0o755
+                directory.mtime = EPOCH
+                directory.uname = directory.gname = "root"
+                archive.addfile(directory)
+            for name, (content, mode) in sorted(entries.items()):
+                entry = tarfile.TarInfo(f"./{name}")
+                entry.mode = mode
+                entry.size = len(content)
+                entry.mtime = EPOCH
+                entry.uname = entry.gname = "root"
+                archive.addfile(entry, io.BytesIO(content))
+    return output.getvalue()
+
+
+def ar_member(name, data):
+    header = f"{name + '/':<16}{EPOCH:<12}{0:<6}{0:<6}{'100644':<8}{len(data):<10}`\n".encode("ascii")
+    return header + data + (b"\n" if len(data) % 2 else b"")
+
+
+def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent"):
+    payload = {target: (agent.read_bytes() if source == "wyse-receiver-agent" else text_file(source), mode)
+               for target, (source, mode) in FILES.items()}
+    control = text_file("control")
+    if output_player:
+        payload["usr/lib/screenbridge/moonlight-output"] = (output_player.read_bytes(), 0o755)
+        patch = ROOT.parent / "moonlight-patch" / "0001-x11-pin-stream-window-to-output.patch"
+        payload["usr/share/doc/wyse-3040-receiver/moonlight-output.patch"] = (patch.read_bytes(), 0o644)
+        copyright_path = "usr/share/doc/wyse-3040-receiver/copyright"
+        own_license = payload[copyright_path][0].split(b"\nComment:", 1)[0]
+        payload[copyright_path] = (own_license + b"\n\nFiles: usr/lib/screenbridge/moonlight-output\n"
+            b"Copyright: Moonlight Game Streaming Project contributors\nLicense: GPL-3+\n"
+            b" See /usr/share/common-licenses/GPL-3 for the license text.\n"
+            b"Comment: Source https://github.com/moonlight-stream/moonlight-qt/tree/de2467e433821664cdd2224aad8c89a625be1ad9\n"
+            b" Apply the accompanying moonlight-output.patch with the upstream submodules checked out.\n", 0o644)
+        render_runtime = (
+            b"libavcodec61, libavformat61, libavutil59, libswscale8, libdrm2, libegl1, libopus0, "
+            b"libsdl2-2.0-0, libsdl2-ttf-2.0-0, libssl3t64, libvdpau1, libwayland-client0, "
+            b"libqt6core6t64, libqt6gui6, libqt6network6, libqt6qml6, libqt6quick6, libqt6quickcontrols2-6, libqt6svg6, "
+            b"qt6-qpa-plugins, qml6-module-qtqml-workerscript, qml6-module-qtquick, qml6-module-qtquick-controls, "
+            b"qml6-module-qtquick-layouts, qml6-module-qtquick-templates, qml6-module-qtquick-window"
+        )
+        control = control.replace(b"\nDescription:", b", " + render_runtime + b"\nDescription:")
+        control += b" The separately compiled output player supports independent Xorg stream windows.\n"
+    size = sum((len(content) + 1023) // 1024 for content, _ in payload.values())
+    control = control.replace(b"Description:", f"Installed-Size: {size}\nDescription:".encode())
+    hashes = "".join(f"{hashlib.md5(content, usedforsecurity=False).hexdigest()}  {name}\n"
+                     for name, (content, _) in sorted(payload.items())).encode("ascii")
+    binary = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
+    binary += ar_member("control.tar.gz", compressed_tar({"control": (control, 0o644), "md5sums": (hashes, 0o644), "conffiles": (b"/etc/X11/xorg.conf.d/90-wyse3040-intel.conf\n", 0o644)}))
+    binary += ar_member("data.tar.gz", compressed_tar(payload))
+    destination.write_bytes(binary)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("output_player", type=Path, nargs="?")
+    parser.add_argument("--agent", type=Path, default=ROOT / "wyse-receiver-agent")
+    options = parser.parse_args()
+    build(options.destination, options.output_player, options.agent)
