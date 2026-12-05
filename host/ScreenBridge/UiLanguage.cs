@@ -26,6 +26,13 @@ public static class UiLanguage
     {
         "AUTH_EXPIRED" => Text("授权已失效，请重新配对。", "Authorization expired. Pair again."),
         "PAIR_CODE_INVALID" => Text("连接码不正确。", "Incorrect pairing code."),
+        "PAIR_CODE_EXPIRED" => Text("配对码已过期，请输入接收端显示的新码。", "The pairing code expired. Enter the new code shown by the receiver."),
+        "PAIR_UPDATE_RECEIVER" => Text("请先升级接收端，再使用六位码配对。", "Update the receiver to use six-digit pairing."),
+        "PAIR_SETUP_FAILED" => Text("无法建立配对。请检查两端版本后重试。", "Pairing could not be established. Check both app versions and retry."),
+        "PAIR_RECEIVER_UNAVAILABLE" => Text("无法连接接收端。请检查 IP 地址和局域网。", "Could not reach the receiver. Check its IP address and the local network."),
+        "PAIR_LIMIT_REACHED" => Text("接收端已达到配对数量上限，请先解除一个旧配对。", "The receiver has reached its paired-computer limit. Remove a pairing first."),
+        "RECEIVER_IN_USE" => Text("接收端使用中，另一台电脑正在连接或扩展屏幕。", "Receiver in use. Another computer is connecting or extending its displays."),
+        "SESSION_EXPIRED" => Text("连接已释放，请重新连接。", "This connection was released. Connect again."),
         "PAIR_RATE_LIMITED" => Text("尝试次数过多或连接码已过期，请等待新连接码。", "Too many attempts or the code has expired. Wait for a new code."),
         "ALREADY_PAIRED" => Text("接收端已绑定主机。", "The receiver is already paired."),
         "DISPLAY_CHANGED" => Text("显示器状态已变，请重新选择档位。", "The display changed. Select a mode again."),

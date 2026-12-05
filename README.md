@@ -12,7 +12,7 @@
 - **采集防泄漏保护（红线约束）**：包含针对固定版本 Sunshine 的采集目标锁定补丁；当目标虚拟副屏被停用、驱动重启或显示拓扑变化时强制停流，绝不静默回退采集 Windows 主屏。默认不劫持主机音频、不回传远程键鼠。
 - **实际输出像素对齐 & 智能识别**：接收端通过 RandR / EDID 上报物理尺寸、原生模式与实际输出模式，Windows 端按实际输出协商串流分辨率并计算推荐 DPI 缩放；相同 EDID 的多台显示器按物理接口隔离编号，换口与热插拔可保持映射。
 - **电源联动 & 登录后自动恢复**：支持「跟随 Windows 熄屏和唤醒」（Xorg DPMS 待机/唤醒）与「登录 Windows 后自动恢复连接」；首次配对前保持亮屏，配对后默认闲置 2 分钟进入待机，连接时自动唤醒。
-- **安全局域网控制 & 现代化界面**：接收端自动生成自签名 TLS 证书，Windows 端强制校验 64 位完整公钥指纹 + 6 位一次性配对码 + Bearer Token 鉴权；Windows 0.2.0 采用圆角三栏界面与独立设置窗口，两端均支持简体中文与 English 实时切换，支持离线移除设备与一键召回副屏窗口。
+- **六位码配对与整机独占**：Windows 输入接收端 IPv4 和等待页显示的六位码，程序在后台校验接收端 TLS 公钥。一个接收端可记住多台电脑，同一时间供一台电脑使用。圆角三栏界面和独立设置窗口支持简体中文与 English，等待页显示各屏实际输出模式。
 
 ## 架构概览
 
@@ -30,19 +30,20 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 ## 快速开始
 
 ### 1. 获取安装包
-从本仓库 **GitHub Releases**（或本地交付目录 `outputs/`）获取对应版本：
-- **Windows 客户端**：`ScreenBridge-0.2.0-Windows-x64.exe`（Windows 10 22H2 / Windows 11 x64；本地离线一体包内置 .NET 10 运行时、修补版 Sunshine、显示探测程序与签名版 VDD 25.7.23）
-- **Debian 13 接收端**：`wyse-3040-receiver_0.2.0~dev17-1_amd64.deb`（搭配 Debian `i965-va-driver-shaders`）
+从 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases) 获取两端安装包。新配对流程需同时升级 Windows 和 Debian。
+
+- **Windows 客户端** `ScreenBridge-0.2.1-dev1-Windows-x64.exe` 适用于 Windows 10 22H2 和 Windows 11 x64。GitHub 包内置 .NET 10 运行时和六位码配对组件，Sunshine 和虚拟显示驱动单独准备。
+- **Debian 13 接收端** `wyse-3040-receiver_0.2.1.dev4-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。用于逐屏串流的修补版 Moonlight 单独准备。
 
 ### 2. 安装接收端（Debian 13 amd64）
 ```bash
 sudo apt update
-sudo apt install ./i965-va-driver-shaders_2.4.1-2_amd64.deb ./wyse-3040-receiver_0.2.0~dev17-1_amd64.deb
+sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1.dev4-1_amd64.deb
 ```
 最小安装可在终端通过 `startx /usr/bin/wyse-receiver-session -- :0` 启动全屏等待页；已装旧版定制 ISO 的 Wyse 3040 直接执行上述 `apt install` 升级即可保留原有配对和语言设置。详细说明见 [receiver/README.md](receiver/README.md)。
 
 ### 3. 在 Windows 端配对并连接
-1. 运行 `ScreenBridge`，点击侧栏添加接收端，自动发现或输入接收端等待页显示的 IPv4 地址、64 位设备指纹和 6 位一次性配对码。
+1. 运行 `ScreenBridge`，点击侧栏添加接收端，输入接收端等待页显示的 IPv4 地址和右侧电脑图标中的六位配对码。
 2. 勾选需要扩展的物理显示器，点击「连接所选」即可自动分配虚拟屏、完成视频配对并开始串流。
 3. 语言切换在「设置 → 常规」，驱动准备、专用网络放行、复制模式、窗口召回与闲置熄屏在「设置 → 设备与诊断」。
 
@@ -64,7 +65,7 @@ sudo apt install ./i965-va-driver-shaders_2.4.1-2_amd64.deb ./wyse-3040-receiver
 ### 使用统一脚本（Windows 推荐）
 ```powershell
 .\scripts\Build-ScreenBridge.ps1 -Target Verify
-.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.0
+.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.1-dev1
 ```
 候选包按时间戳输出到 `work/builds/`，验收后再移入 `outputs/`。
 
@@ -79,11 +80,15 @@ sudo apt install ./i965-va-driver-shaders_2.4.1-2_amd64.deb ./wyse-3040-receiver
   ```
 - **Windows 客户端**：
   ```powershell
-  dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release -o work/tests
+  $helper = Join-Path $PWD 'work/screenbridge-pair.exe'
+  New-Item -ItemType Directory -Path work -Force | Out-Null
+  Push-Location receiver
+  try { go build -buildvcs=false -trimpath -o $helper ./cmd/screenbridge-pair } finally { Pop-Location }
+  dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release "-p:ScreenBridgePairingHelper=$helper" -o work/tests
   dotnet work/tests/ScreenBridge.Tests.dll
   dotnet publish host/ScreenBridge/ScreenBridge.csproj -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=None -p:Version=0.2.0 [-p:WyseSetupAssets=assets/windows-setup] -o work/publish
+    -p:DebugType=None -p:Version=0.2.1-dev1 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
   ```
 - **接收端界面语言检查**（在 Wyse Xorg 会话内运行）：
   ```bash

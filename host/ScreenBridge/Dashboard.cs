@@ -33,10 +33,11 @@ sealed partial class MainWindow
     CancellationTokenSource? _connectCancellation;
     bool _userBusy;
     bool _primaryDisconnect;
-    FlowLayoutPanel _advanced = null!;
+    TableLayoutPanel _advanced = null!;
+    RoundedCard? _settingsPowerCard;
     Form _settingsWindow = null!;
     Label _settingsStatus = null!;
-    Label _settingsReceiver = null!;
+    RoundedLabel _settingsReceiver = null!;
     readonly List<Control> _receiverSettings=[];
     Control _receiverEmptyState = null!;
     Control _displayWorkspace = null!;
@@ -161,10 +162,10 @@ sealed partial class MainWindow
         _outputList.ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.Single;
         _outputList.ColumnHeadersHeightChanged+=(_,_)=>_outputList.FitRows();
         _outputList.Columns.Add(new DataGridViewCheckBoxColumn { AutoSizeMode=DataGridViewAutoSizeColumnMode.None, Width=34, MinimumWidth=30 });
-        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=19, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
-        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=33, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
-        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=34, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
-        _outputList.Columns.Add(new DataGridViewButtonColumn { FillWeight=16, MinimumWidth=55, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true, FlatStyle=FlatStyle.Flat, UseColumnTextForButtonValue=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=18, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=30, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=38, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewButtonColumn { FillWeight=14, MinimumWidth=58, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true, FlatStyle=FlatStyle.Flat, UseColumnTextForButtonValue=true });
         _translate.Add(()=>{
             string[] titles=["",UiLanguage.Text("显示器","Display"),UiLanguage.Text("实际输出","Current output"),UiLanguage.Text("状态","Status"),""];
             for(var i=0;i<titles.Length;i++)_outputList.Columns[i].HeaderText=titles[i];
@@ -319,10 +320,10 @@ sealed partial class MainWindow
     void BuildSettings()
     {
         _settingsWindow=new Form { Name="SettingsWindow", Icon=BrandIcon, Font=Font, AutoScaleMode=AutoScaleMode.Dpi,
-            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(565,442), MinimumSize=new Size(445,340),
+            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(ScaleWidth(660),ScaleWidth(692)), MinimumSize=new Size(ScaleWidth(560),ScaleWidth(520)),
             ShowInTaskbar=false, MinimizeBox=false, MaximizeBox=false };
         _settingsWindow.HandleCreated+=(_,_)=>WindowChrome.Apply(_settingsWindow);
-        var layout=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(17), ColumnCount=1, RowCount=3 };
+        var layout=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(18,14,18,14), ColumnCount=1, RowCount=3 };
         layout.ColumnStyles.Add(new(SizeType.Percent,100));
         layout.RowStyles.Add(new(SizeType.AutoSize));
         layout.RowStyles.Add(new(SizeType.Percent,100));
@@ -330,22 +331,26 @@ sealed partial class MainWindow
         _settingsWindow.Controls.Add(layout);
 
         var menu=Stack(FlowDirection.LeftToRight);
-        var generalTab=new RoundedButton { Name="GeneralSettingsTab", AutoSize=true };
-        var deviceTab=new RoundedButton { Name="DeviceSettingsTab", AutoSize=true };
+        var generalTab=new RoundedButton { Name="GeneralSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,ScaleWidth(34)) };
+        var deviceTab=new RoundedButton { Name="DeviceSettingsTab", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(0,ScaleWidth(34)) };
         Bind(generalTab,"常规","General");
         Bind(deviceTab,"设备与诊断","Device and diagnostics");
         menu.Controls.AddRange([generalTab,deviceTab]);
-        menu.Margin=new Padding(0,0,0,10);
+        menu.Margin=new Padding(0,0,0,14);
         layout.Controls.Add(menu,0,0);
 
         var pages=new Panel { Dock=DockStyle.Fill, Margin=Padding.Empty, AutoScroll=true };
         layout.Controls.Add(pages,0,1);
-        var general=new RoundedCard { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(15), Margin=Padding.Empty };
-        general.Controls.Add(SectionTitle("界面语言","Interface language"));
+
+        var general=new RoundedCard { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(18,16,18,18), Margin=Padding.Empty, HighlightColor=ScreenBridgeTheme.PanelRaised };
+        general.ColumnStyles.Add(new(SizeType.Percent,100));
+        var languageHeading=SectionTitle("界面语言","Interface language");
+        var languageDesc=new Label { AutoSize=true, Margin=new Padding(0,0,0,12) };
+        Bind(languageDesc,"切换后立即生效，并自动保存在本机设置中。","Changes apply immediately and are saved on this computer.");
         var languages=Stack(FlowDirection.LeftToRight);
-        languages.Margin=new Padding(0,4,0,0);
-        var chinese=new RoundedButton { Name="LanguageChinese", Text="简体中文", AutoSize=true };
-        var english=new RoundedButton { Name="LanguageEnglish", Text="English", AutoSize=true };
+        languages.Margin=Padding.Empty;
+        var chinese=new RoundedButton { Name="LanguageChinese", Text="简体中文", AutoSize=true, Margin=new Padding(0,0,10,0), MinimumSize=new Size(ScaleWidth(104),ScaleWidth(36)) };
+        var english=new RoundedButton { Name="LanguageEnglish", Text="English", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(ScaleWidth(104),ScaleWidth(36)) };
         languages.Controls.AddRange([chinese,english]);
         chinese.Click+=(_,_)=>ChangeLanguage("zh-CN");
         english.Click+=(_,_)=>ChangeLanguage("en");
@@ -353,22 +358,21 @@ sealed partial class MainWindow
             UpdateSettingsChoice(chinese,Current=="zh-CN");
             UpdateSettingsChoice(english,Current=="en");
         });
-        general.Controls.Add(languages);
+        general.Controls.Add(languageHeading,0,0);
+        general.Controls.Add(languageDesc,0,1);
+        general.Controls.Add(languages,0,2);
+        general.SizeChanged+=(_,_)=>languageDesc.MaximumSize=new Size(Math.Max(1,general.ClientSize.Width-general.Padding.Horizontal),0);
 
-        _advanced=Stack();
-        _advanced.Name="DeviceSettingsPage";
-        _advanced.Dock=DockStyle.Top;
-        _advanced.Padding=new Padding(8,6,8,4);
-        _settingsReceiver=new Label { AutoSize=true, Margin=new Padding(3,0,3,10) };
-        _advanced.Controls.Add(_settingsReceiver);
+        _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
+        _advanced.ColumnStyles.Add(new(SizeType.Percent,100));
         BuildAdvanced();
         pages.Controls.Add(_advanced);
         pages.Controls.Add(general);
 
-        var footer=new TableLayoutPanel { AutoSize=true, Dock=DockStyle.Top, ColumnCount=1, Margin=new Padding(0,9,0,0) };
+        var footer=new TableLayoutPanel { AutoSize=true, Dock=DockStyle.Top, ColumnCount=1, Margin=new Padding(0,12,0,0) };
         footer.ColumnStyles.Add(new(SizeType.Percent,100));
-        _settingsStatus=new Label { AutoSize=true, Anchor=AnchorStyles.Left, Visible=false };
-        var close=new RoundedButton { Name="CloseSettings", AutoSize=true, DialogResult=DialogResult.Cancel };
+        _settingsStatus=new Label { AutoSize=true, Anchor=AnchorStyles.Left, Margin=new Padding(0,0,0,8), Visible=false };
+        var close=new RoundedButton { Name="CloseSettings", AutoSize=true, DialogResult=DialogResult.Cancel, MinimumSize=new Size(ScaleWidth(88),ScaleWidth(36)) };
         Bind(close,"完成","Done");
         close.Anchor=AnchorStyles.Right;
         footer.Controls.Add(_settingsStatus,0,0);
@@ -401,11 +405,31 @@ sealed partial class MainWindow
         ScreenBridgeTheme.Apply(_settingsWindow,_primaryAction);
         if(!SystemInformation.HighContrast)
         {
-            languages.BackColor=general.GetControlFromPosition(0,0)!.BackColor=Color.Transparent;
-            _settingsReceiver.ForeColor=ScreenBridgeTheme.Muted;
+            languageDesc.ForeColor=ScreenBridgeTheme.Muted;
+            _settingsStatus.ForeColor=ScreenBridgeTheme.Warning;
+            _hostStatus.ForeColor=ScreenBridgeTheme.SecondaryInk;
+            _dpi.ForeColor=ScreenBridgeTheme.SecondaryInk;
+            _idleLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
+            foreach(var divider in Children(_advanced).Where(c=>c.Tag is "SettingsDivider"))
+                divider.BackColor=ScreenBridgeTheme.SubtleDivider;
+            foreach(var helper in Children(_advanced).OfType<Label>().Where(c=>c.Tag is "SettingsHint"))
+                helper.ForeColor=ScreenBridgeTheme.Muted;
+            foreach(var fieldLabel in Children(_advanced).OfType<Label>().Where(c=>c.Tag is "SettingsFieldLabel"))
+                fieldLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
         }
         ShowSettingsPage(false);
     }
+
+    static IEnumerable<Control> Children(Control parent)
+    {
+        foreach(Control child in parent.Controls)
+        {
+            yield return child;
+            foreach(var nested in Children(child))yield return nested;
+        }
+    }
+
+    static Panel SettingsDivider() => new() { Tag="SettingsDivider", Dock=DockStyle.Top, Height=1, Margin=new Padding(0,8,0,8) };
 
     static void LinkSettingsChoices(Button first,Button second)
     {
@@ -468,7 +492,8 @@ sealed partial class MainWindow
         }
         else
         {
-            button.FlatStyle=FlatStyle.Standard;
+            button.FlatStyle=FlatStyle.Flat;
+            button.FlatAppearance.BorderSize=0;
             button.BackColor=Color.Transparent;
             button.ForeColor=ScreenBridgeTheme.Ink;
         }
@@ -476,16 +501,39 @@ sealed partial class MainWindow
 
     void UpdateSettingsReceiver(string? address)
     {
-        _settingsReceiver.Text=address is null?UiLanguage.Text("添加接收端后可调整设备设置。","Add a receiver to change device settings."):
-            UiLanguage.Text($"当前接收端  {address}",$"Current receiver  {address}");
+        _settingsReceiver.Text=address is null?UiLanguage.Text("未选择接收端","No receiver selected"):
+            UiLanguage.Text($"当前接收端 · {address}",$"Receiver · {address}");
+        if(!SystemInformation.HighContrast)
+        {
+            _settingsReceiver.FillColor=address is null?ScreenBridgeTheme.NeutralFill:ScreenBridgeTheme.LiveFill;
+            _settingsReceiver.ForeColor=address is null?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
+        }
         foreach(var control in _receiverSettings)control.Enabled=address is not null&&!_userBusy;
     }
 
     void BuildAdvanced()
     {
-        var title=SectionTitle("显示方式","Display mode");
-        _advanced.Controls.Add(title);
+        // Card 1: Display & Mode
+        var displayCard=new RoundedCard { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(16,12,16,12), Margin=new Padding(0,0,0,10) };
+        displayCard.ColumnStyles.Add(new(SizeType.Percent,100));
+
+        var displayHeader=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, ColumnCount=2, Margin=new Padding(0,0,0,8) };
+        displayHeader.ColumnStyles.Add(new(SizeType.Percent,100));
+        displayHeader.ColumnStyles.Add(new(SizeType.AutoSize));
+        var displayTitle=SectionTitle("显示与模式","Display and mode");
+        displayTitle.Margin=new Padding(0,2,0,0);
+        _settingsReceiver=new RoundedLabel { AutoSize=true, TextAlign=ContentAlignment.MiddleCenter, Padding=new Padding(10,4,10,4), Margin=Padding.Empty, Anchor=AnchorStyles.Right };
+        displayHeader.Controls.Add(displayTitle,0,0);
+        displayHeader.Controls.Add(_settingsReceiver,1,0);
+        displayCard.Controls.Add(displayHeader,0,0);
+
+        var modeRow=Stack(FlowDirection.LeftToRight);
+        modeRow.Margin=new Padding(0,0,0,4);
+        var modeLabel=new Label { Tag="SettingsFieldLabel", AutoSize=true, Margin=new Padding(0,5,10,0) };
+        Bind(modeLabel,"显示方式","Display mode");
         _layoutMode.Name="DisplayMode";
+        _layoutMode.Width=ScaleWidth(220);
+        _layoutMode.Margin=Padding.Empty;
         _translate.Add(()=>{
             var previous=Math.Max(0,_layoutMode.SelectedIndex);
             _layoutMode.Items.Clear();
@@ -493,43 +541,45 @@ sealed partial class MainWindow
             _layoutMode.SelectedIndex=previous;
         });
         _layoutMode.SelectedIndexChanged+=(_,_)=>{UpdateProfiles();UpdateOutputList();};
-        _advanced.Controls.Add(_layoutMode);
+        modeRow.Controls.AddRange([modeLabel,_layoutMode]);
+        displayCard.Controls.Add(modeRow,0,1);
         _receiverSettings.Add(_layoutMode);
-        _advanced.Controls.Add(_hostStatus);
-        _advanced.Controls.Add(_dpi);
+
         Bind(_experimental,"显示待验收的 2K / 75 Hz 模式","Show experimental 1440p / 75 Hz modes");
         _experimental.CheckedChanged+=(_,_)=>{UpdateProfiles();if(!_renderingOutputs)ChangePreferences(p=>p with {Experimental=_experimental.Checked});};
-        _advanced.Controls.Add(_experimental);
+        _experimental.Dock=DockStyle.Top;
+        _experimental.MinimumSize=new Size(0,ScaleWidth(34));
+        _experimental.Margin=new Padding(0,4,0,2);
+        displayCard.Controls.Add(_experimental,0,2);
         _receiverSettings.Add(_experimental);
-        _advanced.Controls.Add(SectionTitle("Windows 与诊断","Windows and diagnostics"));
-        var actions=new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Top, Margin=Padding.Empty };
-        _advanced.Controls.Add(actions);
-        actions.Controls.Add(ActionButton("Windows 显示设置","Windows display settings",()=>OpenPage("ms-settings:display")));
-        actions.Controls.Add(ActionButton("召回窗口","Bring back windows",()=>{
-            var count=WindowsDisplay.FindVirtualDisplays().Sum(WindowsDisplay.Recall);
-            SetStatus(()=>UiLanguage.Text($"已召回 {count} 个窗口。",$"Windows brought back: {count}."));
-            return Task.CompletedTask;
-        }));
-        var prepare=ActionButton("一键准备 Windows","Prepare Windows",()=>PrepareWindows(SelectedLayout,installDriver:true));
-        prepare.Name="PrepareWindows";
-        actions.Controls.Add(prepare);
-        var pair=ActionButton("视频配对","Pair video",PairVideo);
-        actions.Controls.Add(pair);
-        _receiverSettings.Add(pair);
-        actions.Controls.Add(ActionButton("串流日志","Streaming log",()=>{
-            var log=_multi.LatestLogPath()??(File.Exists(_capture.LogPath)?_capture.LogPath:null);
-            return log is null ? throw new InvalidOperationException(UiLanguage.Text("尚无串流日志。","No streaming log exists yet.")) : OpenPage(log);
-        }));
-        if(SetupPayload.Bundled)actions.Controls.Add(ActionButton("允许专用网络连接","Allow private LAN",async()=>{
-            await _setup.AllowNetwork(_multi.CapturePaths());
-            SetStatus(()=>UiLanguage.Text("已允许专用局域网串流。","Streaming is allowed on private local networks."));
-        }));
-        var unpair=ActionButton("取消配对","Unpair",Unpair);
-        actions.Controls.Add(unpair);
-        _receiverSettings.Add(unpair);
-        var powerRow=Stack(FlowDirection.LeftToRight);
-        powerRow.Controls.AddRange([_idleLabel,_idleTimeout,ActionButton("唤醒屏幕","Wake screen",async()=>{await Client.WakeDisplay();await RefreshBox();})]);
-        _advanced.Controls.Add(powerRow);
+
+        displayCard.Controls.Add(SettingsDivider(),0,3);
+        displayCard.Controls.Add(_hostStatus,0,4);
+        displayCard.Controls.Add(_dpi,0,5);
+        displayCard.SizeChanged+=(_,_)=>{
+            var w=Math.Max(1,displayCard.ClientSize.Width-displayCard.Padding.Horizontal);
+            _hostStatus.MaximumSize=new Size(w,0);
+            _dpi.MaximumSize=new Size(w,0);
+        };
+        _advanced.Controls.Add(displayCard,0,0);
+
+        // Card 2: Receiver Power
+        _settingsPowerCard=new RoundedCard { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(16,12,16,12), Margin=new Padding(0,0,0,10) };
+        _settingsPowerCard.ColumnStyles.Add(new(SizeType.Percent,100));
+        var powerTitle=SectionTitle("接收端电源","Receiver display power");
+        var powerHint=new Label { Tag="SettingsHint", AutoSize=true, Margin=new Padding(0,0,0,8) };
+        Bind(powerHint,"无活动串流时，接收端等待页按此时间进入待机；重新连接时自动唤醒。","Idle timeout before the receiver standby screen sleeps. Reconnecting wakes it automatically.");
+        var powerRow=new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, FlowDirection=FlowDirection.LeftToRight, WrapContents=true, Margin=Padding.Empty };
+        _idleTimeout.Margin=new Padding(0,3,10,0);
+        var wakeBtn=(RoundedButton)ActionButton("唤醒屏幕","Wake screen",async()=>{await Client.WakeDisplay();await RefreshBox();});
+        wakeBtn.Margin=Padding.Empty;
+        wakeBtn.MinimumSize=new Size(0,ScaleWidth(32));
+        powerRow.Controls.AddRange([_idleLabel,_idleTimeout,wakeBtn]);
+        _settingsPowerCard.Controls.Add(powerTitle,0,0);
+        _settingsPowerCard.Controls.Add(powerHint,0,1);
+        _settingsPowerCard.Controls.Add(powerRow,0,2);
+        _settingsPowerCard.SizeChanged+=(_,_)=>powerHint.MaximumSize=new Size(Math.Max(1,_settingsPowerCard.ClientSize.Width-_settingsPowerCard.Padding.Horizontal),0);
+        _advanced.Controls.Add(_settingsPowerCard,0,1);
         _receiverSettings.Add(powerRow);
         _idleTimeout.SelectionChangeCommitted+=async (_,_)=>{
             if(_loadingIdle||_idleTimeout.SelectedIndex<0)return;
@@ -537,6 +587,60 @@ sealed partial class MainWindow
             await Act(async()=>{await Client.SetIdleTimeout(seconds);await RefreshBox();},userAction:true);
             if(!IsDisposed)UpdatePowerOptions();
         };
+
+        // Card 3: Windows Tools & Diagnostics + Danger Zone
+        var toolsCard=new RoundedCard { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(16,12,16,12), Margin=Padding.Empty };
+        toolsCard.ColumnStyles.Add(new(SizeType.Percent,100));
+        toolsCard.Controls.Add(SectionTitle("Windows 环境与诊断","Windows setup and diagnostics"),0,0);
+
+        var actions=new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Top, Margin=new Padding(0,2,0,0) };
+        RoundedButton ToolBtn(string zh,string en,Func<Task> action,string? name=null)
+        {
+            var btn=(RoundedButton)ActionButton(zh,en,action);
+            if(name is not null)btn.Name=name;
+            btn.Margin=new Padding(0,0,8,6);
+            btn.MinimumSize=new Size(0,ScaleWidth(32));
+            return btn;
+        }
+        actions.Controls.Add(ToolBtn("Windows 显示设置","Windows display settings",()=>OpenPage("ms-settings:display")));
+        actions.Controls.Add(ToolBtn("召回窗口","Bring back windows",()=>{
+            var count=WindowsDisplay.FindVirtualDisplays().Sum(WindowsDisplay.Recall);
+            SetStatus(()=>UiLanguage.Text($"已召回 {count} 个窗口。",$"Windows brought back: {count}."));
+            return Task.CompletedTask;
+        }));
+        actions.Controls.Add(ToolBtn("一键准备 Windows","Prepare Windows",()=>PrepareWindows(SelectedLayout,installDriver:true),"PrepareWindows"));
+        var pair=ToolBtn("视频配对","Pair video",PairVideo);
+        actions.Controls.Add(pair);
+        _receiverSettings.Add(pair);
+        actions.Controls.Add(ToolBtn("串流日志","Streaming log",()=>{
+            var log=_multi.LatestLogPath()??(File.Exists(_capture.LogPath)?_capture.LogPath:null);
+            return log is null ? throw new InvalidOperationException(UiLanguage.Text("尚无串流日志。","No streaming log exists yet.")) : OpenPage(log);
+        }));
+        if(SetupPayload.Bundled)actions.Controls.Add(ToolBtn("允许专用网络连接","Allow private LAN",async()=>{
+            await _setup.AllowNetwork(_multi.CapturePaths());
+            SetStatus(()=>UiLanguage.Text("已允许专用局域网串流。","Streaming is allowed on private local networks."));
+        }));
+        toolsCard.Controls.Add(actions,0,1);
+
+        toolsCard.Controls.Add(SettingsDivider(),0,2);
+
+        var dangerRow=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, ColumnCount=2, Margin=Padding.Empty };
+        dangerRow.ColumnStyles.Add(new(SizeType.Percent,100));
+        dangerRow.ColumnStyles.Add(new(SizeType.AutoSize));
+        var dangerHint=new Label { Tag="SettingsHint", AutoSize=true, Anchor=AnchorStyles.Left, Margin=new Padding(0,4,12,0) };
+        Bind(dangerHint,"移除当前接收端的控制配对与串流授权（离线时也可仅清除本机记录）。","Remove pairing and streaming access for the selected receiver.");
+        var unpair=(RoundedButton)ActionButton("取消配对","Unpair",Unpair);
+        unpair.Danger=true;
+        unpair.Margin=Padding.Empty;
+        unpair.MinimumSize=new Size(ScaleWidth(96),ScaleWidth(34));
+        unpair.Anchor=AnchorStyles.Right;
+        dangerRow.Controls.Add(dangerHint,0,0);
+        dangerRow.Controls.Add(unpair,1,0);
+        dangerRow.Layout+=(_,_)=>dangerHint.MaximumSize=new Size(Math.Max(1,dangerRow.ClientSize.Width-unpair.Width-dangerHint.Margin.Horizontal-unpair.Margin.Horizontal-ScaleWidth(4)),0);
+        toolsCard.Controls.Add(dangerRow,0,3);
+        _receiverSettings.Add(unpair);
+
+        _advanced.Controls.Add(toolsCard,0,2);
     }
 
     void UpdateReceiverPicker()
@@ -559,6 +663,7 @@ sealed partial class MainWindow
             var selected=address==_client?.Address.ToString();
             var active=_outputControllers[address].Requested;
             var status=_offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
+                _inventories.GetValueOrDefault(address)?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
                 active?UiLanguage.Text("扩展桌面","Extending"):_inventories.ContainsKey(address)?UiLanguage.Text("在线","Online"):
                 UiLanguage.Text("已配对","Paired");
             button.Text=$"{address}\n{status}";
@@ -586,10 +691,12 @@ sealed partial class MainWindow
         _displayWorkspace.Visible=_pairedReceivers.Count>0;
         UpdateSettingsReceiver(address);
         var offline=address is not null&&_offlineReceivers.Contains(address);
+        var receiverInUse=!offline&&_box?.Usage=="busy";
         var count=_box?.Displays?.Count(output=>output.Modes is {Length:>0})??0;
         _receiverTitle.Text=address??UiLanguage.Text("局域网扩展屏","LAN displays");
         _receiverStatus.Visible=address is not null&&(_box is not null||offline);
-        _receiverStatus.Text=offline?UiLanguage.Text("离线","Offline"):UiLanguage.Text("在线","Online");
+        _receiverStatus.Text=offline?UiLanguage.Text("离线","Offline"):
+            receiverInUse?UiLanguage.Text("使用中","In use"):UiLanguage.Text("在线","Online");
         if(!SystemInformation.HighContrast)
         {
             _receiverStatus.ForeColor=offline?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
@@ -597,6 +704,7 @@ sealed partial class MainWindow
         }
         _receiverSummary.Text=address is null?UiLanguage.Text("从左侧添加接收端。","Add a receiver from the sidebar."):
             offline?UiLanguage.Text("显示上次读取的屏幕信息","Showing last known displays"):
+            receiverInUse?UiLanguage.Text("另一台电脑正在使用此接收端。","Another computer is using this receiver."):
             _box is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
             UiLanguage.Text($"已接入 {count} 块显示器",$"Displays attached: {count}");
         _refreshAction.Visible=client is not null;
@@ -640,6 +748,7 @@ sealed partial class MainWindow
         _disconnectAction.Visible=autoWaiting||active&&(adjust||retry||run is not null);
         _disconnectAction.Enabled=!_userBusy;
         _primaryAction.Text=run is not null?(run.IsCancellationRequested?UiLanguage.Text("正在取消…","Cancelling…"):UiLanguage.Text("取消连接","Cancel connection")):
+            receiverInUse?UiLanguage.Text("接收端使用中","Receiver in use"):
             adjust?(draft is not null?UiLanguage.Text("保存并应用","Save and apply"):UiLanguage.Text("应用方案","Apply plan")):
             draft is not null&&available>0?UiLanguage.Text("保存并连接","Save and connect"):
             retry?UiLanguage.Text("重试失败显示器","Retry failed displays"):
@@ -647,7 +756,7 @@ sealed partial class MainWindow
             available>0?UiLanguage.Text($"连接 {available} 块显示器",available==1?"Connect 1 display":$"Connect {available} displays"):
             UiLanguage.Text("连接","Connect");
         _primaryAction.Enabled=run is not null?!run.IsCancellationRequested:
-            !_userBusy&&client is not null&&(_primaryDisconnect||!offline&&_box is not null&&(!outputMode||available>0||active&&plan is []));
+            !_userBusy&&!receiverInUse&&client is not null&&(_primaryDisconnect||!offline&&_box is not null&&(!outputMode||available>0||active&&plan is []));
         _outputList.ReadOnly=run is not null;
         _signIn.Enabled=_followPower.Enabled=client is not null&&!_userBusy;
     }
@@ -738,23 +847,19 @@ sealed partial class MainWindow
         var body=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, Padding=new Padding(18) };
         body.ColumnStyles.Add(new(SizeType.Percent,100));
         dialog.Controls.Add(body);
-        var ipLabel=new Label { AutoSize=true, Text=UiLanguage.Text("接收端 IPv4 地址","Receiver IPv4 address") };
-        var ip=new TextBox { Name="ReceiverIp", Dock=DockStyle.Top, PlaceholderText="192.168.9.18", AccessibleName=ipLabel.Text };
-        var fingerprintLabel=new Label { AutoSize=true, Text=UiLanguage.Text("等待页上的完整设备指纹","Full fingerprint shown on the receiver") };
-        var fingerprint=new TextBox { Dock=DockStyle.Top, AccessibleName=fingerprintLabel.Text };
-        var codeLabel=new Label { AutoSize=true, Text=UiLanguage.Text("6 位一次性连接码","Six-digit pairing code") };
-        var pin=new TextBox { Dock=DockStyle.Top, MaxLength=6, AccessibleName=codeLabel.Text };
-        var note=new Label { AutoSize=true, MaximumSize=new Size(416,0), Text=UiLanguage.Text("输入接收端等待页上显示的 IP 地址。","Enter the IP address shown on the receiver’s standby screen.") };
+        var ipLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("接收端 IPv4 地址","Receiver IPv4 address") };
+        var ip=new TextBox { Name="ReceiverIp", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), PlaceholderText="192.168.9.18", AccessibleName=ipLabel.Text };
+        var codeLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("6 位一次性连接码","Six-digit pairing code") };
+        var pin=new TextBox { Name="ReceiverCode", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), MaxLength=6, AccessibleName=codeLabel.Text };
+        var note=new Label { AutoSize=true, Margin=new Padding(0,2,0,12), MaximumSize=new Size(416,0), Text=UiLanguage.Text("输入接收端等待页上显示的 IP 地址和配对码。","Enter the address and pairing code shown on the receiver’s standby screen.") };
         var actions=new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Top, FlowDirection=FlowDirection.RightToLeft, WrapContents=false };
-        var next=new RoundedButton { AutoSize=true, Text=UiLanguage.Text("继续","Continue") };
-        var cancel=new RoundedButton { AutoSize=true, Text=UiLanguage.Text("取消","Cancel"), DialogResult=DialogResult.Cancel };
+        var next=new RoundedButton { AutoSize=true, Margin=new Padding(8,0,0,0), MinimumSize=new Size(ScaleWidth(84),ScaleWidth(34)), Text=UiLanguage.Text("配对","Pair") };
+        var cancel=new RoundedButton { AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(ScaleWidth(84),ScaleWidth(34)), Text=UiLanguage.Text("取消","Cancel"), DialogResult=DialogResult.Cancel };
         actions.Controls.AddRange([next,cancel]);
-        body.Controls.AddRange([ipLabel,ip,fingerprintLabel,fingerprint,codeLabel,pin,note,actions]);
-        fingerprintLabel.Visible=fingerprint.Visible=codeLabel.Visible=pin.Visible=false;
+        body.Controls.AddRange([ipLabel,ip,codeLabel,pin,note,actions]);
         dialog.AcceptButton=next;
         dialog.CancelButton=cancel;
         dialog.Shown+=(_,_)=>ip.Focus();
-        var pairing=false;
         string? registered=null;
         next.Click+=async (_,_)=>{
             next.Enabled=false;
@@ -763,38 +868,13 @@ sealed partial class MainWindow
             {
                 if(!IPAddress.TryParse(ip.Text.Trim(),out var address)||address.AddressFamily!=AddressFamily.InterNetwork||address.ToString()!=ip.Text.Trim())
                     throw new ArgumentException(UiLanguage.Text("请输入有效的 IPv4 地址。","Enter a valid IPv4 address."));
-                var key=address.ToString();
-                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(pairing?15:6));
-                if(!pairing&&_pairedReceivers.TryGetValue(key,out var existing))
-                {
-                    try
-                    {
-                        await ReadInventory(existing,deadline.Token);
-                        registered=key;
-                        dialog.DialogResult=DialogResult.OK;
-                        return;
-                    }
-                    catch(Exception error) when(error is HttpRequestException or BoxRequestException or OperationCanceledException)
-                    {
-                        note.Text=UiLanguage.Text("已保存的身份无法核实。请核对接收端的完整指纹，或返回后查看旧方案。",
-                            "Could not verify the saved identity. Check the receiver fingerprint, or go back to view the saved plan.");
-                    }
-                }
-                else if(!pairing)note.Text=UiLanguage.Text("请在接收端等待页核对完整指纹并输入连接码。","Check the full fingerprint and enter the code from the receiver screen.");
-                if(!pairing)
-                {
-                    pairing=true;
-                    fingerprintLabel.Visible=fingerprint.Visible=codeLabel.Visible=pin.Visible=true;
-                    next.Text=UiLanguage.Text("配对接收端","Pair receiver");
-                    fingerprint.Focus();
-                    return;
-                }
-                registered=await PairReceiver(address,fingerprint.Text,pin.Text.Trim(),deadline.Token);
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(21));
+                registered=await PairReceiver(address,pin.Text.Trim(),deadline.Token);
                 dialog.DialogResult=DialogResult.OK;
             }
             catch(HttpRequestException)
             {
-                note.Text=UiLanguage.Text("无法验证接收端。请检查 IP、网络和完整指纹。","Could not verify the receiver. Check its IP address, network, and full fingerprint.");
+                note.Text=Error("PAIR_RECEIVER_UNAVAILABLE");
             }
             catch(OperationCanceledException)
             {
@@ -812,66 +892,86 @@ sealed partial class MainWindow
         };
         dialog.FormClosing+=(_,e)=>{if(!next.Enabled&&dialog.DialogResult!=DialogResult.OK)e.Cancel=true;};
         ScreenBridgeTheme.Apply(dialog,next);
+        if(!SystemInformation.HighContrast)
+        {
+            ipLabel.ForeColor=codeLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
+            note.ForeColor=ScreenBridgeTheme.Muted;
+        }
         if(dialog.ShowDialog(this)!=DialogResult.OK||registered is null)return Task.CompletedTask;
         return OpenReceiver(registered);
     }
 
-    async Task<string> PairReceiver(IPAddress address,string fingerprint,string pin,CancellationToken cancellation)
+    async Task<string> PairReceiver(IPAddress address,string pin,CancellationToken cancellation)
     {
         var key=address.ToString();
-        using var initial=new BoxClient(key,fingerprint);
-        var info=await initial.Info(cancellation);
-        var related=_pairedReceivers.Values.Where(client=>client.Fingerprint==initial.Fingerprint).ToArray();
-        var old=related.FirstOrDefault(client=>client.Address.Equals(address))??related.FirstOrDefault();
-        var oldAddress=old?.Address.ToString();
-        var reconnect=oldAddress is not null&&oldAddress!=key&&
-            (_outputControllers[oldAddress].Requested||_resumePending.Contains(oldAddress));
-        var restoreMigrated=oldAddress is not null&&_launchHidden&&_unverifiedPlans.Contains(oldAddress);
-        if(_pairedReceivers.TryGetValue(key,out var replaced)&&replaced.Fingerprint!=initial.Fingerprint&&(_outputControllers[key].Requested||_resumePending.Contains(key)))
-            throw new InvalidOperationException(UiLanguage.Text("此地址原有扩展会话仍在工作，请先断开。","A previous session is still extending at this address. Disconnect it first."));
-
-        var preferences=_preferences.Read(initial);
-        string token;
-        if(old is not null)
+        if(_pairedReceivers.TryGetValue(key,out var existing))
         {
-            // Legacy address files are adopted only after the old pairing has authenticated.
-            using var moved=old.AtAddress(address);
-            try
+            using var probe=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            probe.CancelAfter(TimeSpan.FromSeconds(3));
+            try { await ReadInventory(existing,probe.Token);return key; }
+            catch(Exception error) when((error is HttpRequestException or BoxRequestException or OperationCanceledException)&&!cancellation.IsCancellationRequested) { }
+            if(_outputControllers[key].Requested||_resumePending.Contains(key)||existing==_client&&_desiredConnection)
+                throw new InvalidOperationException(UiLanguage.Text("此地址原有扩展会话仍在工作，请先断开。","A previous session is still extending at this address. Disconnect it first."));
+        }
+        var result=await ShortPairing.Pair(_settingsFolder,address,pin,cancellation);
+        using var initial=new BoxClient(key,result.Fingerprint!,result.Token!);
+        var keepNewToken=false;
+        try
+        {
+            var related=_pairedReceivers.Values.Where(client=>client.Fingerprint==initial.Fingerprint).ToArray();
+            var old=related.FirstOrDefault(client=>client.Address.Equals(address))??related.FirstOrDefault();
+            var oldAddress=old?.Address.ToString();
+            var reconnect=oldAddress is not null&&oldAddress!=key&&
+                (_outputControllers[oldAddress].Requested||_resumePending.Contains(oldAddress));
+            var restoreMigrated=oldAddress is not null&&_launchHidden&&_unverifiedPlans.Contains(oldAddress);
+            var preferences=_preferences.Read(initial);
+            var token=result.Token!;
+            if(old is not null)
             {
-                var status=await moved.Status(cancellation);
-                if(!status.Paired||!StringComparer.Ordinal.Equals(status.DeviceId,info.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
-                if(_preferences.AdoptLegacy(old))preferences=_preferences.Read(initial);
-                token=old.PairingToken;
+                // Adopt legacy address files only after the old pairing has authenticated.
+                using var moved=old.AtAddress(address);
+                using var probe=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+                probe.CancelAfter(TimeSpan.FromSeconds(3));
+                try
+                {
+                    var status=await moved.Status(probe.Token);
+                    if(!status.Paired||!StringComparer.Ordinal.Equals(status.DeviceId,result.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
+                    if(_preferences.AdoptLegacy(old))preferences=_preferences.Read(initial);
+                    token=old.PairingToken;
+                }
+                catch(BoxRequestException error) when(error.Code=="AUTH_EXPIRED")
+                {
+                    _preferences.ArchiveUnverifiedLegacy(old);
+                }
             }
-            catch(BoxRequestException error) when(info.Pairing&&error.Code=="AUTH_EXPIRED")
+            cancellation.ThrowIfCancellationRequested();
+            if(oldAddress!=key)_preferences.ArchiveUnverifiedLegacy(initial);
+            SavePairing(PairedFolder(key),key,initial.Fingerprint,token);
+            keepNewToken=token==result.Token;
+            var legacy=LegacyAddress();
+            if(_pairedReceivers.Count==0||legacy==key||related.Any(client=>client.Address.ToString()==legacy))
+                SavePairing(_settingsFolder,key,initial.Fingerprint,token);
+            if(existing is not null)ForgetReceiverAddress(key);
+            RegisterReceiver(new BoxClient(key,initial.Fingerprint,token));
+            foreach(var oldClient in related.Where(client=>!client.Address.Equals(address)))
             {
-                token=await initial.Pair(pin,cancellation);
-                _preferences.ArchiveUnverifiedLegacy(old);
+                var obsolete=oldClient.Address.ToString();
+                ForgetReceiverAddress(obsolete);
+                var obsoletePath=Path.Combine(PairedFolder(obsolete),"device.json");
+                if(File.Exists(obsoletePath))File.Delete(obsoletePath);
+            }
+            if(reconnect&&preferences.ResumeRequested||restoreMigrated&&preferences.Resume)_resumePending.Add(key);
+            return key;
+        }
+        finally
+        {
+            if(!keepNewToken)
+            {
+                using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                try { await initial.Unpair(cleanup.Token); }
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException or JsonException) { }
             }
         }
-        else
-        {
-            if(!info.Pairing)throw new BoxRequestException("ALREADY_PAIRED");
-            token=await initial.Pair(pin,cancellation);
-        }
-
-        if(oldAddress!=key)_preferences.ArchiveUnverifiedLegacy(initial);
-        SavePairing(PairedFolder(key),key,initial.Fingerprint,token);
-        var legacy=LegacyAddress();
-        if(_pairedReceivers.Count==0||legacy==key||related.Any(client=>client.Address.ToString()==legacy))
-            SavePairing(_settingsFolder,key,initial.Fingerprint,token);
-        if(replaced is not null)ForgetReceiverAddress(key);
-        var receiver=new BoxClient(key,initial.Fingerprint,token);
-        RegisterReceiver(receiver);
-        foreach(var oldClient in related.Where(client=>!client.Address.Equals(address)))
-        {
-            var obsolete=oldClient.Address.ToString();
-            ForgetReceiverAddress(obsolete);
-            var obsoletePath=Path.Combine(PairedFolder(obsolete),"device.json");
-            if(File.Exists(obsoletePath))File.Delete(obsoletePath);
-        }
-        if(reconnect&&preferences.ResumeRequested||restoreMigrated&&preferences.Resume)_resumePending.Add(key);
-        return key;
     }
 
     void ForgetReceiverAddress(string address)

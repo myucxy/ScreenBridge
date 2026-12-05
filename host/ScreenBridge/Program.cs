@@ -94,14 +94,14 @@ sealed partial class MainWindow : Form
 {
     static readonly Icon BrandIcon=ReadBrandIcon();
 
-    readonly ComboBox _layoutMode=new(){Width=280,DropDownStyle=ComboBoxStyle.DropDownList};
-    readonly ComboBox _profiles=new(){Width=440,DropDownStyle=ComboBoxStyle.DropDownList};
-    readonly CheckBox _experimental=new(){AutoSize=true};
-    readonly Label _status=new(){Width=490,Height=100}, _dpi=new(){Width=490,Height=43};
-    readonly Label _hostStatus=new(){Width=580,AutoSize=true,MaximumSize=new Size(580,0),Margin=new Padding(3,3,3,10)};
+    readonly ComboBox _layoutMode=new DarkComboBox{Width=220};
+    readonly ComboBox _profiles=new DarkComboBox{Width=440};
+    readonly CheckBox _experimental=new PlanSwitch();
+    readonly Label _status=new(){Width=490,Height=100}, _dpi=new(){AutoSize=true,Margin=new Padding(0,3,0,0)};
+    readonly Label _hostStatus=new(){AutoSize=true,Margin=new Padding(0,2,0,1)};
     readonly Label _actionStatus=new(){Width=490,AutoSize=true,MaximumSize=new Size(490,0),ForeColor=Color.DarkRed};
-    readonly ComboBox _idleTimeout=new(){Width=120,DropDownStyle=ComboBoxStyle.DropDownList};
-    readonly Label _idleLabel=new(){AutoSize=true,Margin=new Padding(0,8,8,0)};
+    readonly ComboBox _idleTimeout=new DarkComboBox{Width=124};
+    readonly Label _idleLabel=new(){AutoSize=true,Margin=new Padding(0,7,10,0)};
     static readonly int[] IdleOptions=[60,120,300,600,0];
     bool _loadingIdle;
     readonly NotifyIcon _tray=new(){Icon=BrandIcon,Visible=true};
@@ -245,6 +245,8 @@ sealed partial class MainWindow : Form
         _connectCancellation?.Cancel();
         _activateRegistration?.Unregister(null);_activateRegistration=null;
         _timer.Stop();_timer.Dispose();
+        Task.WhenAll(_pairedReceivers.Values.Select(client=>ReleaseReceiverLease(client,TimeSpan.FromSeconds(1))))
+            .GetAwaiter().GetResult();
         _windowsPower.Dispose();
         _tray.Visible=false;_tray.Dispose();
         _trayMenu?.Dispose();
@@ -458,6 +460,15 @@ sealed partial class MainWindow : Form
 
     async Task PairVideo()
     {
+        var client=Client;
+        var info=await client.Info();
+        if(info.ExclusiveSession&&client.HasLease)
+            throw new InvalidOperationException(Text("请先断开，再发起视频配对。","Disconnect before starting video pairing."));
+        await WithReceiverLease(client,info,CancellationToken.None,PairVideoCore,retain:false);
+    }
+
+    async Task PairVideoCore()
+    {
         await PrepareWindows(SelectedLayout);
         var port=VideoPort;
         if(port==0&&_readiness?.Sunshine!=true)return;
@@ -479,17 +490,21 @@ sealed partial class MainWindow : Form
         MessageBox.Show(this,UiLanguage.Text($"在 Windows 的 Sunshine 网页打开 PIN 页面并输入 {pairing.VideoPin}。",$"Open the PIN page in Sunshine on Windows and enter {pairing.VideoPin}."),UiLanguage.Text("视频配对","Video pairing"),MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
 
-    async Task Pause()
+    Task Pause()=>Pause(releaseLease:true);
+
+    async Task Pause(bool releaseLease)
     {
+        var client=Client;
         var legacy=_desiredConnection;
         _desiredConnection=false;
-        _resumePending.Remove(Client.Address.ToString());
-        _powerSent.Remove(Client.Address.ToString());
+        _resumePending.Remove(client.Address.ToString());
+        _powerSent.Remove(client.Address.ToString());
         ChangePreferences(p=>p with {ResumeRequested=false},updateStartup:true);
         try
         {
             using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(4));
-            await Client.Stop(deadline.Token);
+            if(client.HasLease||_receiverInfo.GetValueOrDefault(client.Address.ToString())?.ExclusiveSession!=true)
+                await client.Stop(deadline.Token);
             SetStatus(()=>Text("已断开，默认方案已保留。","Disconnected. Default plan kept."));
         }
         finally
@@ -497,6 +512,7 @@ sealed partial class MainWindow : Form
             if(legacy&&_desiredVideoPort!=0)_capture.Stop();
             if(legacy)ReleaseLegacyDisplay();
             _multi.Stop();
+            if(releaseLease)await ReleaseReceiverLease(client);
             if(_box is not null)_box=_box with { Outputs=[], StreamProfile=null };
             UpdateOutputList();
         }
@@ -510,7 +526,7 @@ sealed partial class MainWindow : Form
         var remoteUnpaired=false;
         try
         {
-            await Pause();
+            if(_receiverInfo.GetValueOrDefault(address)?.ExclusiveSession!=true||client.HasLease)await Pause();
             var managed=_capture.Available;
             if(managed&&_capture.Pairing.Configured)
             {
@@ -664,7 +680,8 @@ sealed partial class MainWindow : Form
         try
         {
             var available=_box?.PowerState is "on" or "standby";
-            if(_idleTimeout.Parent is { } row)row.Visible=available;
+            if(_settingsPowerCard is not null)_settingsPowerCard.Visible=available;
+            else if(_idleTimeout.Parent is { } row)row.Visible=available;
             _idleLabel.Text=UiLanguage.Text("闲置熄屏", "Screen standby");
             var entries=IdleOptions.Select(seconds=>seconds==0?UiLanguage.Text("保持亮屏","Never"):
                 UiLanguage.Text($"{seconds/60} 分钟",$"{seconds/60} min")).ToArray();
@@ -689,17 +706,36 @@ sealed partial class MainWindow : Form
             try
             {
                 using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                await controller.Poll(client,await ReadInventory(client,deadline.Token));
+                var status=await ReadInventory(client,deadline.Token);
+                if(ReceiverLeaseLost(client,status))
+                {
+                    await HandleReceiverLeaseLost(client,controller,status);
+                    continue;
+                }
+                await controller.Poll(client,status);
             }
-            catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { HandleUnavailable(client,controller); }
+            catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { await HandleUnavailable(client,controller); }
         }
         if(_client is null)return;
         if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
         try { await RefreshBox(); }
         catch(InvalidOperationException error) when(error.InnerException is HttpRequestException or OperationCanceledException or BoxRequestException)
         {
-            if(!_windowsPower.Asleep)HandleUnavailable(Client,_multi);
+            if(!_windowsPower.Asleep)await HandleUnavailable(Client,_multi);
             throw;
+        }
+        if(_box is not null&&(_multi.Requested||_desiredConnection)&&ReceiverLeaseLost(Client,_box))
+        {
+            await HandleReceiverLeaseLost(Client,_multi,_box);
+            if(_desiredConnection)
+            {
+                _desiredConnection=false;
+                _capture.Stop();
+                ReleaseLegacyDisplay();
+            }
+            UpdateOutputList();
+            SetStatus(()=>Error(_box?.Usage=="busy"?"RECEIVER_IN_USE":"SESSION_EXPIRED"));
+            return;
         }
         if(_multi.Requested&&_box is not null)
         {
@@ -719,6 +755,7 @@ sealed partial class MainWindow : Form
             _desiredConnection=false;
             if(_desiredVideoPort!=0)_capture.Stop();
             await Client.Stop();
+            await ReleaseReceiverLease(Client);
             throw;
         }
         if(!_recovery.ShouldRetry(_box,Environment.TickCount64)||!ModesFor(_desiredLayout).Contains(_desiredProfile))return;
@@ -730,12 +767,25 @@ sealed partial class MainWindow : Form
         await Client.Apply(_box.DisplayGeneration,_desiredProfile,_desiredLayout,_desiredVideoPort);
     }
 
-    void HandleUnavailable(BoxClient client,MultiDisplay controller)
+    async Task HandleUnavailable(BoxClient client,MultiDisplay controller)
     {
         var requested=controller.Requested;
         controller.Unreachable();
-        if(requested&&!controller.Requested&&_preferences.Read(client).ResumeRequested)
+        if(requested&&!controller.Requested)
+        {
+            if(_preferences.Read(client).ResumeRequested)_resumePending.Add(client.Address.ToString());
+            await ReleaseReceiverLease(client);
+        }
+    }
+
+    async Task HandleReceiverLeaseLost(BoxClient client,MultiDisplay controller,BoxStatus status)
+    {
+        var requested=controller.Requested;
+        controller.Stop();
+        _powerSent.Remove(client.Address.ToString());
+        if(requested&&status.Usage!="busy"&&_preferences.Read(client).ResumeRequested)
             _resumePending.Add(client.Address.ToString());
+        await ReleaseReceiverLease(client);
     }
 
     async Task RestoreConnections()
@@ -756,8 +806,14 @@ sealed partial class MainWindow : Form
                 if(preferences.Eligible(status).Length==0)continue;
                 var capability=_receiverInfo[address];
                 if(!capability.OutputStreaming){_resumePending.Remove(address);continue;}
-                await ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false);
+                await WithReceiverLease(client,capability,deadline.Token,
+                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false));
                 _resumePending.Remove(address);
+            }
+            catch(BoxRequestException error) when(error.Code=="RECEIVER_IN_USE")
+            {
+                _resumePending.Remove(address);
+                if(client==_client)SetStatus(()=>Error("RECEIVER_IN_USE"));
             }
             catch(Exception error) when(error is InvalidOperationException or HttpRequestException or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
             {
@@ -830,11 +886,49 @@ sealed partial class MainWindow : Form
     async Task Connect(CancellationToken cancellation,bool useDraft=true)
     {
         var client=Client;
-        var layout=SelectedLayout;
-        var preferred=ManualProfile;
         SetStatus(()=>Text("正在检查接收端和显示器…","Checking the receiver and its displays…"));
         var initial=await ReadInventory(client,cancellation);
         var info=_receiverInfo[client.Address.ToString()];
+        if(initial.Usage=="busy")throw new BoxRequestException("RECEIVER_IN_USE");
+        await WithReceiverLease(client,info,cancellation,()=>ConnectPrepared(client,initial,info,cancellation,useDraft));
+    }
+
+    bool ReceiverLeaseLost(BoxClient client,BoxStatus status)=>
+        status.Usage is not null&&(!client.HasLease||status.Usage!="owned");
+
+    async Task WithReceiverLease(BoxClient client,BoxInfo info,CancellationToken cancellation,Func<Task> action,bool retain=true)
+    {
+        if(_cleanedUp)return;
+        if(!info.ExclusiveSession){await action();return;}
+        var acquired=false;
+        var hadLease=client.HasLease;
+        var success=false;
+        try
+        {
+            await client.AcquireLease(cancellation);
+            acquired=true;
+            cancellation.ThrowIfCancellationRequested();
+            await action();
+            success=true;
+        }
+        finally
+        {
+            var active=_outputControllers.GetValueOrDefault(client.Address.ToString())?.Requested==true||client==_client&&_desiredConnection;
+            if(acquired&&(!retain||!hadLease&&!success||!active))await ReleaseReceiverLease(client);
+        }
+    }
+
+    static async Task ReleaseReceiverLease(BoxClient client,TimeSpan? limit=null)
+    {
+        using var timeout=new CancellationTokenSource(limit??TimeSpan.FromSeconds(3));
+        try { await client.ReleaseLease(timeout.Token).ConfigureAwait(false); }
+        catch(Exception error) when(error is OperationCanceledException or HttpRequestException or InvalidOperationException or IOException or JsonException) { }
+    }
+
+    async Task ConnectPrepared(BoxClient client,BoxStatus initial,BoxInfo info,CancellationToken cancellation,bool useDraft)
+    {
+        var layout=SelectedLayout;
+        var preferred=ManualProfile;
         BoxInfo? capability=null;
         if(layout=="extend"&&VideoPort!=0)
         {
@@ -864,7 +958,7 @@ sealed partial class MainWindow : Form
                 return;
             }
         }
-        if(_multi.Requested)await Pause();
+        if(_multi.Requested)await Pause(releaseLease:false);
         if(layout=="extend"&&_outputControllers.Values.Any(controller=>controller.Requested))
             throw new InvalidOperationException(Text("此接收端需要升级后，才能与其他接收端同时扩展。", "Update this receiver to extend alongside other receivers."));
         if(_desiredConnection&&_desiredLayout!=layout)

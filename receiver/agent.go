@@ -33,6 +33,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"wyse-receiver/internal/shortpair"
 )
 
 type Mode struct {
@@ -80,10 +82,12 @@ type Status struct {
 	SleepAt     int64          `json:"sleep_at,omitempty"`
 	Outputs     []outputStatus `json:"outputs,omitempty"`
 	HostDisplay string         `json:"host_display,omitempty"`
+	Usage       string         `json:"usage,omitempty"`
 }
 type Saved struct {
 	DeviceID      string          `json:"device_id"`
 	TokenHash     string          `json:"token_hash,omitempty"`
+	Paired        map[string]bool `json:"paired_hosts,omitempty"`
 	Host          string          `json:"host,omitempty"`
 	Paused        bool            `json:"paused"`
 	LastGood      *Profile        `json:"last_good,omitempty"`
@@ -120,6 +124,10 @@ type Agent struct {
 	pin                            string
 	pinExpiry                      time.Time
 	attempts                       int
+	pairWindow                     *shortpair.Window
+	pendingPairs                   map[string]pendingPair
+	lease                          hostLease
+	leaseExplicit                  bool
 	proc                           *exec.Cmd
 	cancel                         context.CancelFunc
 	done                           chan struct{}
@@ -357,8 +365,8 @@ func (a *Agent) persistLocked() error {
 func (a *Agent) snapshotLocked() Status {
 	s := a.status
 	s.DeviceID = a.saved.DeviceID
-	s.Paired = a.saved.TokenHash != ""
-	s.Host = a.saved.Host
+	s.Paired = a.pairedLocked()
+	s.Host = a.hostAddressLocked()
 	s.PowerState = a.power.state
 	if a.hostDisplayOff(time.Now()) {
 		s.HostDisplay = "off"
@@ -394,7 +402,7 @@ func (a *Agent) updatePowerLocked() {
 		_ = a.power.sleep()
 		return
 	}
-	idle := a.saved.TokenHash != "" && a.proc == nil && !a.hasOutputPlayersLocked() && (a.status.State == "paused" || a.status.State == "waiting_host")
+	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && (a.status.State == "paused" || a.status.State == "waiting_host")
 	a.power.update(time.Now(), idle, a.idleSeconds())
 }
 
@@ -436,13 +444,17 @@ func (a *Agent) wakeDisplayLocked() error {
 	return nil
 }
 func (a *Agent) publishLocked() {
+	snapshot := a.snapshotLocked()
+	if a.lease.owner != "" {
+		snapshot.Usage = "busy"
+	}
 	local := struct {
 		Status
 		PIN         string `json:"pin,omitempty"`
 		Fingerprint string `json:"fingerprint"`
 		Pairing     bool   `json:"pairing"`
-	}{a.snapshotLocked(), "", a.fingerprint, a.saved.TokenHash == ""}
-	if local.Pairing && time.Now().Before(a.pinExpiry) && a.attempts < 5 {
+	}{snapshot, "", a.fingerprint, true}
+	if time.Now().Before(a.pinExpiry) {
 		local.PIN = a.pin
 	}
 	b, _ := json.Marshal(local)
@@ -456,13 +468,21 @@ func (a *Agent) publishLocked() {
 	}
 }
 func (a *Agent) rotatePINLocked() {
-	n, e := rand.Int(rand.Reader, big.NewInt(1000000))
-	if e != nil {
-		panic(e)
+	for {
+		n, e := rand.Int(rand.Reader, big.NewInt(1000000))
+		if e != nil {
+			panic(e)
+		}
+		code := fmt.Sprintf("%06d", n.Int64())
+		if code != a.pin {
+			a.pin = code
+			break
+		}
 	}
-	a.pin = fmt.Sprintf("%06d", n.Int64())
 	a.pinExpiry = time.Now().Add(2 * time.Minute)
 	a.attempts = 0
+	a.pairWindow = nil
+	a.pendingPairs = nil
 }
 
 func ensureTLS(dir string) (tls.Certificate, string, error) {
@@ -571,6 +591,14 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Dir = filepath.Dir(player)
 	cmd.Env = append(os.Environ(), "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true", "SDL_AUDIODRIVER=dummy")
+	if owner := a.lease.owner; owner != "" && owner != a.saved.TokenHash {
+		config := filepath.Join(a.videoRootLocked(owner), "legacy")
+		if err := os.MkdirAll(config, 0700); err != nil {
+			cancel()
+			return err
+		}
+		cmd.Env = append(cmd.Env, "XDG_CONFIG_HOME="+config)
+	}
 	if pinned {
 		d := a.status.Display
 		cmd.Env = append(cmd.Env, "SDL_VIDEODRIVER=x11", "WYSE_CONTROLLER=1",
@@ -701,7 +729,8 @@ func (a *Agent) refresh() {
 		}
 	}
 	a.updatePowerLocked()
-	if a.saved.TokenHash == "" && time.Now().After(a.pinExpiry) {
+	a.expireLeaseLocked(time.Now())
+	if time.Now().After(a.pinExpiry) {
 		a.rotatePINLocked()
 	}
 	a.publishLocked()
@@ -756,8 +785,8 @@ func readJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 	return true
 }
 func (a *Agent) auth(r *http.Request) bool {
-	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return ok && a.saved.TokenHash != "" && len(token) == 64 && subtle.ConstantTimeCompare([]byte(digest(token)), []byte(a.saved.TokenHash)) == 1
+	owner, _ := a.authenticateLocked(r)
+	return owner != ""
 }
 func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	// Bounded requests and exact method/path dispatch keep the LAN interface narrow.
@@ -765,9 +794,25 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	route := r.Method + " " + r.URL.Path
 	if route == "GET /v1/info" {
 		a.mu.Lock()
-		info := map[string]any{"protocol": "1.2", "device_id": a.saved.DeviceID, "fingerprint": a.fingerprint, "pairing": a.saved.TokenHash == "", "alternate_streaming": true, "output_streaming": a.supportsOutputSessions(), "host_display_power": a.power.run != nil, "exact_output_modes": true}
+		info := map[string]any{"protocol": "1.3", "device_id": a.saved.DeviceID, "fingerprint": a.fingerprint, "pairing": !a.pairedLocked(), "alternate_streaming": true, "output_streaming": a.supportsOutputSessions(), "host_display_power": a.power.run != nil, "exact_output_modes": true, "short_pairing": true, "exclusive_session": true}
 		a.mu.Unlock()
 		reply(w, 200, info)
+		return
+	}
+	if route == "POST /v3/pair/start" || route == "POST /v3/pair/finish" {
+		a.pairWithCode(w, r, route)
+		return
+	}
+	if route == "POST /v3/lease/acquire" || route == "POST /v3/lease/keepalive" || route == "POST /v3/lease/release" {
+		var in struct {
+			ID string `json:"id"`
+		}
+		if route == "POST /v3/lease/acquire" && !readJSON(w, r, &in) {
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.handleLeaseLocked(w, r, route, in.ID)
 		return
 	}
 	if route == "POST /v1/pair" {
@@ -779,11 +824,11 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.saved.TokenHash != "" {
+		if a.pairedLocked() || a.lease.owner != "" {
 			fail(w, 409, "ALREADY_PAIRED")
 			return
 		}
-		if a.attempts >= 5 || time.Now().After(a.pinExpiry) {
+		if a.attempts >= maxPINAttempts || !time.Now().Before(a.pinExpiry) {
 			fail(w, 429, "PAIR_RATE_LIMITED")
 			return
 		}
@@ -810,6 +855,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 500, "SAVE_FAILED")
 			return
 		}
+		a.rotatePINLocked()
 		a.updatePowerLocked()
 		a.publishLocked()
 		reply(w, 200, map[string]string{"token": token, "device_id": a.saved.DeviceID})
@@ -825,7 +871,18 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	switch route {
 	case "GET /v1/status":
 		a.mu.Lock()
-		snap := a.snapshotLocked()
+		owner, legacy := a.authenticateLocked(r)
+		if owner == "" {
+			a.mu.Unlock()
+			fail(w, 401, "AUTH_EXPIRED")
+			return
+		}
+		now := time.Now()
+		a.expireLeaseLocked(now)
+		if owner == a.lease.owner && requestPeer(r) == a.lease.peer && legacy && !a.leaseExplicit && r.Header.Get(clientProtocolHeader) == "" {
+			a.lease.expires = now.Add(leaseLifetime)
+		}
+		snap := a.statusForLocked(owner)
 		a.mu.Unlock()
 		reply(w, 200, snap)
 	case "PUT /v2/display/host-power":
@@ -837,6 +894,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowControlLocked(w, r, false, true) {
+			return
+		}
 		if a.power.run == nil || a.power.state == "unsupported" {
 			fail(w, 409, "POWER_UNAVAILABLE")
 			return
@@ -864,7 +924,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.snapshotLocked())
+		reply(w, 200, a.statusForLocked(a.lease.owner))
 	case "POST /v2/output/stop":
 		var in struct {
 			Connector string `json:"connector"`
@@ -874,6 +934,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowControlLocked(w, r, false, true) {
+			return
+		}
 		a.handleOutputStopLocked(w, in.Connector)
 	case "POST /v2/output/pair", "PUT /v2/output/apply":
 		var in outputRequest
@@ -882,6 +945,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowControlLocked(w, r, true, false) {
+			return
+		}
 		a.handleOutputLocked(w, in, route)
 	case "PUT /v1/display/power":
 		var in struct {
@@ -892,6 +958,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowIdleSettingLocked(r) && !a.allowControlLocked(w, r, false, false) {
+			return
+		}
 		if in.IdleSeconds == nil || !supportedIdle(*in.IdleSeconds) {
 			fail(w, 422, "INVALID_IDLE_TIMEOUT")
 			return
@@ -909,10 +978,13 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.snapshotLocked())
+		reply(w, 200, a.statusForLocked(a.lease.owner))
 	case "POST /v1/display/wake":
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowIdleSettingLocked(r) && !a.allowControlLocked(w, r, false, true) {
+			return
+		}
 		a.hostSleepUntil = time.Time{}
 		if err := a.wakeDisplayLocked(); err != nil {
 			fail(w, 503, "DISPLAY_WAKE_FAILED")
@@ -920,7 +992,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.snapshotLocked())
+		reply(w, 200, a.statusForLocked(a.lease.owner))
 	case "PUT /v1/host/presence":
 		var in struct {
 			State string `json:"state"`
@@ -928,24 +1000,13 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !readJSON(w, r, &in) {
 			return
 		}
-		host, _, _ := net.SplitHostPort(r.RemoteAddr)
-		if net.ParseIP(host) == nil {
-			fail(w, 400, "INVALID_HOST")
-			return
-		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if host != a.saved.Host {
-			prevHost := a.saved.Host
-			a.saved.Host = host
-			if e := a.persistLocked(); e != nil {
-				a.saved.Host = prevHost
-				fail(w, 500, "SAVE_FAILED")
-				return
-			}
+		if !a.allowControlLocked(w, r, true, false) {
+			return
 		}
 		a.publishLocked()
-		reply(w, 200, a.snapshotLocked())
+		reply(w, 200, a.statusForLocked(a.lease.owner))
 	case "POST /v1/video/pair":
 		var in struct {
 			VideoPort int `json:"video_port"`
@@ -955,7 +1016,10 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		videoHost, ok := videoAddress(a.saved.Host, in.VideoPort)
+		if !a.allowControlLocked(w, r, true, false) {
+			return
+		}
+		videoHost, ok := videoAddress(a.hostAddressLocked(), in.VideoPort)
 		if !ok {
 			fail(w, 422, "INVALID_VIDEO_PORT")
 			return
@@ -1004,6 +1068,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowControlLocked(w, r, true, false) {
+			return
+		}
 		if a.hasOutputPlayersLocked() {
 			fail(w, 409, "PLAYER_BUSY")
 			return
@@ -1019,7 +1086,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, "MODE_UNSUPPORTED")
 			return
 		}
-		videoHost, ok := videoAddress(a.saved.Host, in.VideoPort)
+		videoHost, ok := videoAddress(a.hostAddressLocked(), in.VideoPort)
 		if !ok {
 			fail(w, 422, "INVALID_VIDEO_PORT")
 			return
@@ -1048,7 +1115,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.apply != nil && a.apply.Generation == in.Generation && a.apply.Profile == in.Profile && a.apply.Layout == in.Layout && a.apply.VideoPort == in.VideoPort && a.proc != nil {
-			reply(w, 200, a.snapshotLocked())
+			reply(w, 200, a.statusForLocked(a.lease.owner))
 			return
 		}
 		display := a.status.Display
@@ -1105,13 +1172,19 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.publishLocked()
-		reply(w, 202, a.snapshotLocked())
+		reply(w, 202, a.statusForLocked(a.lease.owner))
 	case "POST /v1/session/stop":
 		a.mu.Lock()
 		defer a.mu.Unlock()
+		if !a.allowControlLocked(w, r, false, true) {
+			return
+		}
 		a.hostSleepUntil = time.Time{}
 		a.clearOutputsLocked()
 		a.stopLocked("paused")
+		if !a.leaseExplicit {
+			a.lease = hostLease{}
+		}
 		a.saved.Paused = true
 		if e := a.persistLocked(); e != nil {
 			fail(w, 500, "SAVE_FAILED")
@@ -1119,28 +1192,11 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.snapshotLocked())
+		reply(w, 200, a.statusForLocked(a.lease.owner))
 	case "POST /v1/unpair":
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		a.hostSleepUntil = time.Time{}
-		a.clearOutputsLocked()
-		a.stopLocked("unpaired")
-		if e := os.RemoveAll(filepath.Join(a.stateDir, "video-outputs")); e != nil {
-			fail(w, 500, "SAVE_FAILED")
-			return
-		}
-		a.saved.TokenHash = ""
-		a.saved.Host = ""
-		a.saved.Paused = false
-		if e := a.persistLocked(); e != nil {
-			fail(w, 500, "SAVE_FAILED")
-			return
-		}
-		a.rotatePINLocked()
-		a.updatePowerLocked()
-		a.publishLocked()
-		reply(w, 200, map[string]any{"ok": true, "video_authorization_cleanup_required": true})
+		a.unpairHostLocked(w, r)
 	default:
 		fail(w, 404, "UNKNOWN_ENDPOINT")
 	}
@@ -1183,7 +1239,7 @@ func main() {
 	}
 	a.fingerprint = fingerprint
 	a.status.State = "unpaired"
-	if a.saved.TokenHash != "" {
+	if a.pairedLocked() {
 		a.status.State = "waiting_host"
 	}
 	if a.saved.Paused {
@@ -1215,7 +1271,9 @@ func main() {
 		address = ":47995"
 	}
 	server := &http.Server{Addr: address, Handler: http.HandlerFunc(a.handle), TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192}
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
@@ -1229,4 +1287,6 @@ func main() {
 	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Fatal(err)
 	}
+	stopSignals()
+	<-shutdownDone
 }

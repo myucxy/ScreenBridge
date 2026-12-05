@@ -3,7 +3,7 @@ param(
     [ValidateSet('Verify','Windows','Receiver','All')]
     [string]$Target = 'Verify',
     [ValidatePattern('^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
-    [string]$WindowsVersion = '0.2.0'
+    [string]$WindowsVersion = '0.2.1-dev1'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -49,15 +49,28 @@ function Get-Sha256Info([string]$LiteralPath) {
 
 function Test-WindowsHost {
     $dotnet = Find-Tool $dotnetId
+    $go = Find-Tool $goId
+    $pairing = Join-Path $build 'screenbridge-pair.exe'
+    $platform = @{ GOOS = 'windows'; GOARCH = 'amd64'; GOAMD64 = 'v1'; CGO_ENABLED = '0' }
+    $previous = @{}
+    foreach ($variable in $platform.Keys) { $previous[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process') }
+    Push-Location -LiteralPath $receiver
+    try {
+        foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $platform[$variable], 'Process') }
+        Invoke-Tool $go @('build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', $pairing, './cmd/screenbridge-pair')
+    } finally {
+        foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $previous[$variable], 'Process') }
+        Pop-Location
+    }
     Invoke-Tool $dotnet @('--version')
     $testOutput = Join-Path $build 'windows-tests'
-    Invoke-Tool $dotnet @('build', $testProject, '-c', $configuration, "-p:WyseSetupAssets=$assets", "-p:ArtifactsPath=$build\obj", '-o', $testOutput)
+    Invoke-Tool $dotnet @('build', $testProject, '-c', $configuration, "-p:WyseSetupAssets=$assets", "-p:ScreenBridgePairingHelper=$pairing", "-p:ArtifactsPath=$build\obj", '-o', $testOutput)
     Invoke-Tool $dotnet @((Join-Path $testOutput 'ScreenBridge.Tests.dll'))
     if ($Target -in 'Windows','All') {
         $publish = Join-Path $build 'windows'
         Invoke-Tool $dotnet @('publish', $hostProject, '-c', $configuration, '-r', 'win-x64', '--self-contained', 'true',
             '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-            '-p:DebugType=None', "-p:WyseSetupAssets=$assets", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj", '-o', $publish)
+            '-p:DebugType=None', "-p:WyseSetupAssets=$assets", "-p:ScreenBridgePairingHelper=$pairing", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj", '-o', $publish)
         Rename-Item -LiteralPath (Join-Path $publish 'ScreenBridge.exe') -NewName "ScreenBridge-$WindowsVersion-Windows-x64.exe"
         Get-Sha256Info (Join-Path $publish "ScreenBridge-$WindowsVersion-Windows-x64.exe")
     }

@@ -172,7 +172,7 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 
 func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string) error {
 	pairing := pin != ""
-	config := filepath.Join(a.stateDir, "video-outputs", strconv.Itoa(in.VideoPort))
+	config := filepath.Join(a.videoRootLocked(a.lease.owner), strconv.Itoa(in.VideoPort))
 	if err := os.MkdirAll(config, 0700); err != nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 			_ = os.Rename(backup, settings)
 		}
 	}
-	videoHost := net.JoinHostPort(a.saved.Host, strconv.Itoa(in.VideoPort))
+	videoHost := net.JoinHostPort(a.hostAddressLocked(), strconv.Itoa(in.VideoPort))
 	args := []string{"pair", videoHost, "--pin", pin}
 	state := "video_pairing"
 	if !pairing {
@@ -342,7 +342,7 @@ func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, connector string) 
 		a.updatePowerLocked()
 		a.publishLocked()
 	}
-	reply(w, 200, a.snapshotLocked())
+	reply(w, 200, a.statusForLocked(a.lease.owner))
 }
 
 func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, route string) {
@@ -358,7 +358,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		fail(w, 409, "PLAYER_BUSY")
 		return
 	}
-	if !outputVideoPort(in.VideoPort) || net.ParseIP(a.saved.Host) == nil {
+	if !outputVideoPort(in.VideoPort) || net.ParseIP(a.hostAddressLocked()) == nil {
 		fail(w, 422, "INVALID_VIDEO_PORT")
 		return
 	}
@@ -391,7 +391,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 	}
 	if current := a.outputs[in.Connector]; current != nil && current.cancel != nil {
 		if !pair && current.State != "video_pairing" && current.request == in {
-			reply(w, 200, a.snapshotLocked())
+			reply(w, 200, a.statusForLocked(a.lease.owner))
 			return
 		}
 		if current.State == "video_pairing" && !pair {
@@ -427,7 +427,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		reply(w, 202, map[string]string{"video_pin": pin})
 		return
 	}
-	reply(w, 202, a.snapshotLocked())
+	reply(w, 202, a.statusForLocked(a.lease.owner))
 }
 
 func (a *Agent) refreshOutputsLocked() {

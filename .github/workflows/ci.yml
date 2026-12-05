@@ -25,6 +25,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
 
       - name: Go test & vet
         working-directory: receiver
@@ -65,12 +66,26 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Setup Go for Windows pairing helper
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
+
       - name: Build and run Windows unit tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release -o work/ci-tests
+          New-Item -ItemType Directory -Path work -Force | Out-Null
+          $helper = Join-Path $PWD 'work/screenbridge-pair.exe'
+          Push-Location receiver
+          try {
+            $env:GOARCH = 'amd64'
+            $env:CGO_ENABLED = '0'
+            go build -buildvcs=false -trimpath -o $helper ./cmd/screenbridge-pair
+          } finally { Pop-Location }
+          dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release "-p:ScreenBridgePairingHelper=$helper" -o work/ci-tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet work/ci-tests/ScreenBridge.Tests.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

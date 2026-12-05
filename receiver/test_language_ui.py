@@ -9,6 +9,7 @@ import sys
 import tempfile
 import tkinter as tk
 from tkinter import ttk
+from types import SimpleNamespace
 
 
 def descendants(widget):
@@ -17,32 +18,151 @@ def descendants(widget):
         yield from descendants(child)
 
 
-def run(receiver, standby=False):
+def text_items(canvas, tag):
+    return [canvas.itemcget(item, "text") for item in canvas.find_withtag(tag) if canvas.type(item) == "text"]
+
+
+def verify_pairing_frame(canvas, code):
+    assert text_items(canvas, "pairing-code") == [code]
+    assert text_items(canvas, "content").count(code) == 1
+    left, top, right, bottom = canvas.bbox("pairing-screen")
+    pin_left, pin_top, pin_right, pin_bottom = canvas.bbox("pairing-code")
+    assert canvas.winfo_width() / 2 < left < pin_left < pin_right < right
+    assert top < pin_top < pin_bottom < bottom
+    title_left, title_top, title_right, title_bottom = canvas.bbox("pairing-label")
+    assert left < title_left < title_right < right
+    assert top < title_top < title_bottom < pin_top
+
+
+def verify_output_columns(canvas):
+    left, top, right, bottom = canvas.bbox("output-card")
+    for label, value in zip(canvas.find_withtag("output-label"), canvas.find_withtag("output-value"), strict=True):
+        name_left, name_top, name_right, name_bottom = canvas.bbox(label)
+        mode_left, mode_top, mode_right, mode_bottom = canvas.bbox(value)
+        assert left < name_left < name_right < mode_left < mode_right < right
+        assert top < min(name_top, mode_top) < max(name_bottom, mode_bottom) < bottom
+
+
+def run(receiver, standby=False, dual=False):
     loader = importlib.machinery.SourceFileLoader("wyse_language_test", receiver)
     spec = importlib.util.spec_from_loader(loader.name, loader)
     panel = importlib.util.module_from_spec(spec)
     loader.exec_module(panel)
     original_tk = tk.Tk
 
+    def dual_standby(root):
+        clock = [0]
+        panel.time = SimpleNamespace(time=panel.time.time, monotonic=lambda: clock[0])
+        displays = [
+            dict(connector="DP1", number=2, active=True, primary=False, x=0, y=0,
+                 current=dict(width=640, height=480, rate=60)),
+            dict(connector="DP3", number=1, active=True, primary=True, x=640, y=40,
+                 current=dict(width=600, height=400, rate=60)),
+        ]
+        state = dict(state="waiting_host", paired=True, pin="004215", displays=displays)
+        status_file = panel.LANGUAGE_FILE.with_name("local.json")
+
+        def apply_state():
+            panel.write_text_atomic(status_file, json.dumps(state))
+            root.refresh_panel()
+            root.update()
+
+        def windows():
+            return [root, *(widget for widget in root.winfo_children() if isinstance(widget, tk.Toplevel))]
+
+        def verify_windows(*outputs):
+            visible = {(window.winfo_rootx(), window.winfo_rooty(), window.winfo_width(), window.winfo_height()): window
+                       for window in windows() if window.winfo_viewable()}
+            expected = {(output["x"], output["y"], output["current"]["width"], output["current"]["height"])
+                        for output in outputs}
+            assert visible.keys() == expected, (list(visible), expected)
+            assert all(window.overrideredirect() for window in visible.values())
+            for window in visible.values():
+                canvas = next(child for child in window.winfo_children() if isinstance(child, tk.Canvas))
+                verify_pairing_frame(canvas, state["pin"])
+                verify_output_columns(canvas)
+            return visible.values()
+
+        apply_state()
+        visible = verify_windows(*displays)
+        for window in visible:
+            canvas = next(child for child in window.winfo_children() if isinstance(child, tk.Canvas))
+            if window is root:
+                assert text_items(canvas, "output-label") == ["显示器 1 · DP3", "显示器 2 · DP1"]
+                assert text_items(canvas, "output-value") == ["600 × 400  ·  60 Hz", "640 × 480  ·  60 Hz"]
+            else:
+                assert text_items(canvas, "output-label") == ["显示器 2 · DP1"]
+                assert text_items(canvas, "output-value") == ["640 × 480  ·  60 Hz"]
+        assert root.winfo_rootx() == displays[1]["x"]
+        state.update(state="rendering_unverified", layout="outputs", usage="busy",
+                     outputs=[dict(connector="DP3", state="rendering_unverified")])
+        apply_state()
+        verify_windows(displays[0])
+        root.geometry("960x600+20+30")
+        state.update(state="waiting_host", layout="", usage="", outputs=[])
+        apply_state()
+        verify_windows(*displays)
+        assert root.winfo_rootx() == displays[1]["x"]
+        displays[0]["primary"], displays[1]["primary"] = True, False
+        apply_state()
+        verify_windows(*displays)
+        assert root.winfo_rootx() == displays[0]["x"]
+        assert root.winfo_rooty() == displays[0]["y"]
+
+        state["pin"] = None
+        state["displays"] = [*displays, *(dict(connector=f"HDMI-A-{number}", number=number, active=False)
+                                         for number in range(3, 8))]
+        selector = next(widget for widget in descendants(root) if isinstance(widget, ttk.Combobox))
+        selector.set("English")
+        selector.event_generate("<<ComboboxSelected>>")
+        apply_state()
+        canvas = next(child for child in root.winfo_children() if isinstance(child, tk.Canvas))
+        verify_pairing_frame(canvas, "—")
+        verify_output_columns(canvas)
+        assert text_items(canvas, "output-label")[:2] == ["Display 1 · DP3", "Display 2 · DP1"]
+        assert text_items(canvas, "output-value")[-3:] == ["Inactive"] * 3
+        clock[0] = 7
+        root.refresh_panel()
+        root.update()
+        assert text_items(canvas, "output-label") == ["Display 6 · HDMI-A-6", "Display 7 · HDMI-A-7"]
+        assert text_items(canvas, "output-value") == ["Inactive"] * 2
+        verify_output_columns(canvas)
+        state["displays"] = displays
+        apply_state()
+        assert text_items(canvas, "output-label") == ["Display 1 · DP3", "Display 2 · DP1"]
+        root.destroy()
+
     def build():
         root = original_tk()
+        if dual:
+            after = root.after
+
+            def control_poll(delay, callback=None, *args):
+                if callback is not None and callback.__name__ == "refresh":
+                    root.refresh_panel = callback
+                    return None
+                return after(delay, callback, *args)
+
+            root.after = control_poll
+            root.mainloop = lambda: dual_standby(root)
+            return root
         if not standby:
             root.withdraw()
 
         def test():
-            root.update_idletasks()
+            root.update()
             widgets = tuple(descendants(root))
             selector = next(widget for widget in widgets if isinstance(widget, ttk.Combobox)
                             and "English" in widget.cget("values"))
             if standby:
                 root.geometry("640x480")
-                root.update_idletasks()
+                root.update()
                 canvas = next(widget for widget in widgets if isinstance(widget, tk.Canvas))
                 values = lambda: [canvas.itemcget(item, "text") for item in canvas.find_withtag("content")
                                   if canvas.type(item) == "text"]
                 assert "配对接收端" in values()
-                assert "123456" in values()
-                assert any("00112233" in value for value in values())
+                verify_pairing_frame(canvas, "123456")
+                assert not any("00112233" in value for value in values())
                 for item in canvas.find_withtag("content"):
                     if canvas.type(item) == "text":
                         left, top, right, bottom = canvas.bbox(item)
@@ -59,6 +179,14 @@ def run(receiver, standby=False):
             if standby:
                 assert "Pair this receiver" in values()
                 assert "The screen stays on until the first pairing is complete" in values()
+                preference = panel.LANGUAGE_FILE.with_name("local.json")
+                preference.write_text(json.dumps({"paired": True, "state": "waiting_host", "usage": "busy",
+                                                  "pin": "004215"}), encoding="utf-8")
+                root.after(450, root.quit)
+                tk.Misc.mainloop(root)
+                assert "Receiver in use" in values()
+                verify_pairing_frame(canvas, "004215")
+                assert "Current output" in values()
             else:
                 assert any(isinstance(widget, ttk.Button) and widget.cget("text") == "Connect display"
                            for widget in widgets)
@@ -77,9 +205,12 @@ def run(receiver, standby=False):
         return root
 
     tk.Tk = build
-    panel.show_panel(fullscreen=False, controller=standby)
-    print("Passed: ScreenBridge Xorg standby, small-screen pairing layout and Chinese/English persistence." if standby else
-          "Passed: ScreenBridge Xorg live Chinese/English switch, preserved input, Moonlight locale and saved-language reload.")
+    panel.show_panel(fullscreen=dual, controller=standby or dual)
+    if dual:
+        print("Passed: independent fullscreen placement, primary stream hiding, standby restoration and primary role change.")
+    else:
+        print("Passed: ScreenBridge standby pairing and busy states, small-screen layout and Chinese/English persistence." if standby else
+              "Passed: ScreenBridge live Chinese/English switch, preserved input, Moonlight locale and saved-language reload.")
 
 
 if __name__ == "__main__":
@@ -92,4 +223,4 @@ if __name__ == "__main__":
         if standby:
             preference.with_name("local.json").write_text(json.dumps({"paired": False, "state": "unpaired", "pin": "123456",
                                                                       "fingerprint": "0011223344556677" * 4}), encoding="utf-8")
-        run(sys.argv[1], standby)
+        run(sys.argv[1], standby, dual="--dual-standby" in sys.argv)

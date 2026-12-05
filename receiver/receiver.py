@@ -312,8 +312,10 @@ def show_standby(fullscreen):
     root = tk.Tk()
     root.title(tr("屏桥 · 接收端", "ScreenBridge Receiver"))
     root.configure(bg="#0a1425", cursor="none" if fullscreen else "")
-    root.geometry("960x600")
-    root.attributes("-fullscreen", fullscreen)
+    if fullscreen:
+        # Openbox may choose the monitor under the pointer for a fullscreen request.
+        root.overrideredirect(True)
+    root.geometry("960x600+0+0" if fullscreen else "960x600")
     canvas = tk.Canvas(root, background="#0a1425", highlightthickness=0)
     canvas.pack(fill="both", expand=True)
 
@@ -326,6 +328,8 @@ def show_standby(fullscreen):
     root.option_add("*TCombobox*Listbox.foreground", "#e1efff")
     selector = ttk.Combobox(canvas, style="Bridge.TCombobox", values=tuple(LANGUAGES), state="readonly", width=12, cursor="arrow")
     selector.set(next(label for label, code in LANGUAGES.items() if code == language))
+    if fullscreen:
+        selector.bind("<Button-1>", lambda _event: selector.focus_force(), add="+")
     language_item = canvas.create_window(0, 0, window=selector, anchor="ne", tags="controls")
 
     snapshot = {}
@@ -339,15 +343,29 @@ def show_standby(fullscreen):
     font_family = "Noto Sans CJK SC"
     accent = "#76ead4"
     muted = "#a4b9d3"
+    outputs_per_page = 5
 
-    def primary_connector():
-        return next((output["connector"] for output in snapshot.get("displays", [])
-                     if output.get("active") and output.get("primary")), None) or (snapshot.get("display") or {}).get("connector")
+    def active_outputs():
+        return [output for output in snapshot.get("displays", []) if output.get("active")
+                and (mode := output.get("current", {})).get("width") and mode.get("height")]
 
-    def secondary_panels(countdown, playing):
-        outputs = [output for output in snapshot.get("displays", []) if output.get("active")]
-        primary = primary_connector()
-        secondaries = {output["connector"]: output for output in outputs if primary and output["connector"] != primary}
+    def primary_output(outputs):
+        preferred = (snapshot.get("display") or {}).get("connector")
+        return (next((output for output in outputs if output.get("primary")), None)
+                or next((output for output in outputs if output["connector"] == preferred), None)
+                or (outputs[0] if outputs else None))
+
+    def place_window(window, output):
+        mode = output["current"]
+        placement = f"{mode['width']}x{mode['height']}{output['x']:+d}{output['y']:+d}"
+        if getattr(window, "placement", None) == placement:
+            return False
+        window.geometry(placement)
+        window.placement = placement
+        return True
+
+    def secondary_panels(outputs, primary, countdown, playing):
+        secondaries = {output["connector"]: output for output in outputs if output is not primary}
         display_numbers = {name: number for number, name in enumerate(secondaries, start=2)}
         targets = {name: output for name, output in secondaries.items() if name not in playing}
         for name in extra_windows.keys() - targets.keys():
@@ -357,10 +375,7 @@ def show_standby(fullscreen):
             return
 
         for name, output in targets.items():
-            mode = output.get("current", {})
-            width, height = mode.get("width", 0), mode.get("height", 0)
-            if not width or not height:
-                continue
+            mode = output["current"]
             if name not in extra_windows:
                 popup = tk.Toplevel(root, bg="#0a1425", cursor="none")
                 popup.overrideredirect(True)
@@ -368,32 +383,41 @@ def show_standby(fullscreen):
                 panel.pack(fill="both", expand=True)
                 extra_windows[name] = popup, panel
             popup, panel = extra_windows[name]
-            geometry = f"{width}x{height}{output['x']:+d}{output['y']:+d}"
-            resized = getattr(popup, "placement", None) != geometry
-            if resized:
-                popup.geometry(geometry)
-                popup.placement = geometry
-            draw_panel(panel, width, height, resized, countdown, secondary=output, number=output.get("number") or display_numbers[name])
+            resized = place_window(popup, output)
+            draw_panel(panel, mode["width"], mode["height"], resized, countdown,
+                       secondary=output, number=output.get("number") or display_numbers[name])
 
     def repaint(_event=None):
         nonlocal last_frame
+        outputs = active_outputs()
+        primary = primary_output(outputs)
+        if fullscreen and primary:
+            place_window(root, primary)
         width, height = canvas.winfo_width(), canvas.winfo_height()
         sleep_at = snapshot.get("sleep_at") or 0
         seconds = max(0, sleep_at - int(time.time())) if sleep_at else None
         countdown = (seconds // 60, seconds % 60) if seconds is not None else None
-        frame = (width, height, snapshot, tuple(addresses), language, countdown)
+        reported = snapshot.get("displays") or [snapshot.get("display") or {}]
+        summary = sorted((output for output in reported if output.get("connector")),
+                         key=lambda output: (output.get("number") or float("inf"), output["connector"]))
+        pages = max(1, (len(summary) + outputs_per_page - 1) // outputs_per_page)
+        page = int(time.monotonic() // 7) % pages
+        frame = (width, height, snapshot, tuple(addresses), language, countdown, page)
         if frame == last_frame:
             return
         rebuild_background = last_frame is None or last_frame[:2] != frame[:2]
         last_frame = frame
         if not hidden and width >= 20 and height >= 20:
-            draw_panel(canvas, width, height, rebuild_background, countdown)
+            first = page * outputs_per_page
+            draw_panel(canvas, width, height, rebuild_background, countdown, primary=primary,
+                       summary=summary[first:first + outputs_per_page], page=(page + 1, pages))
         playing = {output["connector"] for output in snapshot.get("outputs", [])
                    if output["state"] in ("rendering_unverified", "streaming")}
         if snapshot.get("layout") in ("outputs", "extend", "mirror") or not hidden:
-            secondary_panels(countdown, playing)
+            secondary_panels(outputs, primary, countdown, playing)
 
-    def draw_panel(panel, width, height, rebuild_background, countdown, secondary=None, number=1):
+    def draw_panel(panel, width, height, rebuild_background, countdown, secondary=None, number=1, primary=None,
+                   summary=(), page=(1, 1)):
         panel.delete("content")
         scale = max(.39, min(width / 1280, height / 720, 2.5))
         left = max(24, (width - 1040 * scale) / 2)
@@ -406,10 +430,18 @@ def show_standby(fullscreen):
             panel.create_rectangle(*px(x, y), *px(x + w, y + h), fill=fill, outline=outline,
                                    width=max(1, round(scale)), tags=tag)
 
-        def text(x, y, value, size, color="#eef5ff", weight="normal", mono=False, anchor="nw", wrap=None):
+        def text(x, y, value, size, color="#eef5ff", weight="normal", mono=False, anchor="nw", wrap=None,
+                 tag="content", fit=None):
             family = "DejaVu Sans Mono" if mono else font_family
-            panel.create_text(*px(x, y), text=value, fill=color, anchor=anchor, font=(family, -max(9, round(size * scale)), weight),
-                              width=round(wrap * scale) if wrap else 0, tags="content")
+            tags = ("content", tag) if tag != "content" else "content"
+            pixels = max(9, round(size * scale))
+            item = panel.create_text(*px(x, y), text=value, fill=color, anchor=anchor, font=(family, -pixels, weight),
+                                     width=round(wrap * scale) if wrap else 0, tags=tags)
+            if fit and (bounds := panel.bbox(item)):
+                available = round(fit * scale)
+                measured = bounds[2] - bounds[0]
+                if measured > available:
+                    panel.itemconfigure(item, font=(family, -max(6, pixels * (available - 2) // measured), weight))
 
         if rebuild_background:
             panel.delete("background")
@@ -418,9 +450,6 @@ def show_standby(fullscreen):
                 panel.create_rectangle(0, height*row//64, width, height*(row+1)//64+1, fill=color, outline="", tags="background")
             for offset, color in ((0, "#1b3653"), (28, "#182f49"), (57, "#152a42")):
                 rect(792 - offset, 174 - offset, 261 + 2 * offset, 192 + 2 * offset, "", color, "background")
-            rect(783, 218, 156, 106, "#10243b", "#284a65", "background")
-            rect(857, 188, 156, 106, "#11283e", "#3c657c", "background")
-            rect(882, 312, 101, 2, "#41677d", tag="background")
             panel.tag_lower("background")
 
         rect(0, 54, 33, 25, "#102f41", accent)
@@ -432,14 +461,13 @@ def show_standby(fullscreen):
             text(1040, 58, tr(f"显示器 {number}", f"DISPLAY {number}"), 17, muted, anchor="ne")
         else:
             panel.coords(language_item, *px(1040, 57))
-            primary = next((output for output in snapshot.get("displays", []) if output["connector"] == primary_connector()), {})
-            if number := primary.get("number"):
+            if number := (primary or {}).get("number"):
                 text(1040, 101, tr(f"显示器 {number}", f"DISPLAY {number}"), 17, muted, anchor="ne")
 
         state = snapshot.get("state", "")
         paired = bool(snapshot.get("paired"))
         issue = snapshot.get("last_error")
-        connector = secondary["connector"] if secondary else primary_connector()
+        connector = (secondary or primary or {}).get("connector")
         session = next((output for output in snapshot.get("outputs", []) if output["connector"] == connector), None)
         if session:
             state = session["state"]
@@ -448,6 +476,8 @@ def show_standby(fullscreen):
             title, badge = tr("正在启动", "Starting up"), tr("接收服务", "Receiver service")
         elif not paired:
             title, badge = tr("配对接收端", "Pair this receiver"), tr("首次连接", "First connection")
+        elif snapshot.get("usage") == "busy" and not session:
+            title, badge = tr("接收端使用中", "Receiver in use"), tr("使用中", "In use")
         elif state == "video_pairing":
             title, badge = tr("正在配对视频", "Pairing video"), tr("已配对", "Paired")
         elif state == "starting":
@@ -458,11 +488,21 @@ def show_standby(fullscreen):
             title, badge = tr("等待 Windows 连接", "Ready to connect"), tr("已配对", "Paired")
         rect(0, 207, 7, 7, accent)
         text(18, 195, badge, 19, accent, "bold")
-        text(0, 230, title, 50, weight="bold", wrap=760)
+        text(0, 230, title, 50, weight="bold", wrap=750)
         hint = error_label(issue) if issue else tr("在 Windows 的屏桥窗口发起连接。", "Connect from the ScreenBridge window on Windows.")
-        if not paired and state:
-            hint = tr("在 Windows 输入下方连接码，并核对设备指纹。", "Enter the code below in ScreenBridge on Windows and verify the fingerprint.")
-        text(0, 312, hint, 21, "#ffcf9e" if issue else muted, wrap=1000)
+        if not paired and state and not issue:
+            hint = tr("在 Windows 添加此接收端并输入右侧配对码。", "Add this receiver in Windows and enter the pairing code on the right.")
+        text(0, 312, hint, 21, "#ffcf9e" if issue else muted, wrap=742)
+
+        rect(782, 172, 258, 146, "#10283e", "#427487", ("content", "pairing-screen"))
+        rect(790, 180, 242, 130, "#102238", "#2b526a")
+        rect(910, 318, 2, 13, "#42697f")
+        rect(868, 331, 86, 2, "#42697f")
+        pin = snapshot.get("pin")
+        text(911, 193, tr("6 位配对码", "Six-digit pairing code"), 17, muted, anchor="n", tag="pairing-label", fit=212)
+        text(911, 220, pin or "—", 46, accent, "bold", mono=True, anchor="n", tag="pairing-code", fit=225)
+        if not pin and state:
+            text(911, 282, tr("正在读取配对码", "Reading the pairing code"), 14, muted, anchor="n", fit=212)
 
         rect(0, 384, 510, 197, "#112239", "#25415b")
         text(24, 402, tr("接收端 IP", "Receiver IP"), 17, muted)
@@ -470,36 +510,27 @@ def show_standby(fullscreen):
         if len(addresses) > 1:
             text(24, 503, "  ·  ".join(addresses[1:3]), 17, muted, mono=True, wrap=455)
 
-        rect(532, 384, 508, 197, "#112239", "#25415b")
-        if not paired:
-            pin = snapshot.get("pin")
-            key = snapshot.get("fingerprint", "").upper()
-            text(556, 398, tr("6 位配对码", "Six-digit pairing code"), 17, muted)
-            text(556, 421, pin or "—", 38, accent, "bold", mono=True)
-            text(556, 475, tr("设备指纹", "Device fingerprint"), 16, muted)
-            groups = [key[i:i + 8] for i in range(0, len(key), 8)]
-            text(556, 504, "\n".join("  ".join(groups[i:i + 4]) for i in range(0, len(groups), 4)) or "—", 17, mono=True)
-        elif secondary:
-            mode = secondary["current"]
-            text(556, 402, tr("本屏分辨率", "This display"), 17, muted)
-            text(556, 438, f"{mode['width']} × {mode['height']}", 38, weight="bold")
-            label = secondary["connector"]
-            if mode.get("rate"):
-                label += f"  ·  {mode['rate']:g} Hz"
-            text(556, 502, label, 21, muted)
-        else:
-            outputs = snapshot.get("displays") or [snapshot.get("display") or {}]
-            text(556, 402, tr("本地显示器", "Local displays"), 17, muted)
-            details = []
-            for output in outputs:
-                mode = output.get("current") or {}
-                if output.get("connector") and mode.get("width") and mode.get("rate"):
-                    details.append(f"{output['connector']}   {mode['width']} × {mode['height']}   ·   {mode['rate']:g} Hz")
-            visible_details = details[:3]
-            if len(details) > 3:
-                more = len(details) - 3
-                visible_details.append(tr(f"另有 {more} 块显示器", f"{more} more display(s)"))
-            text(556, 449, "\n".join(visible_details) or tr("等待检测", "Waiting for a display"), 24 if len(details) <= 1 else 19, wrap=455)
+        rect(532, 384, 508, 197, "#112239", "#25415b", ("content", "output-card"))
+        text(556, 402, tr("实际输出", "Current output"), 17, muted)
+        rows = (secondary,) if secondary else summary
+        for index, output in enumerate(rows):
+            row_y = 434 + 26 * index
+            display_number = output.get("number") or (number if secondary else None)
+            port = output["connector"]
+            label = tr(f"显示器 {display_number} · {port}", f"Display {display_number} · {port}") if display_number else port
+            mode = output.get("current", {})
+            if output.get("active", True) and mode.get("width") and mode.get("height"):
+                resolution = f"{mode['width']} × {mode['height']}"
+                if mode.get("rate"):
+                    resolution += f"  ·  {mode['rate']:g} Hz"
+            else:
+                resolution = tr("未启用", "Inactive")
+            text(556, row_y, label, 18, tag="output-label", fit=225)
+            text(1016, row_y, resolution, 18, anchor="ne", tag="output-value", fit=222)
+        if not rows:
+            text(556, 434, tr("等待检测显示器", "Waiting for displays"), 18, muted)
+        if not secondary and page[1] > 1:
+            text(1016, 558, f"{page[0]} / {page[1]}", 14, muted, anchor="ne")
 
         if countdown:
             timer = f"{countdown[0]}:{countdown[1]:02d}"
@@ -539,7 +570,7 @@ def show_standby(fullscreen):
         active_states = ("starting", "rendering_unverified", "streaming")
         streaming = snapshot.get("state") in active_states
         if snapshot.get("layout") == "outputs":
-            primary = primary_connector()
+            primary = (primary_output(active_outputs()) or {}).get("connector")
             streaming = any(output["connector"] == primary and output["state"] in ("rendering_unverified", "streaming")
                             for output in snapshot.get("outputs", []))
         if streaming and not hidden:
@@ -550,6 +581,7 @@ def show_standby(fullscreen):
             root.withdraw()
             hidden = True
         elif hidden and not streaming:
+            root.placement = None
             root.deiconify()
             root.lift()
             hidden = False
@@ -598,17 +630,16 @@ def show_panel(fullscreen, controller=False):
                 controlled = bool(local_status.get("paired"))
                 external_player = local_status.get("state") in ("video_pairing", "starting", "rendering_unverified", "streaming")
                 state = local_status.get("state", "")
-                key = local_status.get("fingerprint", "")
-                grouped = " ".join(key[i:i+8] for i in range(0, len(key), 8))
                 pin = local_status.get("pin", "")
-                if controlled:
-                    pairing_text.set(tr("控制通道已配对 · ", "Receiver paired · ") + state_label(state)
-                                     + ("\n" + error_label(local_status["last_error"]) if local_status.get("last_error") else ""))
-                elif pin:
-                    pairing_text.set(tr(f"Windows 控制配对码：{pin}\n完整设备指纹：{grouped}",
-                                        f"Windows pairing code: {pin}\nFull device fingerprint: {grouped}"))
-                else:
-                    pairing_text.set(tr("等待下一次控制配对窗口。", "Waiting for a new pairing code."))
+                code = (tr(f"Windows 配对码：{pin}", f"Windows pairing code: {pin}") if pin
+                        else tr("正在读取配对码…", "Reading the pairing code…"))
+                if local_status.get("usage") == "busy":
+                    code = tr("接收端使用中", "Receiver in use") + "\n" + code
+                elif controlled:
+                    code = state_label(state) + "\n" + code
+                if issue := local_status.get("last_error"):
+                    code += "\n" + error_label(issue)
+                pairing_text.set(code)
                 for button in buttons:
                     button.configure(state="disabled" if controller or controlled or external_player else "normal")
                 if external_player:

@@ -2,6 +2,7 @@ using ScreenBridge;
 using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 
 Console.OutputEncoding=Encoding.UTF8;
 
@@ -57,6 +58,55 @@ if(args.Contains("--marker"))
 }
 
 static void Require(bool condition, string message) { if(!condition) throw new Exception(message); }
+
+if(args is ["--pairing-loopback",var localStatus])
+{
+    using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(70));
+    var cancellation=deadline.Token;
+    var address=IPAddress.Loopback;
+    string Pin()
+    {
+        using var snapshot=JsonDocument.Parse(File.ReadAllText(localStatus));
+        return snapshot.RootElement.GetProperty("pin").GetString()!;
+    }
+    var settings=Path.Combine(Path.GetDirectoryName(localStatus)!,"windows-test");
+    var firstPin=Pin();
+    var wrongPin=(firstPin[0]=='0'?"1":"0")+firstPin[1..];
+    try
+    {
+        await ShortPairing.Pair(settings,address,wrongPin,cancellation);
+        throw new Exception("Incorrect pairing code was accepted");
+    }
+    catch(BoxRequestException error) when(error.Code=="PAIR_CODE_INVALID") { }
+    var first=await ShortPairing.Pair(settings,address,firstPin,cancellation);
+    using var a=new BoxClient(address.ToString(),first.Fingerprint!,first.Token!);
+    Require((await a.Status(cancellation)).Usage=="idle","Pairing took ownership");
+    await a.AcquireLease(cancellation);
+    var secondPin=Pin();
+    Require(firstPin!=secondPin,"Pairing did not change the display code");
+    var second=await ShortPairing.Pair(settings,address,secondPin,cancellation);
+    using var b=new BoxClient(address.ToString(),second.Fingerprint!,second.Token!);
+    Require((await a.Status(cancellation)).Usage=="owned","Second pairing affected the existing lease");
+    Require((await b.Status(cancellation)).Usage=="busy","Second host did not see receiver in use");
+    try
+    {
+        await b.AcquireLease(cancellation);
+        throw new Exception("The second host acquired an occupied receiver");
+    }
+    catch(BoxRequestException error) when(error.Code=="RECEIVER_IN_USE") { }
+    await a.ReleaseLease(cancellation);
+    await b.AcquireLease(cancellation);
+    Require((await b.Status(cancellation)).Usage=="owned","The second host could not acquire after release");
+    Require((await a.Status(cancellation)).Usage=="busy","The first host no longer sees the second lease");
+    await Task.Delay(TimeSpan.FromSeconds(31),cancellation);
+    Require((await b.Status(cancellation)).Usage=="owned","Windows heartbeat failed to renew the lease");
+    await b.Unpair(cancellation);
+    Require((await a.Status(cancellation)).Usage=="idle","Unpair did not free the receiver");
+    await a.Unpair(cancellation);
+    Console.WriteLine("Passed: embedded Windows pairing helper, TLS identity, wrong code, pairing during active lease, exclusive acquisition, release, 31-second heartbeat, and unpair.");
+    return;
+}
+
 static IEnumerable<Control> Children(Control parent)
 {
     foreach(Control child in parent.Controls)
@@ -523,6 +573,7 @@ if(args.Length==3&&args[0] is "--probe" or "--mirror-handoff")
     using var publicClient=new BoxClient(args[1],fingerprint);var info=await publicClient.Info();Require(info.Pairing,"Temporary receiver not available for pairing");
     var token=await publicClient.Pair(pin);using var pairedClient=new BoxClient(args[1],fingerprint,token);
     var status=await pairedClient.Status();Require(status.Paired&&status.Display.Current.Width==1920,"Unexpected receiver mode or state");
+    if(info.ExclusiveSession)await pairedClient.AcquireLease(CancellationToken.None);
     if(args[0]=="--mirror-handoff")
     {
         bool retained=false;
@@ -546,7 +597,7 @@ if(args.Length==3&&args[0] is "--probe" or "--mirror-handoff")
             retained=true;
             Console.WriteLine("Windows stopped the session, and the receiver pairing was saved for the tray.");
         }
-        finally { if(!retained)await pairedClient.Unpair(); }
+        finally { if(!retained)await pairedClient.Unpair();else await pairedClient.ReleaseLease(); }
         return;
     }
     Require((await pairedClient.Stop()).State=="paused","Pause failed");Require((await pairedClient.Presence("online")).State=="paused","Presence resumed paused box");
@@ -734,8 +785,11 @@ try
         window.Show();
         var addButtons=Children(window).OfType<Button>().Where(button=>button.Name is "AddReceiver" or "AddFirstReceiver").ToArray();
         Require(addButtons.Length==2,"A new setup must have two add-receiver entries");
-        foreach(var add in addButtons)VisitDialog(add,"PairReceiver",dialog=>
-            Require(Children(dialog).OfType<TextBox>().Any(input=>input.Name=="ReceiverIp"&&input.Visible),"Add receiver should open IPv4 entry"));
+        foreach(var add in addButtons)VisitDialog(add,"PairReceiver",dialog=>{
+            var fields=Children(dialog).OfType<TextBox>().Where(input=>input.Visible).ToArray();
+            Require(fields.Length==2&&fields.Any(input=>input.Name=="ReceiverIp")&&
+                fields.Any(input=>input.Name=="ReceiverCode"&&input.MaxLength==6),"Pairing must ask for IPv4 and six digits");
+        });
         VisitSettings(window,settings=>{
             Children(settings).OfType<Button>().Single(c=>c.Name=="LanguageEnglish").PerformClick();
             Children(settings).OfType<Button>().Single(c=>c.Name=="DeviceSettingsTab").PerformClick();

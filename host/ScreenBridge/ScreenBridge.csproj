@@ -20,4 +20,7 @@
     <EmbeddedResource Include="$(WyseSetupAssets)/capture.zip" LogicalName="Wyse.Setup.Capture" />
     <EmbeddedResource Include="$(WyseSetupAssets)/driver.zip" LogicalName="Wyse.Setup.Driver" />
   </ItemGroup>
+  <ItemGroup Condition="'$(ScreenBridgePairingHelper)' != ''">
+    <EmbeddedResource Include="$(ScreenBridgePairingHelper)" LogicalName="ScreenBridge.Pairing" />
+  </ItemGroup>
 </Project>

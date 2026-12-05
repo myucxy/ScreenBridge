@@ -87,6 +87,7 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
 
       - name: Test & build receiver .deb
         working-directory: receiver
@@ -105,6 +106,10 @@ jobs:
             python3 build.py "${DEB_PATH}" --agent ../dist/receiver/wyse-receiver-agent
           fi
           dpkg-deb --info "${DEB_PATH}"
+          # GitHub normalizes tildes in asset names. Hash the name users will download.
+          if [[ "${DEB_PATH}" == *'~'* ]]; then
+            mv -- "${DEB_PATH}" "${DEB_PATH//\~/.}"
+          fi
 
       - name: Upload receiver artifact
         uses: actions/upload-artifact@v4
@@ -127,6 +132,12 @@ jobs:
         with:
           dotnet-version: 10.0.x
 
+      - name: Setup Go for Windows pairing helper
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
+
       - name: Test & publish Windows client
         shell: pwsh
         env:
@@ -134,7 +145,15 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release -o work/ci-tests
+          New-Item -ItemType Directory -Path work -Force | Out-Null
+          $helper = Join-Path $PWD 'work/screenbridge-pair.exe'
+          Push-Location receiver
+          try {
+            $env:GOARCH = 'amd64'
+            $env:CGO_ENABLED = '0'
+            go build -buildvcs=false -trimpath '-ldflags=-s -w' -o $helper ./cmd/screenbridge-pair
+          } finally { Pop-Location }
+          dotnet build host/ScreenBridge.Tests/ScreenBridge.Tests.csproj -c Release "-p:ScreenBridgePairingHelper=$helper" -o work/ci-tests
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet work/ci-tests/ScreenBridge.Tests.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -144,7 +163,7 @@ jobs:
             '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
             '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
             '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None',
-            "-p:Version=$env:VERSION", '-o', 'dist/windows'
+            "-p:ScreenBridgePairingHelper=$helper", "-p:Version=$env:VERSION", '-o', 'dist/windows'
           )
           if (Test-Path 'assets/windows-setup/capture.zip') {
             $publishArgs += '-p:WyseSetupAssets=assets/windows-setup'
@@ -214,9 +233,14 @@ jobs:
 
           Automated release built from commit \`${GITHUB_SHA}\`.
 
+          ### Pairing and displays
+          - Add a receiver in Windows with its IPv4 address and six-digit code. Update both ends to use this pairing flow.
+          - A receiver can remember multiple Windows computers. Its displays belong to one active computer at a time.
+          - The receiver positions each standby screen on its own physical output. The main standby screen lists current resolutions and refresh rates, and the computer graphic displays the pairing code.
+
           ### Artifacts
-          - **Windows Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (standalone .NET 10 win-x64 single-file client; for the offline all-in-one package with bundled VDD + patched Sunshine, build locally with \`assets/windows-setup/\` or attach it to this release)
-          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (for the package with bundled patched \`moonlight-output\`, build locally with \`assets/receiver/moonlight-output-final\` or attach it to this release)
+          - **Windows Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 Windows x64 client with the six-digit pairing helper; Sunshine and the virtual display driver are separate)
+          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (the patched Moonlight player for independent per-display streams is separate)
           - **Checksums**: \`SHA256SUMS.txt\`
 
           ### SHA-256

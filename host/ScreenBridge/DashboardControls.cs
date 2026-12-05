@@ -68,6 +68,21 @@ sealed class DisplayGrid : DataGridView
 // Keep the native checkbox's keyboard, focus and accessibility behavior.
 sealed class PlanSwitch : CheckBox
 {
+    internal PlanSwitch()
+    {
+        SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw|ControlStyles.SupportsTransparentBackColor,true);
+        if(!SystemInformation.HighContrast)
+        {
+            BackColor=Color.Transparent;
+            UseVisualStyleBackColor=false;
+        }
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if(SystemInformation.HighContrast)base.OnPaintBackground(e);
+    }
+
     protected override void OnPaint(PaintEventArgs e)
     {
         if(SystemInformation.HighContrast)
@@ -76,30 +91,57 @@ sealed class PlanSwitch : CheckBox
             return;
         }
         var graphic=e.Graphics;
-        using var background=new SolidBrush(ScreenBridgeTheme.Panel);
-        graphic.FillRectangle(background,ClientRectangle);
-        var trackWidth=LogicalToDeviceUnits(35);
-        var trackHeight=LogicalToDeviceUnits(19);
+        RoundedGeometry.PaintBackdrop(this,graphic);
+        var trackWidth=LogicalToDeviceUnits(36);
+        var trackHeight=LogicalToDeviceUnits(20);
         var track=new Rectangle(Width-trackWidth-1,(Height-trackHeight)/2,trackWidth,trackHeight);
-        var foreground=Enabled?ForeColor:ScreenBridgeTheme.Muted;
-        TextRenderer.DrawText(graphic,Text,Font,new Rectangle(0,0,Math.Max(0,track.Left-LogicalToDeviceUnits(8)),Height),
+        var foreground=Enabled?ForeColor:ScreenBridgeTheme.DisabledInk;
+        TextRenderer.DrawText(graphic,Text,Font,new Rectangle(0,0,Math.Max(0,track.Left-LogicalToDeviceUnits(10)),Height),
             foreground,TextFormatFlags.VerticalCenter|TextFormatFlags.WordBreak|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix);
         var saved=graphic.Save();
         graphic.SmoothingMode=SmoothingMode.AntiAlias;
+        graphic.PixelOffsetMode=PixelOffsetMode.HighQuality;
         using var path=new GraphicsPath();
         path.AddArc(track.Left,track.Top,track.Height,track.Height,90,180);
         path.AddArc(track.Right-track.Height,track.Top,track.Height,track.Height,270,180);
         path.CloseFigure();
-        using var fill=new SolidBrush(Checked&&Enabled?Color.FromArgb(35,107,94):Color.FromArgb(41,59,82));
-        using var border=new Pen(Checked&&Enabled?Color.FromArgb(101,205,181):Color.FromArgb(85,111,138));
+        using var fill=new SolidBrush(!Enabled?ScreenBridgeTheme.DisabledSurface:Checked?Color.FromArgb(35,107,94):Color.FromArgb(41,59,82));
+        using var border=new Pen(!Enabled?ScreenBridgeTheme.DisabledBorder:Checked?Color.FromArgb(101,205,181):Color.FromArgb(74,98,124));
         graphic.FillPath(fill,path);
         graphic.DrawPath(border,path);
         var margin=LogicalToDeviceUnits(4);
         var knob=track.Height-2*margin;
-        using var accent=new SolidBrush(Checked&&Enabled?ScreenBridgeTheme.Accent:ScreenBridgeTheme.Muted);
+        using var accent=new SolidBrush(Checked&&Enabled?ScreenBridgeTheme.Accent:Enabled?ScreenBridgeTheme.SecondaryInk:ScreenBridgeTheme.DisabledInk);
         graphic.FillEllipse(accent,Checked?track.Right-knob-margin:track.Left+margin,track.Top+margin,knob,knob);
         graphic.Restore(saved);
-        if(Focused&&ShowFocusCues)ControlPaint.DrawFocusRectangle(graphic,ClientRectangle,foreground,ScreenBridgeTheme.Panel);
+        if(Focused&&ShowFocusCues&&Enabled)
+        {
+            var ring=ClientRectangle;
+            ring.Inflate(-LogicalToDeviceUnits(1),-LogicalToDeviceUnits(1));
+            using var clear=new SolidBrush(Color.Transparent);
+            RoundedGeometry.Paint(graphic,ring,LogicalToDeviceUnits(6),clear,ScreenBridgeTheme.Accent);
+        }
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        if(SystemInformation.HighContrast)return base.GetPreferredSize(proposedSize);
+        var trackWidth=LogicalToDeviceUnits(36);
+        var gap=LogicalToDeviceUnits(12);
+        var available=proposedSize.Width>0&&proposedSize.Width<int.MaxValue/2
+            ?Math.Max(LogicalToDeviceUnits(80),proposedSize.Width-trackWidth-gap)
+            :Math.Max(LogicalToDeviceUnits(120),Width-trackWidth-gap);
+        var measured=TextRenderer.MeasureText(Text,Font,new Size(available,int.MaxValue),
+            TextFormatFlags.WordBreak|TextFormatFlags.NoPadding|TextFormatFlags.NoPrefix);
+        var height=Math.Max(LogicalToDeviceUnits(28),measured.Height+LogicalToDeviceUnits(8));
+        var width=proposedSize.Width>0&&proposedSize.Width<int.MaxValue/2?proposedSize.Width:measured.Width+trackWidth+gap;
+        return new Size(width,height);
+    }
+
+    protected override void OnLocationChanged(EventArgs e)
+    {
+        base.OnLocationChanged(e);
+        if(!SystemInformation.HighContrast)Invalidate();
     }
 
     protected override void OnCheckedChanged(EventArgs e)
