@@ -105,7 +105,7 @@ sealed partial class MainWindow
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = new Padding(0, 0, 0, 2) };
         RoundedButton MakeBtn(string name, string zh, string en, Func<Task> handler)
         {
-            var btn = new RoundedButton { Name = name, AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, ScaleWidth(32)) };
+            var btn = new RoundedButton { Name = name, AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, 32) };
             Bind(btn, zh, en);
             btn.Click += async (_, _) => await RunUpdateActionAsync(handler);
             return btn;
@@ -122,7 +122,7 @@ sealed partial class MainWindow
         card.Controls.Add(SettingsDivider(), 0, 3);
 
         var prefs = _updates.ReadPreferences();
-        _autoCheckSwitch = new PlanSwitch { Name = "AutoCheckUpdatesSwitch", Dock = DockStyle.Top, Checked = prefs.AutoCheckUpdates, MinimumSize = new Size(0, ScaleWidth(32)), Margin = new Padding(0, 2, 0, 2) };
+        _autoCheckSwitch = new PlanSwitch { Name = "AutoCheckUpdatesSwitch", Dock = DockStyle.Top, Checked = prefs.AutoCheckUpdates, MinimumSize = new Size(0, 32), Margin = new Padding(0, 2, 0, 2) };
         Bind(_autoCheckSwitch, "启动时自动检查新版本", "Check for updates on startup");
         _autoCheckSwitch.CheckedChanged += (_, _) =>
         {
@@ -131,7 +131,7 @@ sealed partial class MainWindow
         };
         card.Controls.Add(_autoCheckSwitch, 0, 4);
 
-        _prereleaseSwitch = new PlanSwitch { Name = "IncludePrereleasesSwitch", Dock = DockStyle.Top, Checked = prefs.IncludePrereleases, MinimumSize = new Size(0, ScaleWidth(32)), Margin = new Padding(0, 2, 0, 0) };
+        _prereleaseSwitch = new PlanSwitch { Name = "IncludePrereleasesSwitch", Dock = DockStyle.Top, Checked = prefs.IncludePrereleases, MinimumSize = new Size(0, 32), Margin = new Padding(0, 2, 0, 0) };
         Bind(_prereleaseSwitch, "包含预发布测试版（Pre-release）", "Include pre-release builds");
         _prereleaseSwitch.CheckedChanged += async (_, _) =>
         {
@@ -166,7 +166,7 @@ sealed partial class MainWindow
             Name = "StartupAlwaysSwitch",
             Dock = DockStyle.Top,
             Checked = DesktopIntegration.ReadStartupAlways(_settingsFolder),
-            MinimumSize = new Size(0, ScaleWidth(32)),
+            MinimumSize = new Size(0, 32),
             Margin = new Padding(0, 2, 0, 6)
         };
         Bind(_startupAlwaysSwitch, "登录 Windows 时自动启动（静默进托盘）", "Start at Windows sign-in (minimized to tray)");
@@ -188,9 +188,9 @@ sealed partial class MainWindow
         card.Controls.Add(_startupAlwaysSwitch, 0, 1);
 
         var shortcuts = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = new Padding(0, 2, 0, 4) };
-        _desktopShortcutBtn = new RoundedButton { Name = "DesktopShortcutButton", AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, ScaleWidth(32)) };
+        _desktopShortcutBtn = new RoundedButton { Name = "DesktopShortcutButton", AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, 32) };
         _desktopShortcutBtn.Click += (_, _) => ToggleDesktopShortcut();
-        _startMenuShortcutBtn = new RoundedButton { Name = "StartMenuShortcutButton", AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, ScaleWidth(32)) };
+        _startMenuShortcutBtn = new RoundedButton { Name = "StartMenuShortcutButton", AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, 32) };
         _startMenuShortcutBtn.Click += (_, _) => ToggleStartMenuShortcut();
         shortcuts.Controls.AddRange([_desktopShortcutBtn, _startMenuShortcutBtn]);
         card.Controls.Add(shortcuts, 0, 2);
@@ -302,7 +302,7 @@ sealed partial class MainWindow
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = Padding.Empty };
         RoundedButton MakeBtn(string name, string zh, string en, Func<Task> handler)
         {
-            var btn = new RoundedButton { Name = name, AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, ScaleWidth(32)) };
+            var btn = new RoundedButton { Name = name, AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, 32) };
             Bind(btn, zh, en);
             btn.Click += async (_, _) => await RunUpdateActionAsync(handler);
             _receiverSettings.Add(btn);
@@ -674,18 +674,20 @@ sealed partial class MainWindow
     Task ShowReleaseNotesAsync()
     {
         if (_latestRelease is not { } rel) return Task.CompletedTask;
+        var owner = _settingsWindow.Visible ? _settingsWindow : this;
         using var dialog = new Form
         {
             Text = Text($"版本说明 · {rel.TagName}", $"Release notes · {rel.TagName}"),
             Icon = BrandIcon,
-            Font = Font,
-            AutoScaleMode = AutoScaleMode.Dpi,
+            Font = _baseFont ?? Font,
             StartPosition = FormStartPosition.CenterParent,
-            ClientSize = new Size(ScaleWidth(560), ScaleWidth(420)),
+            ClientSize = new Size(560, 420),
+            MinimumSize = new Size(360, 260),
             MinimizeBox = false,
             MaximizeBox = false,
             ShowInTaskbar = false
         };
+        dialog.SuspendLayout();
         dialog.HandleCreated += (_, _) => WindowChrome.Apply(dialog);
         var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(16), ColumnCount = 1, RowCount = 2 };
         layout.ColumnStyles.Add(new(SizeType.Percent, 100));
@@ -699,9 +701,10 @@ sealed partial class MainWindow
             ScrollBars = ScrollBars.Vertical,
             Text = string.IsNullOrWhiteSpace(rel.Body) ? Text("此版本暂无详细更新说明。", "No release notes provided.") : rel.Body.Replace("\r\n", "\n").Replace("\n", Environment.NewLine)
         };
+        box.HandleCreated += (_, _) => WindowChrome.ApplyDarkScrollbars(box);
         var bar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, FlowDirection = FlowDirection.RightToLeft, Margin = new Padding(0, 12, 0, 0) };
-        var closeBtn = new RoundedButton { AutoSize = true, Text = Text("关闭", "Close"), DialogResult = DialogResult.Cancel, MinimumSize = new Size(ScaleWidth(84), ScaleWidth(32)) };
-        var openBtn = new RoundedButton { AutoSize = true, Text = Text("打开 GitHub Release", "Open GitHub Release"), Margin = new Padding(0, 0, 8, 0), MinimumSize = new Size(0, ScaleWidth(32)) };
+        var closeBtn = new RoundedButton { AutoSize = true, Text = Text("关闭", "Close"), DialogResult = DialogResult.Cancel, MinimumSize = new Size(84, 32) };
+        var openBtn = new RoundedButton { AutoSize = true, Text = Text("打开 GitHub Release", "Open GitHub Release"), Margin = new Padding(0, 0, 8, 0), MinimumSize = new Size(0, 32) };
         openBtn.Click += (_, _) =>
         {
             if (Uri.TryCreate(rel.HtmlUrl, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps)
@@ -713,7 +716,19 @@ sealed partial class MainWindow
         dialog.Controls.Add(layout);
         dialog.CancelButton = closeBtn;
         ScreenBridgeTheme.Apply(dialog, closeBtn);
-        dialog.ShowDialog(_settingsWindow.Visible ? _settingsWindow : this);
+        dialog.Shown += (_, _) => WindowChrome.ClampToWorkingArea(dialog, owner, new Size(560, 420), new Size(360, 260), resizeToPreferred: true, clampLocation: true);
+        dialog.DpiChanged += (_, _) =>
+        {
+            WindowChrome.Apply(dialog);
+            WindowChrome.ApplyDarkScrollbars(box);
+            WindowChrome.ClampToWorkingArea(dialog, dialog, new Size(560, 420), new Size(360, 260), resizeToPreferred: true, clampLocation: false);
+        };
+        dialog.ResizeEnd += (_, _) => WindowChrome.ClampToWorkingArea(dialog, dialog, new Size(560, 420), new Size(360, 260), resizeToPreferred: true, clampLocation: true);
+        dialog.AutoScaleDimensions = new SizeF(96f, 96f);
+        dialog.AutoScaleMode = AutoScaleMode.Dpi;
+        dialog.ResumeLayout(false);
+        dialog.PerformLayout();
+        dialog.ShowDialog(owner);
         return Task.CompletedTask;
     }
 

@@ -68,7 +68,7 @@ static class ScreenBridgeTheme
                 rounded.FlatAppearance.MouseDownBackColor=Color.Transparent;
                 rounded.UseVisualStyleBackColor=false;
                 rounded.BackColor=Color.Transparent;
-                rounded.Padding=new Padding(rounded.LogicalToDeviceUnits(12),rounded.LogicalToDeviceUnits(5),rounded.LogicalToDeviceUnits(12),rounded.LogicalToDeviceUnits(5));
+                rounded.Padding=new Padding(12,5,12,5);
                 break;
             case Button button:
                 button.FlatStyle=FlatStyle.Flat;
@@ -76,7 +76,7 @@ static class ScreenBridgeTheme
                 button.FlatAppearance.BorderColor=button==primary?Accent:Border;
                 button.BackColor=button==primary?Accent:Panel;
                 button.ForeColor=button==primary?Background:Ink;
-                button.Padding=new Padding(button.LogicalToDeviceUnits(12),button.LogicalToDeviceUnits(5),button.LogicalToDeviceUnits(12),button.LogicalToDeviceUnits(5));
+                button.Padding=new Padding(12,5,12,5);
                 break;
             case TextBox text:
                 text.BorderStyle=BorderStyle.FixedSingle;
@@ -100,8 +100,6 @@ static class ScreenBridgeTheme
                 grid.ColumnHeadersDefaultCellStyle=new DataGridViewCellStyle{BackColor=Panel,ForeColor=Muted,SelectionBackColor=Panel,SelectionForeColor=Muted};
                 grid.DefaultCellStyle=new DataGridViewCellStyle{BackColor=Background,ForeColor=Ink,SelectionBackColor=Border,SelectionForeColor=Ink};
                 grid.AlternatingRowsDefaultCellStyle.BackColor=Panel;
-                grid.RowTemplate.Height=37;
-                grid.ColumnHeadersHeight=36;
                 break;
         }
         foreach(Control child in control.Controls)Apply(child,primary);

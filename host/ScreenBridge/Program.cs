@@ -15,6 +15,24 @@ static class Program
     {
         if(SelfUpdateManager.TryRunSelfUpdate(args) is { } updateExit)
             return updateExit;
+        if(args.SequenceEqual(["--setup-environment"]))
+        {
+            var dataFolder=DefaultDataFolder();
+            try
+            {
+                new SetupPayload(dataFolder).PrepareInstalledEnvironmentAsync().GetAwaiter().GetResult();
+            }
+            catch(Exception error) when(error is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                try
+                {
+                    Directory.CreateDirectory(dataFolder);
+                    File.WriteAllText(Path.Combine(dataFolder,"setup-environment.log"),$"{DateTimeOffset.Now:O} {error.GetType().Name}: {error.Message}{Environment.NewLine}");
+                }
+                catch { }
+            }
+            return 0;
+        }
         if(args.Length==2&&args[0] is DriverSetup.InstallSwitch or DriverSetup.NetworkSwitch)
             return DriverSetup.InstallElevated(args[1],args[0]==DriverSetup.InstallSwitch);
         if(args.Length>=2&&args[0]==VirtualDisplaySetup.Switch)
@@ -109,9 +127,9 @@ sealed partial class MainWindow : Form
     readonly ComboBox _layoutMode=new DarkComboBox{Width=220};
     readonly ComboBox _profiles=new DarkComboBox{Width=440};
     readonly CheckBox _experimental=new PlanSwitch();
-    readonly Label _status=new(){Width=490,Height=100}, _dpi=new(){AutoSize=true,Margin=new Padding(0,3,0,0)};
+    readonly Label _status=new(){AutoSize=true}, _dpi=new(){AutoSize=true,Margin=new Padding(0,3,0,0)};
     readonly Label _hostStatus=new(){AutoSize=true,Margin=new Padding(0,2,0,1)};
-    readonly Label _actionStatus=new(){Width=490,AutoSize=true,MaximumSize=new Size(490,0),ForeColor=Color.DarkRed};
+    readonly Label _actionStatus=new(){AutoSize=true,ForeColor=Color.DarkRed};
     readonly ComboBox _idleTimeout=new DarkComboBox{Width=124};
     readonly Label _idleLabel=new(){AutoSize=true,Margin=new Padding(0,7,10,0)};
     static readonly int[] IdleOptions=[60,120,300,600,0];
@@ -290,6 +308,8 @@ sealed partial class MainWindow : Form
         if(message.Msg is 0x001a or 0x031a)
         {
             WindowChrome.Apply(this);
+            WindowChrome.ApplyDarkScrollbars(_receiverNavigation);
+            WindowChrome.ApplyDarkScrollbars(_outputList);
             if(_settingsWindow is { IsDisposed:false })WindowChrome.Apply(_settingsWindow);
         }
     }

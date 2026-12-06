@@ -63,11 +63,12 @@ static class RoundedGeometry
         graphic.FillRectangle(fallback,control.ClientRectangle);
     }
 
-    internal static void Paint(Graphics graphic,Rectangle bounds,float radius,Brush fill,Color outline)
+    internal static void Paint(Graphics graphic,Rectangle bounds,float radius,Brush fill,Color outline,float strokeWidth=1f)
     {
         if(bounds.Width<2||bounds.Height<2)return;
         var drawOutline=!outline.IsEmpty&&(fill is not SolidBrush solid||solid.Color!=outline);
-        var inset=drawOutline?0.5f:0f;
+        var stroke=Math.Max(1f,strokeWidth);
+        var inset=drawOutline?stroke/2f:0f;
         var shape=new RectangleF(bounds.Left+inset,bounds.Top+inset,bounds.Width-2*inset,bounds.Height-2*inset);
         using var path=Create(shape,radius);
         var originalSmoothing=graphic.SmoothingMode;
@@ -79,7 +80,7 @@ static class RoundedGeometry
             if(fill is not SolidBrush { Color.A: 0 })graphic.FillPath(fill,path);
             if(drawOutline)
             {
-                using var pen=new Pen(outline,1f);
+                using var pen=new Pen(outline,stroke);
                 graphic.DrawPath(pen,path);
             }
         }
@@ -136,7 +137,7 @@ sealed class RoundedCard : TableLayoutPanel
         RoundedGeometry.PaintBackdrop(this,e.Graphics);
         using Brush fill=HighlightColor.IsEmpty?new SolidBrush(SurfaceColor):
             new LinearGradientBrush(ClientRectangle,SurfaceColor,HighlightColor,335f);
-        RoundedGeometry.Paint(e.Graphics,ClientRectangle,LogicalToDeviceUnits(CornerRadius),fill,OutlineColor);
+        RoundedGeometry.Paint(e.Graphics,ClientRectangle,LogicalToDeviceUnits(CornerRadius),fill,OutlineColor,WindowChrome.DpiStroke(DeviceDpi));
     }
 }
 
@@ -173,7 +174,7 @@ sealed class RoundedLabel : Label
         }
         RoundedGeometry.PaintBackdrop(this,e.Graphics);
         using var fill=new SolidBrush(FillColor);
-        RoundedGeometry.Paint(e.Graphics,ClientRectangle,LogicalToDeviceUnits(CornerRadius),fill,OutlineColor);
+        RoundedGeometry.Paint(e.Graphics,ClientRectangle,LogicalToDeviceUnits(CornerRadius),fill,OutlineColor,WindowChrome.DpiStroke(DeviceDpi));
     }
 }
 
@@ -259,8 +260,9 @@ sealed class RoundedButton : Button
                 ScreenBridgeTheme.ButtonHover;
         }
 
+        var stroke=WindowChrome.DpiStroke(DeviceDpi);
         using var brush=new SolidBrush(fill);
-        RoundedGeometry.Paint(e.Graphics,bounds,LogicalToDeviceUnits(8),brush,outline);
+        RoundedGeometry.Paint(e.Graphics,bounds,LogicalToDeviceUnits(8),brush,outline,stroke);
 
         var content=Rectangle.FromLTRB(bounds.Left+Padding.Left,bounds.Top+Padding.Top,bounds.Right-Padding.Right,bounds.Bottom-Padding.Bottom);
         var flags=TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis;
@@ -272,8 +274,26 @@ sealed class RoundedButton : Button
         {
             bounds.Inflate(-LogicalToDeviceUnits(3),-LogicalToDeviceUnits(3));
             using var clear=new SolidBrush(Color.Transparent);
-            RoundedGeometry.Paint(e.Graphics,bounds,LogicalToDeviceUnits(5),clear,Primary?ScreenBridgeTheme.PrimaryInk:Danger?ScreenBridgeTheme.DangerInk:ScreenBridgeTheme.Accent);
+            RoundedGeometry.Paint(e.Graphics,bounds,LogicalToDeviceUnits(5),clear,Primary?ScreenBridgeTheme.PrimaryInk:Danger?ScreenBridgeTheme.DangerInk:ScreenBridgeTheme.Accent,stroke);
         }
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        if(SystemInformation.HighContrast)return base.GetPreferredSize(proposedSize);
+        var flags=TextFormatFlags.SingleLine;
+        if(!UseMnemonic)flags|=TextFormatFlags.NoPrefix;
+        else if(!ShowKeyboardCues)flags|=TextFormatFlags.HidePrefix;
+        var textSize=TextRenderer.MeasureText(Text,Font,Size.Empty,flags);
+        var width=textSize.Width+Padding.Horizontal+LogicalToDeviceUnits(4);
+        var height=textSize.Height+Padding.Vertical+LogicalToDeviceUnits(4);
+        return new Size(Math.Max(width,MinimumSize.Width),Math.Max(height,MinimumSize.Height));
+    }
+
+    protected override void OnDpiChangedAfterParent(EventArgs e)
+    {
+        base.OnDpiChangedAfterParent(e);
+        Invalidate();
     }
 
     protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);_hovered=true;Invalidate();}
@@ -305,7 +325,7 @@ sealed class DarkComboBox : ComboBox
         }
     }
 
-    int DropdownButtonWidth => Math.Min(Math.Max(SystemInformation.VerticalScrollBarWidth,LogicalToDeviceUnits(20)),Math.Max(1,Width/3));
+    int DropdownButtonWidth => Math.Min(LogicalToDeviceUnits(22),Math.Max(1,Width/3));
 
     void UpdateItemHeight()
     {
@@ -367,7 +387,7 @@ sealed class DarkComboBox : ComboBox
         {
             var text=GetItemText(Items[e.Index])??"";
             var leftPad=LogicalToDeviceUnits(selected?9:6);
-            var rightReserve=inEdit?Math.Max(LogicalToDeviceUnits(6),DropdownButtonWidth-SystemInformation.VerticalScrollBarWidth+LogicalToDeviceUnits(6)):LogicalToDeviceUnits(6);
+            var rightReserve=inEdit?Math.Max(LogicalToDeviceUnits(6),DropdownButtonWidth-LogicalToDeviceUnits(16)+LogicalToDeviceUnits(6)):LogicalToDeviceUnits(6);
             var textRect=new Rectangle(e.Bounds.Left+leftPad,e.Bounds.Top,
                 Math.Max(0,e.Bounds.Width-leftPad-rightReserve),e.Bounds.Height);
             TextRenderer.DrawText(e.Graphics,text,e.Font??Font,textRect,fg,
@@ -384,16 +404,18 @@ sealed class DarkComboBox : ComboBox
         var borderColor=!Enabled?ScreenBridgeTheme.DisabledBorder:
             Focused||DroppedDown?ScreenBridgeTheme.Accent:
             _hovered?ScreenBridgeTheme.SecondaryInk:ScreenBridgeTheme.Border;
+        var borderWidth=WindowChrome.DpiStroke(DeviceDpi);
+        var inset=(int)Math.Ceiling(borderWidth);
         var buttonWidth=DropdownButtonWidth;
-        var buttonRect=new Rectangle(Width-buttonWidth-1,1,buttonWidth,Height-2);
-        var coverWidth=Math.Max(2f,LogicalToDeviceUnits(2));
+        var buttonRect=new Rectangle(Width-buttonWidth-inset,inset,buttonWidth,Math.Max(1,Height-2*inset));
+        var coverWidth=Math.Max(2f,LogicalToDeviceUnits(3));
         // Overpaint Win32 default white inner frame & dropdown button chrome.
         using(var coverPen=new Pen(surface,coverWidth))
-            graphic.DrawRectangle(coverPen,1,1,Width-3,Height-3);
+            graphic.DrawRectangle(coverPen,inset,inset,Math.Max(1,Width-2*inset-1),Math.Max(1,Height-2*inset-1));
         using(var btnBrush=new SolidBrush(Enabled?ScreenBridgeTheme.ButtonSurface:ScreenBridgeTheme.DisabledSurface))
             graphic.FillRectangle(btnBrush,buttonRect);
-        using(var sepPen=new Pen(Enabled?ScreenBridgeTheme.SubtleDivider:ScreenBridgeTheme.DisabledBorder,1f))
-            graphic.DrawLine(sepPen,buttonRect.Left,2,buttonRect.Left,Height-3);
+        using(var sepPen=new Pen(Enabled?ScreenBridgeTheme.SubtleDivider:ScreenBridgeTheme.DisabledBorder,borderWidth))
+            graphic.DrawLine(sepPen,buttonRect.Left,inset+1,buttonRect.Left,Math.Max(inset+1,Height-inset-2));
         // Crisp anti-aliased chevron inside the dropdown button area.
         var saved=graphic.Save();
         graphic.SmoothingMode=SmoothingMode.AntiAlias;
@@ -407,8 +429,9 @@ sealed class DarkComboBox : ComboBox
             graphic.DrawLines(arrowPen,[new PointF(cx-half,cy-half*0.4f),new PointF(cx,cy+half*0.5f),new PointF(cx+half,cy-half*0.4f)]);
         }
         graphic.Restore(saved);
-        using var borderPen=new Pen(borderColor,1f);
-        graphic.DrawRectangle(borderPen,0,0,Width-1,Height-1);
+        using var borderPen=new Pen(borderColor,borderWidth);
+        var bHalf=borderWidth/2f;
+        graphic.DrawRectangle(borderPen,bHalf,bHalf,Math.Max(1f,Width-borderWidth),Math.Max(1f,Height-borderWidth));
     }
 
     protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);_hovered=true;Invalidate();}

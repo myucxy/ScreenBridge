@@ -12,7 +12,16 @@ release-signing.key
 .secrets-DO-NOT-COMMIT/
 __pycache__/
 receiver/wyse-receiver-agent
-assets/
+assets/*
+!assets/windows-setup/
+assets/windows-setup/*
+!assets/windows-setup/capture.zip
+!assets/windows-setup/driver.zip
+!assets/windows-setup/VDD-LICENSE.txt
+!assets/receiver/
+assets/receiver/*
+!assets/receiver/moonlight-output-final
+!assets/receiver/moonlight-output-ldd.txt
 upstream/
 work/
 outputs/

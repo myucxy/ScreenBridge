@@ -161,26 +161,43 @@ jobs:
           dotnet work/ci-tests/ScreenBridge.Tests.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $publishArgs = @(
+          if (-not (Test-Path 'assets/windows-setup/capture.zip') -or -not (Test-Path 'assets/windows-setup/driver.zip')) {
+            throw 'Missing bundled Windows setup payloads (assets/windows-setup/capture.zip and driver.zip).'
+          }
+          $setupAssets = Join-Path $PWD 'assets/windows-setup'
+          # 1. All-in-one portable single-file executable (embeds Sunshine + virtual display driver for standalone use & self-update)
+          $portableArgs = @(
             'publish', 'host/ScreenBridge/ScreenBridge.csproj',
             '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
             '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
             '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None',
+            "-p:WyseSetupAssets=$setupAssets",
             "-p:ScreenBridgePairingHelper=$helper", "-p:Version=$env:VERSION", '-o', 'dist/windows'
           )
-          if (Test-Path 'assets/windows-setup/capture.zip') {
-            $publishArgs += '-p:WyseSetupAssets=assets/windows-setup'
-          }
-          dotnet @publishArgs
+          dotnet @portableArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $portableExe = Join-Path $PWD "dist/windows/ScreenBridge-$env:VERSION-Windows-x64.exe"
           Rename-Item -LiteralPath 'dist/windows/ScreenBridge.exe' -NewName "ScreenBridge-$env:VERSION-Windows-x64.exe"
+
+          # 2. Slim executable + {app}\deps\ (capture.zip + driver.zip) for Setup installer (zero payload duplication)
+          $setupStage = Join-Path $PWD 'work/windows-setup-stage'
+          $setupArgs = @(
+            'publish', 'host/ScreenBridge/ScreenBridge.csproj',
+            '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
+            '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
+            '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None',
+            "-p:ScreenBridgePairingHelper=$helper", "-p:Version=$env:VERSION", '-o', $setupStage
+          )
+          dotnet @setupArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupExe = Join-Path $setupStage 'ScreenBridge.exe'
+
           $iscc = @(
             (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
           ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
           if (-not $iscc) { throw 'Inno Setup ISCC.exe not found on windows-latest runner' }
-          & $iscc "/DAppVersion=$env:VERSION" "/DSourceExe=$portableExe" "/DOutputDir=$(Join-Path $PWD 'dist/windows')" 'host/installer/ScreenBridge.iss'
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceExe=$setupExe" "/DSetupAssetsDir=$setupAssets" "/DOutputDir=$(Join-Path $PWD 'dist/windows')" 'host/installer/ScreenBridge.iss'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifact

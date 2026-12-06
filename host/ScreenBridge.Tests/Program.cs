@@ -877,10 +877,40 @@ try
 }
 finally { swapDir.Delete(recursive:true); }
 
+// Multi-DPI scaling, stroke thickness, working-area clamping, and button measurement tests
+Require(WindowChrome.DpiStroke(96)==1f&&WindowChrome.DpiStroke(120)==1f&&WindowChrome.DpiStroke(144)==1.5f&&WindowChrome.DpiStroke(192)==2f,
+    "DPI stroke progression failed");
+var fhd100=WindowChrome.ComputeClampedLayout(new Rectangle(0,0,1920,1040),new Size(16,39),new Size(660,736),new Size(560,520));
+Require(fhd100.ClientSize==new Size(660,736)&&fhd100.MinimumSize==new Size(560,520),"1080p@100% settings layout should not clamp");
+var fhd150=WindowChrome.ComputeClampedLayout(new Rectangle(0,0,1920,1020),new Size(24,58),new Size(990,1104),new Size(840,780));
+Require(fhd150.ClientSize.Width==990&&fhd150.ClientSize.Height+58<=1020,"1080p@150% settings height must clamp inside working area");
+var laptop125=WindowChrome.ComputeClampedLayout(new Rectangle(0,0,1366,728),new Size(20,49),new Size(1400,800),new Size(950,625));
+Require(laptop125.ClientSize.Width+20<=1366&&laptop125.ClientSize.Height+49<=728&&laptop125.MinimumSize.Width<=1366&&laptop125.MinimumSize.Height<=728,
+    "1366x768@125% main window must clamp both size and minimum size inside working area");
+var uhd200=WindowChrome.ComputeClampedLayout(new Rectangle(0,0,3840,2100),new Size(32,78),new Size(2240,1280),new Size(1520,1000));
+Require(uhd200.ClientSize==new Size(2240,1280)&&uhd200.MinimumSize==new Size(1520,1000),"4K@200% main window should preserve full 2x client size");
+using(var probeBtn=new RoundedButton { Text="Windows display settings", Font=new Font("Segoe UI",10), Padding=new Padding(18,8,18,8) })
+{
+    var measured=TextRenderer.MeasureText(probeBtn.Text,probeBtn.Font,Size.Empty,TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix);
+    var preferred=probeBtn.GetPreferredSize(Size.Empty);
+    Require(preferred.Width>=measured.Width+probeBtn.Padding.Horizontal&&preferred.Height>=measured.Height+probeBtn.Padding.Vertical,
+        "RoundedButton preferred size must not truncate label text");
+}
+Require(SetupPayload.DepsPath("Capture").EndsWith(Path.Combine("deps","capture.zip"),StringComparison.OrdinalIgnoreCase)&&
+    SetupPayload.DepsPath("Driver").EndsWith(Path.Combine("deps","driver.zip"),StringComparison.OrdinalIgnoreCase),
+    "Install-dir deps paths are invalid");
+if(SetupPayload.Bundled)
+{
+    using var cap=SetupPayload.Read("Capture");
+    using var drv=SetupPayload.Read("Driver");
+    Require(cap.Length>0&&drv.Length>0,"Verified bundled archives must be non-empty");
+}
+
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
 Console.WriteLine("Passed: Windows Chinese/English interface switch and saved language reload.");
 Console.WriteLine("Passed: automatic retry backoff, stable recovery, and pause isolation.");
 Console.WriteLine("Passed: release version ordering, channel selection, and atomic self-update swap.");
+Console.WriteLine("Passed: multi-DPI stroke scaling, working-area clamping, and non-truncating button sizing.");
 
 static class DashboardSnapshot
 {

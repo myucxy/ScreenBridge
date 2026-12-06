@@ -8,15 +8,62 @@ namespace ScreenBridge;
 
 sealed class SetupPayload(string settings)
 {
+    internal const string CaptureArchiveHash = "21F8D6AE03FF2893B11F19F11C178EE7BC7C8898FC7D41ABA67AEC7A1480B610";
     internal const string CaptureHash = "5A68108D46AE243B9699CC43A9B02BEABC2AF715D72FC635DAC862FAE7999453";
     const string ProbeHash = "DAA120C46B6EB023F9D4DF535F1DBF9D24CB87DC14271E0177EDBE7F3056FD73";
     internal const string DriverHash = "E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A";
     readonly string _root = Path.Combine(settings,"capture");
     readonly string _binding = Path.Combine(settings,"capture-binding.json");
 
-    public static bool Bundled => typeof(SetupPayload).Assembly.GetManifestResourceInfo("Wyse.Setup.Capture") is not null;
-    internal static Stream Read(string name) => typeof(SetupPayload).Assembly.GetManifestResourceStream("Wyse.Setup."+name) ??
-        throw new InvalidOperationException(Text("这个程序未包含安装组件。", "This copy does not include the setup components."));
+    public static bool Bundled => HasEmbedded("Capture") || (File.Exists(DepsPath("Capture")) && File.Exists(DepsPath("Driver")));
+
+    static bool HasEmbedded(string name) =>
+        typeof(SetupPayload).Assembly.GetManifestResourceInfo("Wyse.Setup." + name) is not null;
+
+    internal static string DepsDirectory()
+    {
+        var baseDir = Path.GetDirectoryName(Environment.ProcessPath);
+        if (string.IsNullOrWhiteSpace(baseDir)) baseDir = AppContext.BaseDirectory;
+        return Path.Combine(baseDir, "deps");
+    }
+
+    internal static string DepsPath(string name) => name switch
+    {
+        "Capture" => Path.Combine(DepsDirectory(), "capture.zip"),
+        "Driver" => Path.Combine(DepsDirectory(), "driver.zip"),
+        _ => throw new ArgumentOutOfRangeException(nameof(name))
+    };
+
+    static string ExpectedArchiveHash(string name) => name switch
+    {
+        "Capture" => CaptureArchiveHash,
+        "Driver" => DriverHash,
+        _ => throw new ArgumentOutOfRangeException(nameof(name))
+    };
+
+    internal static Stream Read(string name)
+    {
+        Stream? source = typeof(SetupPayload).Assembly.GetManifestResourceStream("Wyse.Setup." + name);
+        if (source is null)
+        {
+            var depsFile = DepsPath(name);
+            if (!File.Exists(depsFile))
+                throw new InvalidOperationException(Text("这个程序未包含安装组件。", "This copy does not include the setup components."));
+            source = File.OpenRead(depsFile);
+        }
+        // Buffer into memory and verify whole-archive SHA-256 to eliminate TOCTOU and DLL sideloading.
+        var buffer = new MemoryStream();
+        using (source) source.CopyTo(buffer);
+        buffer.Position = 0;
+        var actual = Convert.ToHexString(SHA256.HashData(buffer));
+        if (!actual.Equals(ExpectedArchiveHash(name), StringComparison.OrdinalIgnoreCase))
+        {
+            buffer.Dispose();
+            throw new InvalidDataException(Text("内置安装组件完整性校验失败。", "The bundled setup archive failed integrity verification."));
+        }
+        buffer.Position = 0;
+        return buffer;
+    }
 
     static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long Length, long Ticks, string Hash)> HashCache = new(StringComparer.OrdinalIgnoreCase);
 
@@ -73,6 +120,19 @@ sealed class SetupPayload(string settings)
             File.Move(temporary,_binding,overwrite:true);
         }
         finally { if(File.Exists(temporary))try{File.Delete(temporary);}catch(IOException){} }
+    }
+
+    public async Task PrepareInstalledEnvironmentAsync()
+    {
+        if(!Bundled)return;
+        if(!OperatingSystem.IsWindowsVersionAtLeast(10,0,19045)||System.Runtime.InteropServices.RuntimeInformation.OSArchitecture!=System.Runtime.InteropServices.Architecture.X64)
+            return;
+        await EnsureCapture();
+        var driverMissing=!WindowsDisplay.HasInstalledDriver();
+        var engine=Path.Combine(_root,"sunshine.exe");
+        var firewallMissing=IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine);
+        if(driverMissing||firewallMissing)
+            await DriverSetup.RequestInstall(engine,driverMissing);
     }
 
     public async Task AllowNetwork(string[]? outputExecutables = null)

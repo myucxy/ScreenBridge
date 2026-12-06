@@ -45,7 +45,7 @@ sealed partial class MainWindow
 
     void BuildDashboard()
     {
-        AutoScaleMode=AutoScaleMode.Dpi;
+        SuspendLayout();
         ClientSize=new Size(1120,640);
         MinimumSize=new Size(760,500);
         StartPosition=FormStartPosition.CenterScreen;
@@ -97,6 +97,7 @@ sealed partial class MainWindow
         _receiverNavigation.HorizontalScroll.Maximum=0;
         _receiverNavigation.HorizontalScroll.Enabled=false;
         _receiverNavigation.HorizontalScroll.Visible=false;
+        _receiverNavigation.HandleCreated+=(_,_)=>WindowChrome.ApplyDarkScrollbars(_receiverNavigation);
         _receiverNavigation.SizeChanged+=(_,_)=>SizeReceiverButtons();
         _receiverNavigation.Layout+=(_,_)=>SizeReceiverButtons();
         var settings=new RoundedButton { Name="OpenSettings", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
@@ -112,6 +113,7 @@ sealed partial class MainWindow
         });
 
         var scroll=new Panel { Dock=DockStyle.Fill, AutoScroll=true, Margin=Padding.Empty };
+        scroll.HandleCreated+=(_,_)=>WindowChrome.ApplyDarkScrollbars(scroll);
         frame.Controls.Add(scroll,1,0);
         var content=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(22,21,22,16), Margin=Padding.Empty };
         content.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -200,7 +202,7 @@ sealed partial class MainWindow
         };
         _outputList.DetailsRequested+=ToggleDisplayDetails;
         displays.Controls.Add(_displayDetails);
-        displays.SizeChanged+=(_,_)=>_displayDetails.MaximumSize=new Size(Math.Max(1,displays.ClientSize.Width-displays.Padding.Horizontal-6),0);
+        displays.SizeChanged+=(_,_)=>_displayDetails.MaximumSize=new Size(Math.Max(1,displays.ClientSize.Width-displays.Padding.Horizontal-_displayDetails.Margin.Horizontal),0);
         displays.Controls.Add(_legacyProfileLabel=new Label { AutoSize=true });
         Bind(_legacyProfileLabel,"串流档位","Streaming profile");
         _profiles.Dock=DockStyle.Top;
@@ -235,14 +237,9 @@ sealed partial class MainWindow
             var control=planActions[index];
             control.Dock=DockStyle.Top;
             control.Margin=new Padding(0,6,0,0);
+            control.MinimumSize=new Size(0,control is Button?38:37);
             plan.Controls.Add(control,0,index+4);
         }
-        void SizePlanActions()
-        {
-            foreach(var control in planActions)control.MinimumSize=new Size(0,ScaleWidth(control is Button?38:37));
-        }
-        DpiChanged+=(_,_)=>{SizePlanActions();SizeReceiverButtons();};
-        SizePlanActions();
         plan.SizeChanged+=(_,_)=>{
             var width=Math.Max(1,plan.ClientSize.Width-plan.Padding.Horizontal);
             foreach(var label in planLabels)label.MaximumSize=new Size(width,0);
@@ -255,9 +252,13 @@ sealed partial class MainWindow
         WireAction(_disconnectAction,"断开","Disconnect",Pause);
 
         _status.AutoSize=true;
-        _status.MaximumSize=new Size(680,0);
         content.Controls.Add(_actionStatus);
         content.Controls.Add(_status);
+        content.SizeChanged+=(_,_)=>{
+            var maxW=Math.Max(1,content.ClientSize.Width-content.Padding.Horizontal);
+            _actionStatus.MaximumSize=new Size(maxW,0);
+            _status.MaximumSize=new Size(maxW,0);
+        };
         BuildSettings();
         void ResponsiveLayout()
         {
@@ -269,35 +270,55 @@ sealed partial class MainWindow
             columns.ColumnCount=narrow?1:2;
             columns.RowCount=narrow?2:1;
             columns.Controls.Add(plan,narrow?0:1,narrow?1:0);
-            displays.Margin=narrow?new Padding(0,0,0,13):new Padding(0,0,15,0);
+            displays.Margin=narrow?new Padding(0,0,0,ScaleWidth(13)):new Padding(0,0,ScaleWidth(15),0);
             columns.ResumeLayout();
         }
         scroll.SizeChanged+=(_,_)=>ResponsiveLayout();
-        ResponsiveLayout();
+        DpiChanged+=(_,_)=>{
+            WindowChrome.Apply(this);
+            WindowChrome.ApplyDarkScrollbars(scroll);
+            WindowChrome.ApplyDarkScrollbars(_receiverNavigation);
+            SizeReceiverButtons();
+            ResponsiveLayout();
+            WindowChrome.ClampToWorkingArea(this,this,new Size(1120,640),new Size(760,500),clampLocation:false);
+        };
+        ResizeEnd+=(_,_)=>WindowChrome.ClampToWorkingArea(this,this,new Size(1120,640),new Size(760,500));
+        Shown+=(_,_)=>{
+            WindowChrome.ClampToWorkingArea(this,this,new Size(1120,640),new Size(760,500));
+            ResponsiveLayout();
+            SizeReceiverButtons();
+        };
         ScreenBridgeTheme.Apply(this,_primaryAction);
-        if(SystemInformation.HighContrast)return;
-        add.Padding=Padding.Empty;
-        _firstReceiverAction.Primary=true;
-        side.BackColor=ScreenBridgeTheme.Sidebar;
-        receiverNavHeader.BackColor=receiverNavTitle.BackColor=Color.Transparent;
-        emptyTitle.BackColor=emptyHint.BackColor=Color.Transparent;
-        emptyHint.ForeColor=ScreenBridgeTheme.Muted;
-        _receiverSummary.ForeColor=ScreenBridgeTheme.Muted;
-        _planState.ForeColor=ScreenBridgeTheme.Accent;
-        _planHint.ForeColor=_emptyDisplays.ForeColor=ScreenBridgeTheme.Muted;
-        brandText.BackColor=brand.BackColor=side.BackColor;
-        _outputList.ColumnHeadersDefaultCellStyle.BackColor=ScreenBridgeTheme.Panel;
-        _outputList.ColumnHeadersDefaultCellStyle.ForeColor=ScreenBridgeTheme.Muted;
-        _outputList.RowTemplate.Height=ScaleWidth(52);
-        _outputList.Columns[2].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
-        _receiverNavigation.BackColor=side.BackColor;
-        foreach(var control in new Control[]{_signIn,_followPower,_planState,_planSummary,_planHint,_receiverTitle,_receiverSummary,receiverMeta,planHeader,planHeader.GetControlFromPosition(0,0)!})
-            control.BackColor=Color.Transparent;
-        _planScreens.ForeColor=ScreenBridgeTheme.TagInk;
-        brandText.Controls[0].BackColor=brandText.Controls[1].BackColor=side.BackColor;
-        displays.GetControlFromPosition(0,0)!.BackColor=Color.Transparent;
-        _emptyDisplays.BackColor=Color.Transparent;
-        _displayDetails.ForeColor=ScreenBridgeTheme.Muted;
+        if(!SystemInformation.HighContrast)
+        {
+            add.Padding=Padding.Empty;
+            _firstReceiverAction.Primary=true;
+            side.BackColor=ScreenBridgeTheme.Sidebar;
+            receiverNavHeader.BackColor=receiverNavTitle.BackColor=Color.Transparent;
+            emptyTitle.BackColor=emptyHint.BackColor=Color.Transparent;
+            emptyHint.ForeColor=ScreenBridgeTheme.Muted;
+            _receiverSummary.ForeColor=ScreenBridgeTheme.Muted;
+            _planState.ForeColor=ScreenBridgeTheme.Accent;
+            _planHint.ForeColor=_emptyDisplays.ForeColor=ScreenBridgeTheme.Muted;
+            brandText.BackColor=brand.BackColor=side.BackColor;
+            _outputList.ColumnHeadersDefaultCellStyle.BackColor=ScreenBridgeTheme.Panel;
+            _outputList.ColumnHeadersDefaultCellStyle.ForeColor=ScreenBridgeTheme.Muted;
+            _outputList.Columns[2].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
+            _receiverNavigation.BackColor=side.BackColor;
+            foreach(var control in new Control[]{_signIn,_followPower,_planState,_planSummary,_planHint,_receiverTitle,_receiverSummary,receiverMeta,planHeader,planHeader.GetControlFromPosition(0,0)!})
+                control.BackColor=Color.Transparent;
+            _planScreens.ForeColor=ScreenBridgeTheme.TagInk;
+            brandText.Controls[0].BackColor=brandText.Controls[1].BackColor=side.BackColor;
+            displays.GetControlFromPosition(0,0)!.BackColor=Color.Transparent;
+            _emptyDisplays.BackColor=Color.Transparent;
+            _displayDetails.ForeColor=ScreenBridgeTheme.Muted;
+        }
+        AutoScaleDimensions=new SizeF(96f,96f);
+        AutoScaleMode=AutoScaleMode.Dpi;
+        ResumeLayout(false);
+        PerformLayout();
+        _outputList.ApplyDpiMetrics();
+        ResponsiveLayout();
     }
 
     int ScaleWidth(int logical)=>LogicalToDeviceUnits(logical);
@@ -326,9 +347,10 @@ sealed partial class MainWindow
 
     void BuildSettings()
     {
-        _settingsWindow=new Form { Name="SettingsWindow", Icon=BrandIcon, Font=Font, AutoScaleMode=AutoScaleMode.Dpi,
-            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(ScaleWidth(660),ScaleWidth(736)), MinimumSize=new Size(ScaleWidth(560),ScaleWidth(520)),
+        _settingsWindow=new Form { Name="SettingsWindow", Icon=BrandIcon, Font=Font,
+            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(660,736), MinimumSize=new Size(560,520),
             ShowInTaskbar=false, MinimizeBox=false, MaximizeBox=false };
+        _settingsWindow.SuspendLayout();
         _settingsWindow.HandleCreated+=(_,_)=>WindowChrome.Apply(_settingsWindow);
         var layout=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(18,14,18,14), ColumnCount=1, RowCount=3 };
         layout.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -338,9 +360,9 @@ sealed partial class MainWindow
         _settingsWindow.Controls.Add(layout);
 
         var menu=Stack(FlowDirection.LeftToRight);
-        var generalTab=new RoundedButton { Name="GeneralSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,ScaleWidth(34)) };
-        var deviceTab=new RoundedButton { Name="DeviceSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,ScaleWidth(34)) };
-        var updateTab=new RoundedButton { Name="UpdateSettingsTab", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(0,ScaleWidth(34)) };
+        var generalTab=new RoundedButton { Name="GeneralSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,34) };
+        var deviceTab=new RoundedButton { Name="DeviceSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,34) };
+        var updateTab=new RoundedButton { Name="UpdateSettingsTab", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(0,34) };
         _updateSettingsTab=updateTab;
         Bind(generalTab,"常规","General");
         Bind(deviceTab,"设备与诊断","Device and diagnostics");
@@ -350,6 +372,7 @@ sealed partial class MainWindow
         layout.Controls.Add(menu,0,0);
 
         var pages=new Panel { Dock=DockStyle.Fill, Margin=Padding.Empty, AutoScroll=true };
+        pages.HandleCreated+=(_,_)=>WindowChrome.ApplyDarkScrollbars(pages);
         layout.Controls.Add(pages,0,1);
 
         var general=new TableLayoutPanel { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
@@ -361,8 +384,8 @@ sealed partial class MainWindow
         Bind(languageDesc,"切换后立即生效，并自动保存在本机设置中。","Changes apply immediately and are saved on this computer.");
         var languages=Stack(FlowDirection.LeftToRight);
         languages.Margin=Padding.Empty;
-        var chinese=new RoundedButton { Name="LanguageChinese", Text="简体中文", AutoSize=true, Margin=new Padding(0,0,10,0), MinimumSize=new Size(ScaleWidth(104),ScaleWidth(36)) };
-        var english=new RoundedButton { Name="LanguageEnglish", Text="English", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(ScaleWidth(104),ScaleWidth(36)) };
+        var chinese=new RoundedButton { Name="LanguageChinese", Text="简体中文", AutoSize=true, Margin=new Padding(0,0,10,0), MinimumSize=new Size(104,36) };
+        var english=new RoundedButton { Name="LanguageEnglish", Text="English", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(104,36) };
         languages.Controls.AddRange([chinese,english]);
         chinese.Click+=(_,_)=>ChangeLanguage("zh-CN");
         english.Click+=(_,_)=>ChangeLanguage("en");
@@ -397,7 +420,7 @@ sealed partial class MainWindow
         var footer=new TableLayoutPanel { AutoSize=true, Dock=DockStyle.Top, ColumnCount=1, Margin=new Padding(0,12,0,0) };
         footer.ColumnStyles.Add(new(SizeType.Percent,100));
         _settingsStatus=new Label { AutoSize=true, Anchor=AnchorStyles.Left, Margin=new Padding(0,0,0,8), Visible=false };
-        var close=new RoundedButton { Name="CloseSettings", AutoSize=true, DialogResult=DialogResult.Cancel, MinimumSize=new Size(ScaleWidth(88),ScaleWidth(36)) };
+        var close=new RoundedButton { Name="CloseSettings", AutoSize=true, DialogResult=DialogResult.Cancel, MinimumSize=new Size(88,36) };
         Bind(close,"完成","Done");
         close.Anchor=AnchorStyles.Right;
         footer.Controls.Add(_settingsStatus,0,0);
@@ -451,6 +474,32 @@ sealed partial class MainWindow
                 fieldLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
         }
         ShowSettingsPage(0);
+        void FitSettingsWindow(Control anchor,bool clampLocation)
+        {
+            WindowChrome.Apply(_settingsWindow);
+            WindowChrome.ApplyDarkScrollbars(pages);
+            WindowChrome.ClampToWorkingArea(_settingsWindow,anchor,new Size(660,736),new Size(560,520),resizeToPreferred:true,clampLocation:clampLocation);
+        }
+        _settingsWindow.DpiChanged+=(_,_)=>FitSettingsWindow(_settingsWindow,clampLocation:false);
+        _settingsWindow.ResizeEnd+=(_,_)=>FitSettingsWindow(_settingsWindow,clampLocation:true);
+        _settingsWindow.Shown+=(_,_)=>FitSettingsWindow(this,clampLocation:true);
+        _settingsWindow.VisibleChanged+=(_,_)=>{
+            if(!_settingsWindow.Visible)return;
+            if(_settingsWindow.WindowState==FormWindowState.Normal&&IsHandleCreated)
+            {
+                var work=Screen.FromControl(this).WorkingArea;
+                var left=Left+(Width-_settingsWindow.Width)/2;
+                var top=Top+(Height-_settingsWindow.Height)/2;
+                _settingsWindow.Location=new Point(
+                    Math.Clamp(left,work.Left,Math.Max(work.Left,work.Right-_settingsWindow.Width)),
+                    Math.Clamp(top,work.Top,Math.Max(work.Top,work.Bottom-_settingsWindow.Height)));
+            }
+            FitSettingsWindow(this,clampLocation:true);
+        };
+        _settingsWindow.AutoScaleDimensions=new SizeF(96f,96f);
+        _settingsWindow.AutoScaleMode=AutoScaleMode.Dpi;
+        _settingsWindow.ResumeLayout(false);
+        _settingsWindow.PerformLayout();
     }
 
     static IEnumerable<Control> Children(Control parent)
@@ -579,7 +628,7 @@ sealed partial class MainWindow
         var modeLabel=new Label { Tag="SettingsFieldLabel", AutoSize=true, Margin=new Padding(0,5,10,0) };
         Bind(modeLabel,"显示方式","Display mode");
         _layoutMode.Name="DisplayMode";
-        _layoutMode.Width=ScaleWidth(220);
+        _layoutMode.Width=220;
         _layoutMode.Margin=Padding.Empty;
         _translate.Add(()=>{
             var previous=Math.Max(0,_layoutMode.SelectedIndex);
@@ -595,7 +644,7 @@ sealed partial class MainWindow
         Bind(_experimental,"显示待验收的 2K / 75 Hz 模式","Show experimental 1440p / 75 Hz modes");
         _experimental.CheckedChanged+=(_,_)=>{UpdateProfiles();if(!_renderingOutputs)ChangePreferences(p=>p with {Experimental=_experimental.Checked});};
         _experimental.Dock=DockStyle.Top;
-        _experimental.MinimumSize=new Size(0,ScaleWidth(34));
+        _experimental.MinimumSize=new Size(0,34);
         _experimental.Margin=new Padding(0,4,0,2);
         displayCard.Controls.Add(_experimental,0,2);
         _receiverSettings.Add(_experimental);
@@ -622,7 +671,7 @@ sealed partial class MainWindow
         _idleTimeout.Margin=new Padding(0,3,10,0);
         var wakeBtn=(RoundedButton)ActionButton("唤醒屏幕","Wake screen",async()=>{await Client.WakeDisplay();await RefreshBox();});
         wakeBtn.Margin=Padding.Empty;
-        wakeBtn.MinimumSize=new Size(0,ScaleWidth(32));
+        wakeBtn.MinimumSize=new Size(0,32);
         powerRow.Controls.AddRange([_idleLabel,_idleTimeout,wakeBtn]);
         _settingsPowerCard.Controls.Add(powerTitle,0,0);
         _settingsPowerCard.Controls.Add(powerHint,0,1);
@@ -648,7 +697,7 @@ sealed partial class MainWindow
             var btn=(RoundedButton)ActionButton(zh,en,action);
             if(name is not null)btn.Name=name;
             btn.Margin=new Padding(0,0,8,6);
-            btn.MinimumSize=new Size(0,ScaleWidth(32));
+            btn.MinimumSize=new Size(0,32);
             return btn;
         }
         actions.Controls.Add(ToolBtn("Windows 显示设置","Windows display settings",()=>OpenPage("ms-settings:display")));
@@ -681,11 +730,11 @@ sealed partial class MainWindow
         var unpair=(RoundedButton)ActionButton("取消配对","Unpair",Unpair);
         unpair.Danger=true;
         unpair.Margin=Padding.Empty;
-        unpair.MinimumSize=new Size(ScaleWidth(96),ScaleWidth(34));
+        unpair.MinimumSize=new Size(96,34);
         unpair.Anchor=AnchorStyles.Right;
         dangerRow.Controls.Add(dangerHint,0,0);
         dangerRow.Controls.Add(unpair,1,0);
-        dangerRow.Layout+=(_,_)=>dangerHint.MaximumSize=new Size(Math.Max(1,dangerRow.ClientSize.Width-unpair.Width-dangerHint.Margin.Horizontal-unpair.Margin.Horizontal-ScaleWidth(4)),0);
+        dangerRow.Layout+=(_,_)=>dangerHint.MaximumSize=new Size(Math.Max(1,dangerRow.ClientSize.Width-unpair.Width-dangerHint.Margin.Horizontal-unpair.Margin.Horizontal-dangerRow.LogicalToDeviceUnits(4)),0);
         toolsCard.Controls.Add(dangerRow,0,3);
         _receiverSettings.Add(unpair);
 
@@ -701,10 +750,11 @@ sealed partial class MainWindow
         var target=Math.Max(1,width-gap);
         var height=ScaleWidth(54);
         var margin=new Padding(0,0,0,ScaleWidth(6));
+        var padding=new Padding(ScaleWidth(12),ScaleWidth(5),ScaleWidth(12),ScaleWidth(5));
         var changed=false;
         foreach(var button in _receiverButtons.Values)
         {
-            if(button.Width!=target||button.Height!=height||button.Margin!=margin){changed=true;break;}
+            if(button.Width!=target||button.Height!=height||button.Margin!=margin||button.Padding!=padding){changed=true;break;}
         }
         if(!changed)return;
         _sizingReceiverButtons=true;
@@ -715,6 +765,7 @@ sealed partial class MainWindow
             {
                 if(button.Width!=target||button.Height!=height)button.Size=new Size(target,height);
                 if(button.Margin!=margin)button.Margin=margin;
+                if(button.Padding!=padding)button.Padding=padding;
             }
         }
         finally
@@ -927,10 +978,11 @@ sealed partial class MainWindow
     Task ShowAddReceiver()
     {
         using var dialog=new Form {
-            Name="PairReceiver", Text=UiLanguage.Text("添加接收端","Add receiver"), Icon=BrandIcon, Font=Font, AutoScaleMode=AutoScaleMode.Dpi,
-            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(469,315),
+            Name="PairReceiver", Text=UiLanguage.Text("添加接收端","Add receiver"), Icon=BrandIcon, Font=_baseFont??Font,
+            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(469,320),
             FormBorderStyle=FormBorderStyle.FixedDialog, MinimizeBox=false, MaximizeBox=false, ShowInTaskbar=false
         };
+        dialog.SuspendLayout();
         dialog.HandleCreated+=(_,_)=>WindowChrome.Apply(dialog);
         var body=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, Padding=new Padding(18) };
         body.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -939,15 +991,31 @@ sealed partial class MainWindow
         var ip=new TextBox { Name="ReceiverIp", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), PlaceholderText="192.168.9.18", AccessibleName=ipLabel.Text };
         var codeLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("6 位一次性连接码","Six-digit pairing code") };
         var pin=new TextBox { Name="ReceiverCode", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), MaxLength=6, AccessibleName=codeLabel.Text };
-        var note=new Label { AutoSize=true, Margin=new Padding(0,2,0,12), MaximumSize=new Size(416,0), Text=UiLanguage.Text("输入接收端等待页上显示的 IP 地址和配对码。","Enter the address and pairing code shown on the receiver’s standby screen.") };
+        var note=new Label { AutoSize=true, Margin=new Padding(0,2,0,12), Text=UiLanguage.Text("输入接收端等待页上显示的 IP 地址和配对码。","Enter the address and pairing code shown on the receiver’s standby screen.") };
         var actions=new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Top, FlowDirection=FlowDirection.RightToLeft, WrapContents=false };
-        var next=new RoundedButton { AutoSize=true, Margin=new Padding(8,0,0,0), MinimumSize=new Size(ScaleWidth(84),ScaleWidth(34)), Text=UiLanguage.Text("配对","Pair") };
-        var cancel=new RoundedButton { AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(ScaleWidth(84),ScaleWidth(34)), Text=UiLanguage.Text("取消","Cancel"), DialogResult=DialogResult.Cancel };
+        var next=new RoundedButton { AutoSize=true, Margin=new Padding(8,0,0,0), MinimumSize=new Size(84,34), Text=UiLanguage.Text("配对","Pair") };
+        var cancel=new RoundedButton { AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(84,34), Text=UiLanguage.Text("取消","Cancel"), DialogResult=DialogResult.Cancel };
         actions.Controls.AddRange([next,cancel]);
         body.Controls.AddRange([ipLabel,ip,codeLabel,pin,note,actions]);
+        body.SizeChanged+=(_,_)=>note.MaximumSize=new Size(Math.Max(1,body.ClientSize.Width-body.Padding.Horizontal),0);
         dialog.AcceptButton=next;
         dialog.CancelButton=cancel;
-        dialog.Shown+=(_,_)=>ip.Focus();
+        void FitPairDialog(Control anchor,bool clampLocation)
+        {
+            WindowChrome.ClampToWorkingArea(dialog,anchor,new Size(469,320),new Size(360,260),resizeToPreferred:true,clampLocation:clampLocation);
+            note.MaximumSize=new Size(Math.Max(1,body.ClientSize.Width-body.Padding.Horizontal),0);
+            var needed=body.GetPreferredSize(new Size(dialog.ClientSize.Width,0)).Height;
+            if(needed>dialog.ClientSize.Height&&dialog.WindowState==FormWindowState.Normal)
+            {
+                var work=Screen.FromControl(anchor).WorkingArea;
+                var chromeH=Math.Max(0,dialog.Height-dialog.ClientSize.Height);
+                var maxClientH=Math.Max(220,(int)Math.Floor(work.Height*0.94)-chromeH);
+                dialog.ClientSize=new Size(dialog.ClientSize.Width,Math.Min(needed,maxClientH));
+            }
+        }
+        dialog.Shown+=(_,_)=>{FitPairDialog(this,clampLocation:true);ip.Focus();};
+        dialog.DpiChanged+=(_,_)=>{WindowChrome.Apply(dialog);FitPairDialog(dialog,clampLocation:false);};
+        dialog.ResizeEnd+=(_,_)=>FitPairDialog(dialog,clampLocation:true);
         string? registered=null;
         next.Click+=async (_,_)=>{
             next.Enabled=false;
@@ -985,6 +1053,10 @@ sealed partial class MainWindow
             ipLabel.ForeColor=codeLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
             note.ForeColor=ScreenBridgeTheme.Muted;
         }
+        dialog.AutoScaleDimensions=new SizeF(96f,96f);
+        dialog.AutoScaleMode=AutoScaleMode.Dpi;
+        dialog.ResumeLayout(false);
+        dialog.PerformLayout();
         if(dialog.ShowDialog(this)!=DialogResult.OK||registered is null)return Task.CompletedTask;
         return OpenReceiver(registered);
     }
