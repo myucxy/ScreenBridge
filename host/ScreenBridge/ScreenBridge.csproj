@@ -11,7 +11,7 @@
     <ApplicationIcon>ScreenBridge.ico</ApplicationIcon>
     <Product>ScreenBridge</Product>
     <Description>ScreenBridge LAN Display</Description>
-    <Version>0.2.11</Version>
+    <Version>0.2.12</Version>
   </PropertyGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="ScreenBridge.Tests" />

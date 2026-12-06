@@ -1,0 +1,170 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"wyse-receiver/internal/controlcore"
+)
+
+func TestAndroidPlaybackLifecycle(t *testing.T) {
+	now := time.Now()
+	bridge := &androidPlayback{dir: t.TempDir()}
+	mode := Mode{Width: 1280, Height: 720, Rate: 60}
+	display := Display{Connector: "primary", Active: true, Primary: true, Current: mode, Modes: []Mode{mode}}
+	owner := strings.Repeat("a", 64)
+	a := Agent{controlOnly: true, androidPlayback: bridge, lease: controlcore.Lease{Owner: owner, Peer: "192.168.1.25"},
+		status: Status{Displays: []Display{display}}}
+	if a.supportsOutputSessions() {
+		t.Fatal("unready Android player advertised playback")
+	}
+	if err := os.WriteFile(bridge.path("ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !a.supportsOutputSessions() {
+		t.Fatal("ready Android player should advertise playback for the supported mode")
+	}
+	in := outputRequest{Connector: "primary", VideoPort: managedVideoPort, Profile: Profile{Width: 1280, Height: 720, FPS: 60, Bitrate: 12000}}
+	writeReport := func(id, state string) {
+		t.Helper()
+		payload, err := json.Marshal(androidPlaybackReport{ID: id, State: state})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = atomicWrite(bridge.path("report"), payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.startOutputLocked(in, display, "8421"); err != nil {
+		t.Fatal(err)
+	}
+	pairID := bridge.request.ID
+	if bridge.request.Host != a.lease.Peer || bridge.request.Peer != owner || a.outputs[in.Connector].State != "video_pairing" {
+		t.Fatalf("pairing is not bound to the current lease: %+v", bridge.request)
+	}
+	writeReport(pairID, "paired")
+	a.refreshAndroidPlaybackLocked(now)
+	if bridge.request.ID != "" || a.outputs[in.Connector].State != "waiting_host" {
+		t.Fatal("Android pairing did not return to waiting")
+	}
+	for report, code := range map[string]string{
+		"pair_transport_failed": "VIDEO_PAIR_TRANSPORT_FAILED",
+		"pair_rejected":         "VIDEO_PAIR_REJECTED",
+		"pair_storage_failed":   "VIDEO_PAIR_STORAGE_FAILED",
+	} {
+		if err := a.startOutputLocked(in, display, "8421"); err != nil {
+			t.Fatal(err)
+		}
+		writeReport(bridge.request.ID, report)
+		a.refreshAndroidPlaybackLocked(now)
+		if bridge.request.ID != "" || a.outputs[in.Connector].LastError != code {
+			t.Fatalf("pair failure %s did not retain its diagnosis", report)
+		}
+	}
+	for report, code := range map[string]string{
+		"desktop_unavailable":   "VIDEO_DESKTOP_UNAVAILABLE",
+		"desktop_launch_failed": "VIDEO_DESKTOP_LAUNCH_FAILED",
+		"decoder_failed":        "VIDEO_DECODER_FAILED",
+		"stream_rtsp_failed":    "VIDEO_RTSP_FAILED",
+		"stream_video_failed":   "VIDEO_STREAM_SETUP_FAILED",
+		"stream_no_video":       "VIDEO_NO_TRAFFIC",
+		"stream_no_frame":       "VIDEO_NO_FRAME",
+		"stream_terminated":     "VIDEO_STREAM_TERMINATED",
+	} {
+		if err := a.startOutputLocked(in, display, ""); err != nil {
+			t.Fatal(err)
+		}
+		writeReport(bridge.request.ID, report)
+		a.refreshAndroidPlaybackLocked(now)
+		if bridge.request.ID != "" || a.outputs[in.Connector].LastError != code {
+			t.Fatalf("playback failure %s did not retain its diagnosis", report)
+		}
+	}
+	if err := a.startOutputLocked(in, display, ""); err != nil {
+		t.Fatal(err)
+	}
+	writeReport(pairID, "first_frame")
+	a.refreshAndroidPlaybackLocked(now)
+	if a.outputs[in.Connector].State != "starting" {
+		t.Fatal("stale frame callback changed the active request")
+	}
+	writeReport(bridge.request.ID, "first_frame")
+	a.refreshAndroidPlaybackLocked(now)
+	if a.outputs[in.Connector].State != "streaming" {
+		t.Fatal("first-frame acknowledgement did not promote the matching request")
+	}
+	a.refreshAndroidPlaybackLocked(now.Add(androidHeartbeat + time.Second))
+	if _, err := os.Stat(bridge.path("request")); !os.IsNotExist(err) || a.outputs[in.Connector].LastError != "PLAYER_EXIT" {
+		t.Fatal("missing heartbeat did not clear the session")
+	}
+}
+
+func TestAndroidHostPresenceBeforePlayback(t *testing.T) {
+	const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	bridge := &androidPlayback{dir: t.TempDir()}
+	mode := Mode{Width: 1080, Height: 1920, Rate: 60.0000038}
+	display := Display{Connector: "primary", Active: true, Primary: true, Current: mode, Modes: []Mode{mode}}
+	a := &Agent{controlOnly: true, stateDir: t.TempDir(), androidPlayback: bridge,
+		platformDisplays: func() []Display { return []Display{display} },
+		saved:            Saved{Paired: map[string]bool{digest(token): true, digest(other): true}}}
+	a.updateDisplaysLocked([]Display{display})
+	if err := os.WriteFile(bridge.path("ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	presence := map[string]string{"state": "online"}
+	const path = "/v1/host/presence"
+	modernPresence := func(token, lease string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(presence)
+		r := httptest.NewRequest(http.MethodPut, path, bytes.NewReader(body))
+		r.Header.Set(clientProtocolHeader, "3")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		if lease != "" {
+			r.Header.Set(leaseHeader, lease)
+		}
+		w := httptest.NewRecorder()
+		a.handle(w, r)
+		return w
+	}
+	if response := leaseCall(a, http.MethodPut, path, "", "", presence); response.Code != 401 {
+		t.Fatalf("unauthenticated presence returned %d: %s", response.Code, response.Body)
+	}
+	if response := modernPresence(token, ""); response.Code != 409 {
+		t.Fatalf("presence without a lease returned %d: %s", response.Code, response.Body)
+	}
+	if response := leaseCall(a, http.MethodPut, path, token, "", presence); response.Code != 409 || a.lease.Owner != "" {
+		t.Fatalf("presence without protocol header incorrectly acquired a lease: %d %s", response.Code, response.Body)
+	}
+	if response := leaseCall(a, http.MethodPost, "/v3/lease/acquire", token, "", nil); response.Code != 200 {
+		t.Fatal(response.Body.String())
+	}
+	lease := a.lease.ID
+	if response := leaseCall(a, http.MethodPut, path, other, lease, presence); response.Code != 409 {
+		t.Fatalf("competing host presence returned %d: %s", response.Code, response.Body)
+	}
+	if response := modernPresence(token, lease); response.Code != 200 {
+		t.Fatalf("receiver rejected the sender's mandatory presence request: %d %s", response.Code, response.Body)
+	}
+	request := outputRequest{Connector: display.Connector, Generation: a.status.Generation,
+		VideoPort: managedVideoPort, Profile: Profile{Width: 1080, Height: 1920, FPS: 60, Bitrate: 20000}}
+	if response := leaseCall(a, http.MethodPost, "/v2/output/pair", token, lease, request); response.Code != 202 {
+		t.Fatalf("video pairing after presence failed: %d %s", response.Code, response.Body)
+	}
+	if bridge.request.PIN == "" || a.outputs[display.Connector].State != "video_pairing" {
+		t.Fatal("presence did not lead to an Android video-pairing request")
+	}
+	if response := leaseCall(a, http.MethodPost, "/v2/output/stop", token, lease, map[string]string{"connector": display.Connector}); response.Code != 200 {
+		t.Fatal(response.Body.String())
+	}
+	if response := leaseCall(a, http.MethodPost, "/v3/lease/release", token, lease, nil); response.Code != 200 || a.lease.Owner != "" || bridge.request.ID != "" {
+		t.Fatal("failed to release Android playback")
+	}
+}

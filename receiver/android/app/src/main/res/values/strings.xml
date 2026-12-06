@@ -1,0 +1,30 @@
+<resources>
+    <string name="app_name">ScreenBridge Receiver</string>
+    <string name="brand">ScreenBridge</string>
+    <string name="receiver">LAN display receiver</string>
+    <string name="pairing">Pair this receiver</string>
+    <string name="waiting">Ready for Windows</string>
+    <string name="busy">Receiver in use</string>
+    <string name="starting">Starting receiver</string>
+    <string name="offline">Receiver service unavailable</string>
+    <string name="pair_hint">On the Windows sender, add this IP address and enter the six-digit code.</string>
+    <string name="network_waiting">Waiting for network</string>
+    <string name="addresses">Receiver IP</string>
+    <string name="pairing_code">Six-digit pairing code</string>
+    <string name="display_mode">Current display</string>
+    <string name="orientation_title">Screen orientation</string>
+    <string name="orientation_button">Orientation · %1$s</string>
+    <string name="orientation_landscape">Landscape</string>
+    <string name="orientation_portrait">Portrait</string>
+    <string name="orientation_system_landscape">This display remains in landscape.</string>
+    <string name="orientation_system_portrait">This display remains in portrait.</string>
+    <string name="mode_waiting">Detecting display</string>
+    <string name="mode_format" translatable="false">%1$d × %2$d · %3$s Hz</string>
+    <string name="preview">Control preview · Playback in development</string>
+    <string name="playback_preview">H.264 playback preview</string>
+    <string name="connecting">Connecting to Windows…</string>
+    <string name="switch_language">简体中文</string>
+    <string name="exit">Exit</string>
+    <string name="exit_title">Exit the receiver?</string>
+    <string name="cancel">Cancel</string>
+</resources>

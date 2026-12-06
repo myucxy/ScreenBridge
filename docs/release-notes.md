@@ -6,36 +6,34 @@
 
 ### 本版变更与验证范围
 
-- **修复 Win64 接收端 `59 Hz`（实际 `59.94 Hz`）屏幕被误拒或标记不可用的问题**：
-  - Windows `EnumDisplaySettingsW` 常将 `59.94 Hz` 显示器截断上报为整数 `59 Hz`。本版在发送端（`DisplayLayoutPlan.ExactProfile`、`Profiles.Supports` 与旧 720p 兼容回退）将 `59 Hz` 自动归一化匹配 `60 fps` 档位（与本机 MttVDD `60 Hz` 虚拟屏对齐），并在接收端 `acceptsOutputProfile` 同步放行 `59 Hz` 接收 `60 fps` 串流，消除 `422 MODE_UNSUPPORTED` 拒播与不可用误判。
-- **对齐 Win64 接收端 4K（`3840 × 2160`）预览上限提示**：
-  - 更新 Windows 发送端 `PlaybackExplanation` 的分辨率上限推断与中英文提示，由旧版 `2560 × 1440` 同步至 **`3840 × 2160`**，与接收端 `platformPlaybackBlockers` 完全一致。
-- **包含 `v0.2.10` 全部修复**：支持 `8 / 16 / 32 / 64` 像素编解码块对齐的首帧解码识别（彻底解决 `1366 × 768` 等分辨率误报 `FIRST_FRAME_TIMEOUT`），以及删除接收端全量清理与同 IP 重装一键重新配对。
-- **验证范围**：通过全套 Go 单元测试（含 `3840×2160 @ 59 Hz → 60 fps / 80 Mbps`、`60 Hz` 拒绝 `59 fps`、`platformPlaybackBlockers` 4K 边界测试）、Windows 发送端与接收端全量单元测试（0 警告 0 错误）及 `agy` 独立审查。
+- **Android 接收端首次随正式版发布。** 支持 Android 9 及以上的 ARM64 设备、局域网六位码配对、单屏 H.264 播放预览和中英文等待页。
+- **横竖屏可锁定。** 在等待页「当前显示器」下方选择横屏或竖屏，重启后会保留选择。部分大屏、电视或多窗口环境由系统决定实际方向，接收端会报告真实尺寸。
+- **播放验证。** 此前已在 Android 手机验证 `1920 × 1080 @ 60 Hz` 横屏首帧和串流状态。方向选择、锁定和重新打开后恢复已通过模拟器验证。竖屏实机播放和触控回传待验收。
+- **首次从调试预览切换到正式包。** `preview1` 至 `preview6` 需要先卸载旧包，再安装本版并重新配对。后续正式版使用相同发行签名，可覆盖升级。
 
 ### 下载
 
 - **Windows 发送端安装版（推荐）** `ScreenBridge-@VERSION@-Setup-x64.exe`：内置 `{app}\deps\`（Sunshine + 签名版 MttVDD 虚拟显示驱动），首次安装自动部署驱动、采集服务与局域网防火墙，支持自定义路径、快捷方式与开机自启。
 - **Windows 绿色发送端** `ScreenBridge-@VERSION@-Windows-x64.exe`：单文件离线一体包，内置 .NET 运行时、Sunshine 与虚拟显示驱动（亦用于应用内一键自更新）。
 - **Win64 绿色接收端预览** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，默认支持最高 3840 × 2160 偶数分辨率与 24–75 Hz（含 Windows 59 Hz）单活动主屏预览播放。
+- **Android ARM64 接收端** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`，需要 Android 9 或以上版本，内置 Moonlight Android v12.2。
 - **Debian 13 amd64 接收端** `@DEBIAN_ASSET@`：包含接收服务、等待页、更新组件、独立逐屏串流所用的修补版 Moonlight，以及 AirPlay / 安卓 DLNA 多屏空闲优先投屏支持。
 
 ## English
 
 ### Changes and verification scope
 
-- **Fixed Win64 receiver `59 Hz` (truncated `59.94 Hz`) displays failing with `MODE_UNSUPPORTED` or unavailable status**:
-  - Windows `EnumDisplaySettingsW` frequently truncates `59.94 Hz` displays to integer `59 Hz`. Normalized `59 Hz` to `60 fps` in `DisplayLayoutPlan.ExactProfile`, aligned `Profiles.Supports` and the 720p fallback, and updated receiver `acceptsOutputProfile` to accept `60 fps` on `59 Hz` displays so MttVDD `60 Hz` virtual displays match cleanly.
-- **Aligned Win64 receiver 4K (`3840 × 2160`) preview limit messaging**:
-  - Updated `PlaybackExplanation` in the Windows sender from the stale `2560 × 1440` ceiling to **`3840 × 2160`**, matching receiver `platformPlaybackBlockers`.
-- **Includes all `v0.2.10` fixes**: Codec block-aligned (`8/16/32/64 px`) first-frame matching (fixing false `FIRST_FRAME_TIMEOUT` on `1366 × 768` etc.), full receiver deletion cleanup, and same-IP reinstall detection with one-click Re-pair.
-- **Verification scope**: Passed all Go unit tests (including `3840×2160 @ 59 Hz → 60 fps / 80 Mbps`, `60 Hz` rejecting `59 fps`, and 4K preview blocker boundaries), Windows host & receiver test suites (0 warnings / 0 errors), and independent `agy` review.
+- **First Android receiver in the stable release.** Supports ARM64 devices on Android 9 or later, six-digit LAN pairing, a single-display H.264 playback preview, and a Chinese and English standby screen.
+- **Lock landscape or portrait.** Choose the orientation under Current display. The selection is restored on launch. Some large displays, TVs, and multi-window environments keep the system orientation. The receiver reports the actual dimensions.
+- **Playback verification.** A physical Android phone previously confirmed the first frame and streaming status at the `1920 × 1080 @ 60 Hz` landscape profile. An emulator verified selecting and locking the orientation and restoring it on launch. Physical portrait playback and remote touch input are pending.
+- **Moving from a debug preview to the stable APK.** Uninstall `preview1` through `preview6`, install this release, and pair again. Subsequent stable APKs use the same release signer and can be installed as updates.
 
 ### Downloads
 
 - **Windows sender installer (recommended)** `ScreenBridge-@VERSION@-Setup-x64.exe`: Bundles `{app}\deps\` (Sunshine + signed MttVDD virtual display driver), automatically prepares the driver, capture service, and LAN firewall on first install, and supports custom install directory, shortcuts, and sign-in autostart.
 - **Portable Windows sender** `ScreenBridge-@VERSION@-Windows-x64.exe`: Self-contained all-in-one executable bundling .NET runtime, Sunshine, and virtual display driver (also used by in-app self-update).
 - **Portable Win64 receiver preview** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 and supports single active primary monitor preview playback up to 3840 × 2160 (even dimensions, 24–75 Hz including Windows 59 Hz).
+- **Android ARM64 receiver** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` requires Android 9 or later and includes Moonlight Android v12.2.
 - **Debian 13 amd64 receiver** `@DEBIAN_ASSET@`: Includes the receiver service, standby screen, updater, patched Moonlight player for independent per-display streaming, and AirPlay / Android DLNA idle-first casting support.
 
 ## 校验与上游源码 · Verification and upstream source
@@ -49,3 +47,4 @@ go -C receiver run ./cmd/screenbridge-sign verify -in ../SHA256SUMS.txt -sig ../
 ```
 
 - [Moonlight Qt 6.2.0 上游发布 · Upstream release](https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0) · [对应源码 · Corresponding source](https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0) · [GPL-3.0](https://github.com/moonlight-stream/moonlight-qt/blob/v6.2.0/LICENSE)
+- [Android 对应源码与构建说明 · Android source and build instructions](https://github.com/myucxy/ScreenBridge/tree/@TAG@/receiver/android) · [Moonlight Android 固定源码 · Pinned Moonlight Android source](https://github.com/moonlight-stream/moonlight-android/tree/b48494cb96bff23d8886c4775cc4f39a1075495d) · [GPL-3.0](https://github.com/moonlight-stream/moonlight-android/blob/b48494cb96bff23d8886c4775cc4f39a1075495d/LICENSE.txt) · [Android 发行证书指纹 · Android signer fingerprint](https://github.com/myucxy/ScreenBridge/blob/@TAG@/receiver/android/release-signer.sha256)

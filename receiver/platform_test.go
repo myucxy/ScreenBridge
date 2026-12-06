@@ -23,6 +23,9 @@ func TestControlOnlyDeclinesPlaybackAndUpdate(t *testing.T) {
 			t.Fatalf("%s reported %d: %s", path, response.Code, response.Body)
 		}
 	}
+	if response := leaseCall(a, "PUT", "/v1/host/presence", token, "", map[string]string{"state": "online"}); response.Code != 501 {
+		t.Fatalf("pair-only preview unexpectedly accepted presence: %d %s", response.Code, response.Body)
+	}
 	if result := leaseCall(a, "GET", "/v1/status", token, "", nil); result.Code != 200 {
 		t.Fatalf("status unavailable: %s", result.Body)
 	}
@@ -62,6 +65,18 @@ func TestPlaybackPreviewRequiresSinglePrimaryOutput(t *testing.T) {
 	a.status.Displays[0].Current = Mode{Width: 1920, Height: 1080, Rate: 60}
 	if status := a.snapshotLocked(); status.PlaybackSupported == nil || !*status.PlaybackSupported || len(status.PlaybackBlockers) != 0 {
 		t.Fatalf("status did not reflect a newly eligible display: %+v", status)
+	}
+}
+
+func TestPortablePlayerAcceptsHostPresence(t *testing.T) {
+	token := strings.Repeat("a", 64)
+	a := &Agent{controlOnly: true, platformPlayer: filepath.Join(t.TempDir(), "Moonlight.exe"),
+		stateDir: t.TempDir(), saved: Saved{Paired: map[string]bool{digest(token): true}}}
+	if response := leaseCall(a, "POST", "/v3/lease/acquire", token, "", nil); response.Code != 200 {
+		t.Fatal(response.Body.String())
+	}
+	if response := leaseCall(a, "PUT", "/v1/host/presence", token, a.lease.ID, map[string]string{"state": "online"}); response.Code != 200 {
+		t.Fatalf("portable player rejected presence: %d %s", response.Code, response.Body)
 	}
 }
 

@@ -130,6 +130,7 @@ type Agent struct {
 	controlOnly                    bool
 	platformDisplays               func() []Display
 	platformPlaybackBlocker        string
+	androidPlayback                *androidPlayback
 	platformPlayer                 string
 	platformWindowMode             string
 	proc                           *exec.Cmd
@@ -384,7 +385,7 @@ func (a *Agent) snapshotLocked() Status {
 		s.PlaybackSupported = &playback
 	}
 	if s.Layout == "outputs" {
-		for _, state := range []string{"rendering_unverified", "starting", "video_pairing"} {
+		for _, state := range []string{"streaming", "rendering_unverified", "starting", "video_pairing"} {
 			if slices.ContainsFunc(s.Outputs, func(output outputStatus) bool { return output.State == state }) {
 				s.State = state
 				break
@@ -831,6 +832,7 @@ func (a *Agent) refresh() {
 	}
 	a.updatePowerLocked()
 	a.expireLeaseLocked(time.Now())
+	a.refreshAndroidPlaybackLocked(time.Now())
 	if a.pairing.Expired(time.Now()) {
 		a.rotatePINLocked()
 	}
@@ -948,7 +950,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
-		!(a.platformPlayer != "" && (route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop")) {
+		!((a.platformPlayer != "" || a.androidPlayback != nil) &&
+			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop")) {
 		a.mu.Lock()
 		authorized := a.auth(r)
 		a.mu.Unlock()

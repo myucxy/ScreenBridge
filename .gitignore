@@ -26,3 +26,12 @@ upstream/
 work/
 outputs/
 docs/migration-manifest.json
+receiver/android/.gradle/
+receiver/android/**/build/
+receiver/android/local.properties
+*.apk
+*.jks
+*.p12
+*.pfx
+*.keystore
+*.dpapi

@@ -1,0 +1,38 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+)
+
+func configurePlatform(a *Agent) error {
+	state := os.Getenv("SCREENBRIDGE_RECEIVER_STATE")
+	if !filepath.IsAbs(state) {
+		return errors.New("Android receiver requires an absolute app-private state path")
+	}
+	a.stateDir, a.dataDir = state, state
+	a.controlOnly = true
+	a.platformPlaybackBlocker = "PREVIEW_ANDROID_CONTROL_ONLY"
+	if os.Getenv("SCREENBRIDGE_ANDROID_PLAYBACK") == "1" {
+		a.androidPlayback = &androidPlayback{dir: filepath.Join(state, "playback")}
+		if err := a.androidPlayback.reset(); err != nil {
+			return err
+		}
+	}
+	a.platformDisplays = func() []Display { return androidDisplay(filepath.Join(state, "display.json")) }
+	return nil
+}
+
+func androidDisplay(path string) []Display {
+	data, err := os.ReadFile(path)
+	if err != nil || len(data) > 512 {
+		return nil
+	}
+	var mode Mode
+	if json.Unmarshal(data, &mode) != nil || mode.Width < 1 || mode.Width > 16384 || mode.Height < 1 || mode.Height > 16384 || mode.Rate < 1 || mode.Rate > 360 {
+		return nil
+	}
+	return []Display{{Connector: "primary", Current: mode, Modes: []Mode{mode}, Active: true, Primary: true, Number: 1}}
+}

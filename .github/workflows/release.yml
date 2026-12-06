@@ -257,7 +257,7 @@ jobs:
 
   publish-release:
     name: Push Tag & Publish GitHub Release
-    needs: [resolve-and-tag, build-receiver, build-windows, build-windows-receiver]
+    needs: [resolve-and-tag, build-receiver, build-windows, build-windows-receiver, build-android-receiver]
     if: needs.resolve-and-tag.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -291,10 +291,12 @@ jobs:
             shopt -s nullglob
             debs=(wyse-3040-receiver_*_amd64.deb)
             exes=(*.exe)
-            [[ "${#debs[@]}" == 1 && "${#exes[@]}" == 3 ]]
+            apks=(*.apk)
+            [[ "${#debs[@]}" == 1 && "${#exes[@]}" == 3 && "${#apks[@]}" == 1 ]]
             echo "# min_capture_version: 2026.914.233613" > SHA256SUMS.txt
             sha256sum -- "ScreenBridge-${VERSION}-Setup-x64.exe" "ScreenBridge-${VERSION}-Windows-x64.exe" \
-              "ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe" "${debs[0]}" >> SHA256SUMS.txt
+              "ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe" \
+              "ScreenBridge-Receiver-${VERSION}-Android-arm64.apk" "${debs[0]}" >> SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
           if [[ -n "${SCREENBRIDGE_SIGNING_KEY}" ]]; then
@@ -355,9 +357,88 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
           ASSETS=("dist/ScreenBridge-${VERSION}-Setup-x64.exe" "dist/ScreenBridge-${VERSION}-Windows-x64.exe"
-            "dist/ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe" "${debs[0]}"
+            "dist/ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe"
+            "dist/ScreenBridge-Receiver-${VERSION}-Android-arm64.apk" "${debs[0]}"
             dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig)
           gh release create "${TAG}" "${ASSETS[@]}" \
             --title "ScreenBridge ${TAG}" \
             --notes-file "$NOTES_FILE" \
+            --verify-tag \
             ${PRERELEASE_FLAG}
+
+  build-android-receiver:
+    name: Build & sign Android Receiver (ARM64)
+    needs: resolve-and-tag
+    if: needs.resolve-and-tag.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.14.3'
+      - name: Prepare pinned Android and Moonlight build inputs
+        run: |
+          set -euo pipefail
+          (yes || true) | sdkmanager 'platforms;android-36' 'build-tools;35.0.0' 'ndk;28.2.13676358'
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          git clone --branch v12.2 --depth 1 --recurse-submodules --shallow-submodules \
+            https://github.com/moonlight-stream/moonlight-android.git "$RUNNER_TEMP/moonlight-android"
+          [[ "$(git -C "$RUNNER_TEMP/moonlight-android" rev-parse HEAD)" == b48494cb96bff23d8886c4775cc4f39a1075495d ]]
+          if git -C "$RUNNER_TEMP/moonlight-android" submodule status --recursive | grep -Eq '^[+U-]'; then
+            echo 'Moonlight submodule revision mismatch' >&2
+            exit 1
+          fi
+      - name: Build unsigned receiver and run lint
+        env:
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
+        run: |
+          set -euo pipefail
+          gradle -p receiver/android --no-daemon -PscreenBridgeVersion="$VERSION" \
+            -PmoonlightSource="$RUNNER_TEMP/moonlight-android" :app:assembleRelease :app:lintRelease
+      - name: Sign and verify the Android receiver
+        env:
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
+          SCREENBRIDGE_ANDROID_KEYSTORE: ${{ secrets.SCREENBRIDGE_ANDROID_KEYSTORE }}
+          SCREENBRIDGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.SCREENBRIDGE_ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SCREENBRIDGE_ANDROID_KEYSTORE" && -n "$SCREENBRIDGE_ANDROID_KEYSTORE_PASSWORD" ]] || {
+            echo 'The dedicated Android release signing secrets are required' >&2
+            exit 1
+          }
+          umask 077
+          key_store="$(mktemp "$RUNNER_TEMP/screenbridge-android.XXXXXX")"
+          trap 'rm -f -- "$key_store"' EXIT
+          printf '%s' "$SCREENBRIDGE_ANDROID_KEYSTORE" | tr -d '[:space:]' | base64 --decode > "$key_store"
+          unset SCREENBRIDGE_ANDROID_KEYSTORE
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          mkdir -p dist/android
+          apk="dist/android/ScreenBridge-Receiver-${VERSION}-Android-arm64.apk"
+          "$tools/apksigner" sign --ks "$key_store" --ks-type PKCS12 --ks-key-alias screenbridge \
+            --ks-pass env:SCREENBRIDGE_ANDROID_KEYSTORE_PASSWORD --out "$apk" \
+            receiver/android/app/build/outputs/apk/release/app-release-unsigned.apk
+          unset SCREENBRIDGE_ANDROID_KEYSTORE_PASSWORD
+          verification="$("$tools/apksigner" verify --min-sdk-version 28 --print-certs "$apk")"
+          signer="$(awk -F ': ' '/^Signer #[0-9]+ certificate SHA-256 digest: / {print $2}' <<< "$verification")"
+          expected_signer="$(tr -d '[:space:]' < receiver/android/release-signer.sha256 | tr '[:upper:]' '[:lower:]')"
+          [[ "$signer" == "$expected_signer" ]]
+          echo "Verified Android signer SHA-256: $signer"
+          info="$("$tools/aapt2" dump badging "$apk")"
+          grep -F "versionName='$VERSION'" <<< "$info"
+          grep -Fx "native-code: 'arm64-v8a'" <<< "$info"
+          git diff --exit-code
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-receiver-apk
+          path: dist/android/*.apk
+          if-no-files-found: error

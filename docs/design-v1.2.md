@@ -770,3 +770,19 @@ Android 首次视频配对使用平台原生 RSA 密钥生成器，仍生成 204
 `0.1.0-preview5` 在连接前从固定视频证书的 Sunshine HTTPS 应用列表解析 `Desktop` 的真实非零应用 ID，并把完整应用对象交给 Moonlight 的 `StreamConfiguration`。此前名称参数的上游内部查找没有更新启动时读取的配置，发送默认 ID 0 时 Sunshine 在 `CLIENT CONNECTED` 后立即记录 `Process terminated`。找不到有效应用时返回 `VIDEO_DESKTOP_UNAVAILABLE`，避免启动未关联的串流会话。
 
 验收分别记录 Go 控制协议、模拟器解码与 Surface、真实 Sunshine 串流和 Android 9 ARM64 实机硬解。对外分发同时提供固定上游提交、ScreenBridge 对应源码、构建说明及 GPL 许可。 [构建与来源](../receiver/android/README.md)
+
+### 20.12 Android 屏幕方向锁定
+
+Android 等待页的「当前显示器」卡片可选择横屏或竖屏。首次锁定打开时的实际方向，之后在应用内保存选择，重启时恢复。方向锁仅作用于接收端 Activity，使用固定方向请求，设备传感器变化不会作为应用切换方向的依据。接收端被租用或正在播放时关闭方向选项。主动换向需先断开现有连接，Windows 根据新方向的实际像素重新建立扩展屏。
+
+启动或切换时等待系统应用方向后再提供播放器能力，短时等待后以系统实际读数为准。对 Android 16 申请适用的全屏方向兼容属性。大屏、自由窗口及厂商策略若忽略请求，仍按实际尺寸上报。后续版本面向 API 37 或以上时重新验证平台行为。
+
+### 20.13 Android 原生触控扩展屏
+
+按原生触摸屏体验验收 Android 反控。首批目标是点按、长按、拖动和 Windows 应用自身支持的多点手势。Windows 接收 Android 触点序列后，通过原生触控注入而非仅模拟鼠标，让支持触摸的应用接收多指、拖动和缩放事件。Windows 应用对触摸手势的支持仍由该应用决定。
+
+Windows 首次需按手机和权限类别授权。Windows 主动在现有固定公钥的 TLS 控制通道内接收输入，将触点限制到当前有独占租约、已呈现视频且已验证的虚拟副屏。按实际视频区域归一化坐标，去除黑边并换算为 Windows 虚拟桌面的物理像素。退出侧滑、系统返回、焦点丢失、方向变化、断开和主机锁屏须释放触点，后续触摸从新序列开始。受管 Sunshine 继续关闭通用键鼠输入。该功能需要 Windows 主控端和 Android 接收端协同升级，并按横竖屏、多指、缩放、失焦和不同 DPI 组合验收。
+
+### 20.14 Android 跟随 GitHub 正式发布
+
+从 `v0.2.12` 起，GitHub Actions 使用相同发行版本构建 Android 9+ ARM64 接收端，固定 Moonlight Android 及子模块版本。发布作业要求 Android APK 构建、Lint、APK 签名与发行证书核对成功，再把它纳入 Ed25519 签名的校验清单。Android APK 使用独立发行签名，`preview1` 至 `preview6` 的调试签名安装需一次性迁移到正式签名；正式 APK 后续保持同签名升级。触控回传继续按 20.13 的范围单独验收，当前发行 APK 提供视频播放预览与方向锁定。

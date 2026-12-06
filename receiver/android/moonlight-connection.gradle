@@ -1,0 +1,65 @@
+// Adapt the pinned upstream start method to run on ScreenBridge's serial player thread.
+// It retains upstream's HTTP negotiation, client pinning, and native semaphore.
+def code = source.getText('UTF-8')
+def replaceOnce = { String before, String after ->
+    if (code.indexOf(before) < 0 || code.indexOf(before) != code.lastIndexOf(before)) {
+        throw new IllegalStateException('Moonlight connection source does not match the pinned revision.')
+    }
+    code = code.replace(before, after)
+}
+code = code.replace('\r\n', '\n')
+replaceOnce('final NvConnectionListener connectionListener)\n    {',
+    'final NvConnectionListener connectionListener, final java.util.function.BooleanSupplier canceled)\n    {')
+replaceOnce('                ByteBuffer ib = ByteBuffer.allocate(16);',
+    '                if (canceled.getAsBoolean()) return;\n                ByteBuffer ib = ByteBuffer.allocate(16);')
+replaceOnce('                    MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);',
+    '''                    if (canceled.getAsBoolean()) {
+                        connectionAllowed.release();
+                        return;
+                    }
+                    MoonBridge.setupBridge(videoDecoderRenderer, audioRenderer, connectionListener);
+                    if (canceled.getAsBoolean()) {
+                        MoonBridge.cleanupBridge();
+                        connectionAllowed.release();
+                        return;
+                    }''')
+replaceOnce('                        connectionAllowed.release();\n                        return;\n                    }\n                }',
+    '                        MoonBridge.cleanupBridge();\n                        connectionAllowed.release();\n                        return;\n                    }\n                }')
+replaceOnce('        }).start();', '        }).run();')
+code = code.replace('e.printStackTrace();', '')
+source.setText(code, 'UTF-8')
+
+def http = new File(source.parentFile, 'http/NvHTTP.java')
+code = http.getText('UTF-8').replace('\r\n', '\n')
+replaceOnce('                .fastFallback(false)', '''                .followRedirects(false)
+                .followSslRedirects(false)
+                .callTimeout(15, TimeUnit.SECONDS)''')
+replaceOnce('''                    // Cert validation error - fall back to HTTP
+                    return openHttpConnectionToString(client, baseUrlHttp, "serverinfo");''',
+    '''                    // A paired ScreenBridge session requires the pinned video server identity.
+                    throw e;''')
+replaceOnce('''        HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query);
+        Request request = new Request.Builder().url(completeUrl).get().build();''',
+    '''        if (baseUrl.scheme().equals("http") &&
+                (!baseUrl.equals(baseUrlHttp) || !(path.equals("serverinfo") || path.equals("pair") || path.equals("unpair")))) {
+            throw new IOException("Unexpected cleartext video protocol request");
+        }
+        HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query);
+        Request request = new Request.Builder().url(completeUrl).get().build();''')
+replaceOnce('''            public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
+                try {''', '''            public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
+                if (NvHTTP.this.serverCert != null) {
+                    if (certs.length == 0 || !certs[0].equals(NvHTTP.this.serverCert)) {
+                        throw new CertificateException("Certificate mismatch");
+                    }
+                    return;
+                }
+                try {''')
+http.setText(code, 'UTF-8')
+
+// Android's platform RSA provider uses native crypto. Keep upstream's 2048-bit
+// RSA certificate and SHA256withRSA signing, but avoid slow pure-Java key generation.
+def crypto = new File(source.parentFile.parentFile, 'binding/crypto/AndroidCryptoProvider.java')
+code = crypto.getText('UTF-8').replace('\r\n', '\n')
+replaceOnce('KeyPairGenerator.getInstance("RSA", bcProvider)', 'KeyPairGenerator.getInstance("RSA")')
+crypto.setText(code, 'UTF-8')

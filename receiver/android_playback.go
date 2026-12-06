@@ -1,0 +1,200 @@
+package main
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"time"
+
+	"wyse-receiver/internal/controlcore"
+)
+
+const androidHeartbeat = 4 * time.Second
+
+type androidPlayback struct {
+	dir      string
+	request  androidPlaybackRequest
+	deadline time.Time
+}
+
+type androidPlaybackRequest struct {
+	ID      string  `json:"id"`
+	Host    string  `json:"host"`
+	Peer    string  `json:"peer"`
+	Port    int     `json:"port"`
+	PIN     string  `json:"pin,omitempty"`
+	Profile Profile `json:"profile"`
+}
+
+type androidPlaybackReport struct {
+	ID    string `json:"id"`
+	State string `json:"state"`
+}
+
+func (p *androidPlayback) path(name string) string { return filepath.Join(p.dir, name+".json") }
+
+func (p *androidPlayback) reset() error {
+	if err := os.MkdirAll(p.dir, 0700); err != nil {
+		return err
+	}
+	for _, name := range []string{"request", "report", "ready"} {
+		if err := os.Remove(p.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *androidPlayback) blockers(displays []Display, now time.Time) []string {
+	if len(displays) != 1 || !displays[0].Active || !displays[0].Primary {
+		return []string{"PREVIEW_SINGLE_DISPLAY_REQUIRED"}
+	}
+	mode := displays[0].Current
+	if mode.Width < 640 || mode.Height < 480 || mode.Width > 1920 || mode.Height > 1920 || mode.Width*mode.Height > 1920*1080 || mode.Width%2 != 0 || mode.Height%2 != 0 {
+		return []string{"PREVIEW_ANDROID_MODE_UNSUPPORTED"}
+	}
+	if mode.Rate < 24 || mode.Rate > 60.5 {
+		return []string{"PREVIEW_ANDROID_MODE_UNSUPPORTED"}
+	}
+	ready, err := os.Stat(p.path("ready"))
+	if err != nil || now.Sub(ready.ModTime()) > androidHeartbeat {
+		return []string{"PREVIEW_ANDROID_PLAYER_UNAVAILABLE"}
+	}
+	return nil
+}
+
+func androidProfile(profile Profile) bool {
+	return profile.Width > 0 && profile.Height > 0 && profile.Width <= 1920 && profile.Height <= 1920 &&
+		profile.Width*profile.Height <= 1920*1080 && profile.FPS >= 24 && profile.FPS <= 60
+}
+
+func (a *Agent) startAndroidOutputLocked(in outputRequest, display Display, pin string) error {
+	p := a.androidPlayback
+	peer, err := netip.ParseAddr(a.hostAddressLocked())
+	owner := a.lease.Owner
+	if err != nil || !peer.Unmap().Is4() || len(owner) != 64 || p.request.ID != "" {
+		return errors.New("Android playback requires an active IPv4 lease and an idle player")
+	}
+	request := androidPlaybackRequest{ID: hex.EncodeToString(controlcore.RandomBytes(16)), Host: peer.Unmap().String(),
+		Peer: owner, Port: in.VideoPort, PIN: pin, Profile: in.Profile}
+	data, err := json.Marshal(request)
+	if err != nil {
+		return err
+	}
+	if err = atomicWrite(p.path("request"), data); err != nil {
+		return err
+	}
+	p.request, p.deadline = request, time.Now().Add(22*time.Second)
+	state := "starting"
+	var profile *Profile
+	if pin != "" {
+		state, p.deadline = "video_pairing", time.Now().Add(40*time.Second)
+	} else {
+		profile = &in.Profile
+	}
+	done := make(chan struct{})
+	close(done)
+	if a.outputs == nil {
+		a.outputs = make(map[string]*outputSession)
+	}
+	a.outputs[in.Connector] = &outputSession{
+		outputStatus: outputStatus{Connector: in.Connector, State: state, Profile: profile},
+		request:      in, display: display, done: done,
+		cancel: func() {
+			if p.request.ID == request.ID {
+				_ = os.Remove(p.path("request"))
+				p.request = androidPlaybackRequest{}
+			}
+		},
+	}
+	a.status.Layout, a.status.State = "outputs", "waiting_host"
+	return nil
+}
+
+func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {
+	p := a.androidPlayback
+	if p == nil || p.request.ID == "" {
+		return
+	}
+	for _, session := range a.outputs {
+		if session.cancel == nil {
+			continue
+		}
+		if len(p.blockers(a.status.Displays, now)) != 0 {
+			a.stopOutputLocked(session, "PLAYER_EXIT")
+			return
+		}
+		var report androidPlaybackReport
+		if reported, ok := p.readReport(&report); ok && report.ID == p.request.ID {
+			switch report.State {
+			case "first_frame":
+				if session.State == "starting" && !reported.After(p.deadline) {
+					session.State = "streaming"
+				}
+			case "paired":
+				if session.State == "video_pairing" && !reported.After(p.deadline) {
+					a.stopOutputLocked(session, "")
+					return
+				}
+			case "pair_failed", "pair_required", "pair_transport_failed", "pair_rejected", "pair_storage_failed", "desktop_unavailable", "desktop_launch_failed", "decoder_failed", "stream_rtsp_failed", "stream_video_failed", "stream_no_video", "stream_no_frame", "stream_setup_failed", "stream_terminated", "failed", "stopped":
+				code := "PLAYER_EXIT"
+				if session.State == "video_pairing" || report.State == "pair_required" {
+					code = "VIDEO_PAIR_REQUIRED"
+				}
+				if session.State == "video_pairing" {
+					switch report.State {
+					case "pair_transport_failed":
+						code = "VIDEO_PAIR_TRANSPORT_FAILED"
+					case "pair_rejected":
+						code = "VIDEO_PAIR_REJECTED"
+					case "pair_storage_failed":
+						code = "VIDEO_PAIR_STORAGE_FAILED"
+					}
+				}
+				switch report.State {
+				case "desktop_unavailable":
+					code = "VIDEO_DESKTOP_UNAVAILABLE"
+				case "desktop_launch_failed":
+					code = "VIDEO_DESKTOP_LAUNCH_FAILED"
+				case "decoder_failed":
+					code = "VIDEO_DECODER_FAILED"
+				case "stream_rtsp_failed":
+					code = "VIDEO_RTSP_FAILED"
+				case "stream_video_failed", "stream_setup_failed":
+					code = "VIDEO_STREAM_SETUP_FAILED"
+				case "stream_no_video":
+					code = "VIDEO_NO_TRAFFIC"
+				case "stream_no_frame":
+					code = "VIDEO_NO_FRAME"
+				case "stream_terminated":
+					code = "VIDEO_STREAM_TERMINATED"
+				}
+				a.stopOutputLocked(session, code)
+				return
+			}
+		}
+		if session.State != "streaming" && !now.Before(p.deadline) {
+			code := "FIRST_FRAME_TIMEOUT"
+			if session.State == "video_pairing" {
+				code = "VIDEO_PAIR_REQUIRED"
+			}
+			a.stopOutputLocked(session, code)
+		}
+	}
+}
+
+func (p *androidPlayback) readReport(report *androidPlaybackReport) (time.Time, bool) {
+	file, err := os.Open(p.path("report"))
+	if err != nil {
+		return time.Time{}, false
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || info.Size() > 256 || json.NewDecoder(file).Decode(report) != nil {
+		return time.Time{}, false
+	}
+	return info.ModTime(), true
+}

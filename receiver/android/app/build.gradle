@@ -1,0 +1,152 @@
+plugins { id 'com.android.application' version '8.12.0' }
+
+def receiverRoot = rootProject.projectDir.parentFile
+def agentBins = layout.buildDirectory.dir('generated/agent')
+def emulatorBuild = providers.gradleProperty('emulatorBuild').map { it.toBoolean() }.orElse(false)
+def arches = emulatorBuild.get() ? ['x86_64': 'amd64'] : ['arm64-v8a': 'arm64']
+def goExecutable = providers.environmentVariable('SCREENBRIDGE_GO').orElse('go')
+def ndkRoot = providers.environmentVariable('ANDROID_NDK_HOME')
+def moonlight = providers.gradleProperty('moonlightSource').map { rootProject.file(it) }
+def upstreamCommit = 'b48494cb96bff23d8886c4775cc4f39a1075495d'
+def playerSources = layout.buildDirectory.dir('generated/moonlight/java')
+def playerBins = layout.buildDirectory.dir('generated/moonlight/lib')
+def playerNotices = layout.buildDirectory.dir('generated/moonlight/notices')
+def releaseVersion = providers.gradleProperty('screenBridgeVersion').orNull
+int releaseCode = 6
+if (releaseVersion != null) {
+    def version = releaseVersion =~ /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/
+    if (!version.matches() || version[0][1].toInteger() > 2098 || !moonlight.isPresent() || emulatorBuild.get()) {
+        throw new GradleException('Release requires a valid ScreenBridge version and the ARM64 Moonlight build.')
+    }
+    releaseCode = 1_000_000 + version[0][1].toInteger() * 1_000_000 +
+        version[0][2].toInteger() * 1000 + version[0][3].toInteger()
+}
+
+def emulatorCompiler = {
+    if (!ndkRoot.isPresent()) throw new GradleException('Set ANDROID_NDK_HOME for the x86_64 emulator build.')
+    def os = System.getProperty('os.name').toLowerCase(Locale.ROOT)
+    def host = os.contains('win') ? 'windows-x86_64' : os.contains('mac') ? 'darwin-x86_64' : 'linux-x86_64'
+    def suffix = os.contains('win') ? '.cmd' : ''
+    file("${ndkRoot.get()}/toolchains/llvm/prebuilt/${host}/bin/x86_64-linux-android28-clang${suffix}").absolutePath
+}
+
+android {
+    namespace 'org.screenbridge.receiver'
+    compileSdk 36
+    buildToolsVersion '35.0.0'
+
+    defaultConfig {
+        applicationId 'org.screenbridge.receiver'
+        minSdk 28
+        targetSdk 36
+        versionCode releaseCode
+        versionName releaseVersion ?: (moonlight.isPresent() ? '0.1.0-preview6' : '0.1.0-preview6-control')
+        // GameStream's video pairing bootstrap uses HTTP on the paired host.
+        manifestPlaceholders = [gameStreamBootstrap: moonlight.isPresent() ? 'true' : 'false']
+        ndk { abiFilters.addAll(arches.keySet()) }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    sourceSets.main.jniLibs.srcDir(agentBins)
+    if (moonlight.isPresent()) {
+        sourceSets.main.java.srcDirs('src/playback/java', playerSources)
+        sourceSets.main.jniLibs.srcDir(playerBins)
+        sourceSets.main.assets.srcDir(playerNotices)
+    } else {
+        sourceSets.main.java.srcDir('src/control/java')
+    }
+    packaging.resources.excludes.add('/META-INF/*.md')
+    bundle.language.enableSplit = false
+    packaging.jniLibs {
+        useLegacyPackaging = true  // Extract into Android's read-only native-library directory.
+        keepDebugSymbols.add('**/libscreenbridge_agent.so') // This PIE executable is stripped by Go.
+    }
+}
+
+if (moonlight.isPresent()) {
+    dependencies {
+        implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+        implementation 'org.bouncycastle:bcpkix-jdk18on:1.79'
+    }
+
+    tasks.register('buildMoonlight') {
+        def upstream = moonlight.get()
+        def java = new File(upstream, 'app/src/main/java')
+        def jni = new File(upstream, 'app/src/main/jni')
+        def ndkBuild = System.getProperty('os.name').startsWith('Windows') ? 'ndk-build.cmd' : 'ndk-build'
+        inputs.dir(java)
+        inputs.dir(jni)
+        inputs.file(rootProject.file('moonlight-connection.gradle'))
+        inputs.file(new File(upstream, 'LICENSE.txt'))
+        inputs.property('revision', upstreamCommit)
+        inputs.property('arches', arches)
+        inputs.property('ndkRoot', ndkRoot.orElse(''))
+        outputs.dir(playerSources)
+        outputs.dir(playerBins)
+        outputs.dir(playerNotices)
+        doLast {
+            if (!ndkRoot.isPresent()) throw new GradleException('Set ANDROID_NDK_HOME to build Moonlight.')
+            def revision = new ByteArrayOutputStream()
+            project.exec { workingDir upstream; commandLine 'git', 'rev-parse', 'HEAD'; standardOutput = revision }
+            if (revision.toString().trim() != upstreamCommit) throw new GradleException('Use the pinned Moonlight Android revision.')
+            project.sync {
+                from(java) {
+                    include 'com/limelight/LimeLog.java', 'com/limelight/nvstream/*.java', 'com/limelight/nvstream/av/**/*.java',
+                        'com/limelight/nvstream/http/*.java', 'com/limelight/nvstream/input/*.java',
+                        'com/limelight/nvstream/jni/*.java', 'com/limelight/binding/crypto/AndroidCryptoProvider.java'
+                }
+                into playerSources.get().asFile
+            }
+            def source = playerSources.get().file('com/limelight/nvstream/NvConnection.java').asFile
+            new GroovyShell(new Binding([source: source])).evaluate(rootProject.file('moonlight-connection.gradle'))
+            def notices = playerNotices.get().dir('licenses').asFile
+            notices.mkdirs()
+            project.copy { from new File(upstream, 'LICENSE.txt'); into notices; rename { 'Moonlight-GPL-3.0.txt' } }
+            new File(notices, 'Moonlight-source.txt').setText(
+                "Moonlight Android: https://github.com/moonlight-stream/moonlight-android/tree/${upstreamCommit}\n" +
+                'ScreenBridge integration: receiver/android/moonlight-connection.gradle and receiver/android/README.md\n', 'UTF-8')
+            def output = playerBins.get().asFile
+            delete(output)
+            project.exec {
+                workingDir jni
+                commandLine new File(ndkRoot.get(), ndkBuild).absolutePath, "NDK_PROJECT_PATH=${output.parent}",
+                    "NDK_LIBS_OUT=${output}", "APP_BUILD_SCRIPT=${new File(jni, 'Android.mk')}",
+                    "NDK_APPLICATION_MK=${new File(jni, 'Application.mk')}", 'APP_PLATFORM=android-28',
+                    "APP_ABI=${arches.keySet().join(' ')}", 'PRODUCT_FLAVOR=nonRoot', '-j4'
+            }
+        }
+    }
+    tasks.named('preBuild').configure { dependsOn('buildMoonlight') }
+}
+
+tasks.register('buildControlAgent') {
+    inputs.files(fileTree(receiverRoot) { include '*.go', 'go.mod', 'go.sum', 'internal/**/*.go', 'internal/**/*.pub' })
+    inputs.property('arches', arches)
+    inputs.property('agentVersion', android.defaultConfig.versionName)
+    inputs.property('goExecutable', goExecutable)
+    if (emulatorBuild.get()) inputs.property('compiler', providers.provider(emulatorCompiler))
+    outputs.dir(agentBins)
+
+    doLast {
+        delete(agentBins.get().asFile)
+        arches.each { abi, goArch ->
+            def binary = agentBins.get().file("${abi}/libscreenbridge_agent.so").asFile
+            binary.parentFile.mkdirs()
+            project.exec {
+                workingDir receiverRoot
+                environment 'GOOS', 'android'
+                environment 'GOARCH', goArch
+                environment 'CGO_ENABLED', emulatorBuild.get() ? '1' : '0'
+                if (emulatorBuild.get()) environment 'CC', emulatorCompiler()
+                commandLine goExecutable.get(), 'build', '-buildmode=pie', '-buildvcs=false', '-trimpath',
+                    "-ldflags=-s -w -X main.agentVersion=${android.defaultConfig.versionName}-android", '-o', binary.absolutePath, '.'
+            }
+        }
+    }
+}
+
+tasks.named('preBuild').configure { dependsOn('buildControlAgent') }

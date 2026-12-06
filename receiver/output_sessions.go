@@ -93,6 +93,9 @@ func (a *Agent) supportsOutputSessions() bool {
 }
 
 func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
+	if a.androidPlayback != nil {
+		return a.androidPlayback.blockers(displays, time.Now())
+	}
 	if a.platformPlaybackBlocker != "" {
 		return []string{a.platformPlaybackBlocker}
 	}
@@ -211,6 +214,9 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 }
 
 func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string) error {
+	if a.androidPlayback != nil {
+		return a.startAndroidOutputLocked(in, display, pin)
+	}
 	pairing := pin != ""
 	config := filepath.Join(a.videoRootLocked(a.lease.Owner), strconv.Itoa(in.VideoPort))
 	if err := os.MkdirAll(config, 0700); err != nil {
@@ -487,7 +493,11 @@ func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, connector string) 
 
 func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, route string) {
 	if !a.supportsOutputSessions() {
-		fail(w, 503, "MULTI_DISPLAY_NEEDS_MAPPING")
+		if a.androidPlayback != nil {
+			fail(w, 503, "PLAYBACK_UNAVAILABLE")
+		} else {
+			fail(w, 503, "MULTI_DISPLAY_NEEDS_MAPPING")
+		}
 		return
 	}
 	if a.hostDisplayOff(time.Now()) {
@@ -532,7 +542,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 	}
 	pair := route == "POST /v2/output/pair"
 	if !pair {
-		if !display.acceptsOutputProfile(in.Profile) {
+		if !display.acceptsOutputProfile(in.Profile) || a.androidPlayback != nil && !androidProfile(in.Profile) {
 			fail(w, 422, "MODE_UNSUPPORTED")
 			return
 		}

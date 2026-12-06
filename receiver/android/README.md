@@ -1,0 +1,40 @@
+# 屏桥 Android 接收端预览
+
+本项目面向 Android 9 及以上的 ARM64 手机、平板和电视。运行后全屏展示 IPv4、六位配对码、当前屏幕分辨率和刷新率。使用页面按钮切换简体中文和 English。系统返回键、右缘内侧向左滑或页面「退出」可打开退出确认。
+
+等待页「当前显示器」下方可选择锁定横屏或竖屏。首次使用锁定打开时的实际方向，后续记住选择。切换方向时先在 Windows 断开，设置完成后重新连接即可。该设置只作用于屏桥接收端。部分大屏或多窗口系统可能限制应用请求的方向，Windows 仍使用 Android 实际上报的尺寸。
+
+让 Android 和 Windows 主控电脑接入同一可信局域网，打开 Android 等待页，在 Windows 主控端用等待页上的地址和配对码添加。等待页启动的控制代理使用 TCP `47995`，应用离开前台时关闭。
+
+带 Moonlight 的播放预览使用 Windows 主控端选择该屏并连接。当前支持单屏 H.264，图像宽和高均为偶数，像素总数不超过 1920 × 1080，刷新率为 24–60 Hz。Android 优先选择硬解，在编解码器缺少支持的设备上可以使用系统软件解码测试。声音保留在 Windows 上。触摸和键鼠回传、多屏、超出预览分辨率或刷新率的串流待后续接入。
+
+屏桥控制连接固定接收端 TLS 公钥。Moonlight 播放连接另行固定配对时交换的 Sunshine 证书。若 Sunshine 更换证书，需要重新完成视频配对。
+
+视频初次配对按照 GameStream 标准，在屏桥已认证的 Windows 主机地址上使用 HTTP 完成 PIN 挑战和证书交换，再用该证书建立 HTTPS。播放构建仅在上游视频接口开放所需的 HTTP 请求，关闭跳转。控制构建仍禁用明文 HTTP。
+
+## GitHub 正式版
+
+从 `v0.2.12` 起，在 GitHub Release 下载 `ScreenBridge-Receiver-<版本>-Android-arm64.apk`。正式 APK 使用固定的 Android 发行证书签名，后续可以同签名覆盖安装。`preview1` 至 `preview6` 是旧调试签名。由这些版本首次切换到正式版时，先卸载旧包，再安装正式 APK 和重新配对。卸载会清除旧包的配对和方向偏好。
+
+正式构建将版本写入 `versionName`，并用 `1,000,000 + 主版本 × 1,000,000 + 次版本 × 1,000 + 修订号` 计算 `versionCode`。使用 `-PscreenBridgeVersion=<版本>` 和对应的 `-PmoonlightSource`，执行 `:app:assembleRelease :app:lintRelease` 即可重建未签名包。公开 APK 的证书 SHA-256 可与仓库中的指纹核对。 [正式下载](https://github.com/myucxy/ScreenBridge/releases/latest) · [发行证书指纹](release-signer.sha256)
+
+## 本地构建
+
+使用 JDK 17、Gradle 8.14.3、Android SDK Platform 36、Build Tools 35.0.0 和 Go 1.26 或以上版本。设置 `JAVA_HOME` 与 `ANDROID_HOME`，将 `go` 加到进程 PATH 或以 `SCREENBRIDGE_GO` 指定其路径。从仓库根目录运行以下命令。
+
+```console
+gradle -p receiver/android :app:assembleDebug :app:lintDebug
+```
+
+APK 位于 `receiver/android/app/build/outputs/apk/debug/app-debug.apk`。默认构建 `arm64-v8a`。要构建 x86_64 模拟器包，设置 `ANDROID_NDK_HOME` 为 Android NDK r28c 的目录，并传入 `-PemulatorBuild=true`。应用启动与编译目标相符的 Go 代理，Android APK 调试签名独立于桌面发行签名。
+
+### 构建单屏播放预览
+
+将 Moonlight Android 源码和子模块检出到项目的 `upstream/`。设置 `ANDROID_NDK_HOME` 为 Android NDK r28c 目录，执行以下命令。
+
+```console
+git clone --branch v12.2 --recurse-submodules https://github.com/moonlight-stream/moonlight-android.git upstream/moonlight-android-v12.2
+gradle -p receiver/android -PmoonlightSource=../../upstream/moonlight-android-v12.2 :app:assembleDebug :app:lintDebug
+```
+
+播放构建固定 Moonlight Android 提交 `b48494cb96bff23d8886c4775cc4f39a1075495d`。`moonlight-connection.gradle` 是调度和会话网络边界的构建补丁。APK 同时包含 Moonlight 原生传输库、Android 播放层和屏桥控制代理。分发播放 APK 时一并提供对应 ScreenBridge 源码、构建说明及上游源码与 GPL 许可。 [Moonlight Android 源码](https://github.com/moonlight-stream/moonlight-android/tree/b48494cb96bff23d8886c4775cc4f39a1075495d) · [GPL-3.0](https://github.com/moonlight-stream/moonlight-android/blob/b48494cb96bff23d8886c4775cc4f39a1075495d/LICENSE.txt)

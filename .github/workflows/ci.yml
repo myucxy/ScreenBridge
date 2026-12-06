@@ -24,7 +24,7 @@ jobs:
       - name: Verify no private keys or secret directories are tracked
         run: |
           set -euo pipefail
-          LEAKED="$(git ls-files | grep -Ei '(^|/)\.secrets(-DO-NOT-COMMIT)?(/|$)|(^|/)release-signing\.key$|\.(key|pem|priv)$' || true)"
+          LEAKED="$(git ls-files | grep -Ei '(^|/)\.secrets(-DO-NOT-COMMIT)?(/|$)|(^|/)release-signing\.key$|\.(key|pem|priv|jks|p12|pfx|keystore|dpapi)$' || true)"
           if [[ -n "${LEAKED}" ]]; then
             echo "::error::Forbidden secret or private key files detected in Git tree: ${LEAKED}"
             exit 1

@@ -1,0 +1,29 @@
+<resources>
+    <string name="app_name">屏桥接收端</string>
+    <string name="brand">屏桥</string>
+    <string name="receiver">ScreenBridge ／ 局域网扩展屏</string>
+    <string name="pairing">配对接收端</string>
+    <string name="waiting">等待 Windows 连接</string>
+    <string name="busy">接收端使用中</string>
+    <string name="starting">正在启动接收端</string>
+    <string name="offline">接收服务不可用</string>
+    <string name="pair_hint">在 Windows 主控端添加此 IP 地址，并输入六位配对码。</string>
+    <string name="network_waiting">等待网络</string>
+    <string name="addresses">接收端 IP</string>
+    <string name="pairing_code">六位配对码</string>
+    <string name="display_mode">当前显示器</string>
+    <string name="orientation_title">屏幕方向</string>
+    <string name="orientation_button">方向 · %1$s</string>
+    <string name="orientation_landscape">横屏</string>
+    <string name="orientation_portrait">竖屏</string>
+    <string name="orientation_system_landscape">此显示器当前仍为横屏。</string>
+    <string name="orientation_system_portrait">此显示器当前仍为竖屏。</string>
+    <string name="mode_waiting">正在检测显示器</string>
+    <string name="preview">控制预览 · 串流播放开发中</string>
+    <string name="playback_preview">H.264 播放预览</string>
+    <string name="connecting">正在连接 Windows…</string>
+    <string name="switch_language">English</string>
+    <string name="exit">退出</string>
+    <string name="exit_title">退出屏桥接收端？</string>
+    <string name="cancel">取消</string>
+</resources>
