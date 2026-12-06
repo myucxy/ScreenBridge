@@ -6,14 +6,11 @@
 
 ### 本版变更与验证范围
 
-- **Windows 控制端新增「删除接收端」与全量配置/虚拟屏清理**：
-  - **三处统一入口**：主窗口当前接收端顶栏「刷新」旁新增低调的 **「移除」** 按钮；左侧接收端列表卡片支持深色主题右键菜单（**「切换到此接收端」「重新配对…」「删除接收端…」**），离线或废弃 IP 无需先切换即可直接清理；「设置 → 设备与诊断」底部危险区同步升级为 **「删除接收端」**。
-  - **安全确认与彻底清理**：无论在线或离线均先弹窗二次确认（不阻塞后台轮询），停止该接收端全部串流并撤销远端配对（离线自动降级继续清理本机），彻底移除 `receivers\<ip>\`、匹配的旧版 `device.json`、`outputs-<deviceId>.json`、`receiver-plans\<fp>.json` 与 `last-receiver.txt`，同步撤销用户态及 **LocalSystem `ScreenBridgeCapture` 服务槽位**中的 Sunshine 证书，并回收该接收端占用的虚拟副屏（本机无其他在用接收端时将窗口召回主屏并清理残留空闲 MttVDD 虚拟屏）。
-- **同 IP 接收端重装 / 身份变更识别与一键重新配对**：
-  - 精准区分网络离线、**TLS 证书指纹变化**（如 Android / 接收端卸载重装或清数据后保留同 IP）与 **配对已失效（`AUTH_EXPIRED`）**，左栏与顶栏清晰显示 **「需重新配对」** 暖色状态徽章与原因说明，不再误报「离线」并停止后台无效重试。
-  - 右侧主操作按钮自动切换为 **「重新配对」**（左栏右键菜单亦随时可用），点击后弹出预填该 IP 且光标直达 6 位配对码框的配对对话框，继续严守 TLS 公钥指纹固定安全边界（不静默信任新证书）。
-  - 同 IP 使用新 6 位码重配成功后，自动解除旧会话挂起自连标记、仅对全新重装身份继承安全通用偏好（不盲目沿用旧屏幕勾选与 `ResumeRequested`），并自动清理旧指纹/旧 `DeviceId` 遗留的映射文件、草稿、虚拟屏预留与 Sunshine 证书。
-- **验证范围**：通过全套 Go 单元测试、Windows 发送端与接收端单元测试（新增删除接收端存储/证书清理、路径穿越围栏、畸形 JSON 容错、`IsIdentityMismatch` 判定与 `CleanupReplacedIdentity` 单元测试，0 警告 0 错误）及两轮 `agy` 独立安全/并发审查（全部建议已落实修复）。
+- **修复非 16 像素倍数屏幕（如 `1366 × 768`）误报「等待视频帧超时」**：
+  - 修复接收端首帧解码确认逻辑（`playerEvidence.observe` 及旧单屏路径）仅字面匹配请求宽度的问题：当显示器为 `1366 × 768`、`1440 × 900`、`1600 × 900` 或竖屏 `768 × 1366` 等分辨率时，H.264/HEVC/AV1 编码按 8 / 16 / 32 / 64 像素块对齐（例如 `1366 × 768` 解码上下文为 `1376 × 768`），导致正常硬解渲染的画面在 18 秒后被误杀并报 `FIRST_FRAME_TIMEOUT`。
+  - 新增 `matchesDecodedFrameSize` / `matchesAlignedDimension`，同时准确识别原始尺寸与编解码块对齐尺寸，并保留对启动 `1280 × 720` 测试解码的过滤，补齐多分辨率与竖屏单元测试。
+- **包含 `v0.2.9` 全部控制端增强**：支持顶栏/左栏右键/设置三处删除接收端与全量本地配置/Sunshine 证书/空闲虚拟屏清理，以及同 IP 接收端重装身份变更识别与一键预填 IP 重新配对。
+- **验证范围**：通过全套 Go 单元测试（含 `1366×768 → 1376×768 / 1368×768`、`1440×900 → 1440×904`、`1920×1080 → 1920×1088`、`3840×2160 → 3840×2176` 及竖屏校验）、`go vet`、Linux `amd64` 交叉编译、Windows 全套测试（0 警告 0 错误）及 `agy` 独立审查。
 
 ### 下载
 
@@ -26,14 +23,11 @@
 
 ### Changes and verification scope
 
-- **Receiver deletion with full local config, cert & virtual display cleanup on Windows host**:
-  - **Three unified entry points**: Added a subtle **Remove** button next to Refresh in the receiver header card, added a dark-themed **right-click context menu** on every left-sidebar receiver card (**Open receiver / Re-pair… / Remove receiver…**) so offline or obsolete entries can be removed directly, and renamed the Settings danger-zone action to **Remove receiver**.
-  - **Safe confirmation & complete cleanup**: Prompts for confirmation without blocking background polling, stops active outputs and attempts remote unpair (gracefully falling back to local cleanup when offline), removes `receivers\<ip>\`, matching legacy `device.json`, `outputs-<deviceId>.json`, `receiver-plans\<fp>.json`, and `last-receiver.txt`, revokes Sunshine client certificates across both user-mode slots and **LocalSystem `ScreenBridgeCapture` service slots**, and reclaims unused MttVDD virtual displays (safely recalling open windows to the primary display first when no other receiver is extending).
-- **Same-IP receiver reinstall / identity change detection & one-click Re-pair**:
-  - Accurately distinguishes true network offline state from **TLS certificate fingerprint changes** (e.g., Android/receiver reinstalled or cleared at the same IP) and **revoked pairing (`AUTH_EXPIRED`)**, displaying a clear **Re-pair needed** warning badge instead of misleadingly showing **Offline**, and halting fruitless background reconnect loops.
-  - Switches the primary action button directly to **Re-pair** (also available via sidebar context menu), opening the pairing dialog with the IP pre-filled and focus directly in the 6-digit code box while preserving strict SPKI SHA-256 TLS pinning (never silently trusting a changed certificate).
-  - After re-pairing at the same IP with a new 6-digit code, automatically clears stale pending-resume state, inherits safe general preferences for freshly reinstalled identities (without carrying over `ResumeRequested` or stale display selections), and cleans up orphaned files, drafts, virtual display reservations, and Sunshine certificates belonging to the replaced identity.
-- **Verification scope**: Passed all Go, Windows host, and Windows receiver unit tests (including new tests for receiver deletion storage/cert cleanup, path-traversal guards, malformed JSON handling, `IsIdentityMismatch`, and `CleanupReplacedIdentity`, 0 warnings / 0 errors), plus two independent `agy` security & concurrency reviews with all findings fixed.
+- **Fixed false `FIRST_FRAME_TIMEOUT` on non-16-aligned displays (e.g., `1366 × 768`)**:
+  - Fixed receiver first-frame verification (`playerEvidence.observe` and legacy single-display path) that previously matched only literal `Reinit context to <width>x`. Displays such as `1366 × 768`, `1440 × 900`, `1600 × 900`, or portrait `768 × 1366` decode at codec block-aligned dimensions (8 / 16 / 32 / 64 px, e.g., `1376 × 768` for H.264), causing healthy VA-API streams to be terminated after 18 s with `FIRST_FRAME_TIMEOUT`.
+  - Added `matchesDecodedFrameSize` / `matchesAlignedDimension` to recognize both exact and codec-block-aligned dimensions while still rejecting startup `1280 × 720` probe decodes, and added unit tests covering landscape and portrait alignments.
+- **Includes all `v0.2.9` Windows host enhancements**: Receiver deletion with full local config/Sunshine cert/virtual display cleanup and same-IP reinstall identity detection with one-click pre-filled Re-pair.
+- **Verification scope**: Passed all Go unit tests (including macroblock/CTU alignment tests), `go vet`, Linux `amd64` cross-build, Windows host & receiver test suites (0 warnings / 0 errors), and independent `agy` review.
 
 ### Downloads
 

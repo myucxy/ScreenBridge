@@ -64,7 +64,7 @@ func TestReceiverUpdateStageApplyAndExclusivity(t *testing.T) {
 
 	debPayload := []byte("!<arch>\nfake-deb-content-for-unit-test")
 	sum := sha256.Sum256(debPayload)
-	asset := "wyse-3040-receiver_0.2.9-1_amd64.deb"
+	asset := "wyse-3040-receiver_9.9.9-1_amd64.deb"
 	sumsBytes := []byte(fmt.Sprintf("%s  %s\n", hex.EncodeToString(sum[:]), asset))
 	sigBytes := []byte(updatesign.SignPayload(priv, sumsBytes))
 

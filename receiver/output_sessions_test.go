@@ -80,3 +80,44 @@ func TestExactOutputModeRequiresActualScanout(t *testing.T) {
 		t.Fatal("custom resolutions must follow the mode actually in use")
 	}
 }
+
+func TestPlayerEvidenceMatchesMacroblockAlignedResolutions(t *testing.T) {
+	ev := playerEvidence{width: 1366, height: 768}
+	// Startup test decode (1280x720) must NOT prematurely satisfy 1366x768 evidence.
+	if ev.observe("FFmpeg: [h264] Reinit context to 1280x720, pix_fmt: vaapi") {
+		t.Fatal("1280x720 test decode must not match 1366x768")
+	}
+	if ev.observe("Wyse pinned output ready") {
+		t.Fatal("pinned output without decoded frame must not complete evidence")
+	}
+	// H.264 16-pixel macroblock alignment encodes 1366x768 as 1376x768.
+	if !ev.observe("FFmpeg: [h264] Reinit context to 1376x768, pix_fmt: vaapi") {
+		t.Fatal("1376x768 H.264 macroblock-aligned VA-API frame must satisfy 1366x768 evidence")
+	}
+	// HEVC/AV1 8-pixel alignment and common landscape/portrait modes.
+	if !matchesDecodedFrameSize("Reinit context to 1368x768, pix_fmt: vaapi", 1366, 768) {
+		t.Fatal("1368x768 (8-pixel aligned) must satisfy 1366x768")
+	}
+	if !matchesDecodedFrameSize("Reinit context to 1440x904, pix_fmt: vaapi", 1440, 900) {
+		t.Fatal("1440x904 (8-pixel aligned) must satisfy 1440x900")
+	}
+	if !matchesDecodedFrameSize("Reinit context to 1600x904, pix_fmt: vaapi", 1600, 900) {
+		t.Fatal("1600x904 (8-pixel aligned) must satisfy 1600x900")
+	}
+	if !matchesDecodedFrameSize("Reinit context to 768x1368, pix_fmt: vaapi", 768, 1366) {
+		t.Fatal("portrait 768x1368 must satisfy 768x1366")
+	}
+	// 1920x1080 -> 1920x1088 (16-aligned height) and 3840x2160 -> 3840x2176 (64-aligned CTU)
+	if !matchesDecodedFrameSize("Reinit context to 1920x1088, pix_fmt: vaapi", 1920, 1080) {
+		t.Fatal("1920x1088 must satisfy 1920x1080")
+	}
+	if !matchesDecodedFrameSize("Reinit context to 3840x2176, pix_fmt: vaapi", 3840, 2160) {
+		t.Fatal("3840x2176 must satisfy 3840x2160")
+	}
+	if matchesDecodedFrameSize("Reinit context to 1280x720, pix_fmt: vaapi", 1920, 1080) {
+		t.Fatal("1280x720 must not satisfy 1920x1080")
+	}
+	if matchesAlignedDimension(0, 1920) || matchesAlignedDimension(1920, 0) {
+		t.Fatal("non-positive dimensions must not match")
+	}
+}

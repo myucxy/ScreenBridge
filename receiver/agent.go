@@ -733,6 +733,7 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
 		placed := !pinned
+		frames := false
 		for scanner.Scan() {
 			line := scanner.Text()
 			a.appendPlayerLog("[legacy] " + line)
@@ -742,7 +743,10 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 				a.mu.Unlock()
 				continue
 			}
-			if !pair && placed && a.status.Profile != nil && strings.Contains(line, fmt.Sprintf("Reinit context to %dx", a.status.Profile.Width)) && strings.Contains(line, "pix_fmt: vaapi") && a.status.State == "starting" {
+			if !pair && !frames && a.status.Profile != nil && matchesDecodedFrameSize(line, a.status.Profile.Width, a.status.Profile.Height) && strings.Contains(line, "pix_fmt: vaapi") {
+				frames = true
+			}
+			if !pair && placed && frames && a.status.State == "starting" {
 				a.ready = true
 				a.status.State = "rendering_unverified"
 				if a.legacyTimer != nil {

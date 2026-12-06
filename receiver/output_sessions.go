@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -304,7 +305,7 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 		defer reader.Close()
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
-		evidence := playerEvidence{width: in.Profile.Width, windows: a.platformPlayer != ""}
+		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != ""}
 		for scanner.Scan() {
 			line := scanner.Text()
 			a.appendPlayerLog(logPrefix + line)
@@ -396,23 +397,67 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 	return nil
 }
 
+var reinitContextPattern = regexp.MustCompile(`Reinit context to (\d+)x(\d+)\b`)
+
+func matchesAlignedDimension(coded, expected int) bool {
+	if coded <= 0 || expected <= 0 {
+		return false
+	}
+	if coded == expected {
+		return true
+	}
+	for _, align := range []int{8, 16, 32, 64} {
+		if coded == ((expected+align-1)/align)*align {
+			return true
+		}
+	}
+	return false
+}
+
+// matchesDecodedFrameSize matches FFmpeg "Reinit context to WxH" output against the requested
+// display resolution, accounting for H.264/HEVC/AV1 codec block alignment (e.g. 1366x768 -> 1376x768 or 1368x768).
+func matchesDecodedFrameSize(line string, expectedWidth, expectedHeight int) bool {
+	if expectedWidth <= 0 || !strings.Contains(line, "Reinit context to ") {
+		return false
+	}
+	m := reinitContextPattern.FindStringSubmatch(line)
+	if m == nil {
+		return false
+	}
+	w, errW := strconv.Atoi(m[1])
+	h, errH := strconv.Atoi(m[2])
+	if errW != nil || errH != nil {
+		return false
+	}
+	if !matchesAlignedDimension(w, expectedWidth) {
+		return false
+	}
+	if expectedHeight > 0 && !matchesAlignedDimension(h, expectedHeight) {
+		return false
+	}
+	return true
+}
+
 type playerEvidence struct {
-	width              int
+	width, height      int
 	windows            bool
 	positioned, frames bool
 }
 
 func (e *playerEvidence) observe(line string) bool {
-	frameFormat := strings.Contains(line, fmt.Sprintf("Reinit context to %dx", e.width))
 	if e.windows {
 		// Stock Moonlight does not report presentation on a particular monitor.
 		// A live packet plus the expected hardware decode format is provisional.
 		e.positioned = e.positioned || strings.Contains(line, "Received first video packet after ")
-		e.frames = e.frames || frameFormat && (strings.Contains(line, "pix_fmt: d3d11") ||
-			strings.Contains(line, "pix_fmt: dxva2_vld") || strings.Contains(line, "pix_fmt: vulkan"))
+		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) && (strings.Contains(line, "pix_fmt: d3d11") ||
+			strings.Contains(line, "pix_fmt: dxva2_vld") || strings.Contains(line, "pix_fmt: vulkan")) {
+			e.frames = true
+		}
 	} else {
 		e.positioned = e.positioned || strings.Contains(line, "Wyse pinned output ready")
-		e.frames = e.frames || frameFormat && strings.Contains(line, "pix_fmt: vaapi")
+		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) && strings.Contains(line, "pix_fmt: vaapi") {
+			e.frames = true
+		}
 	}
 	return e.positioned && e.frames
 }
