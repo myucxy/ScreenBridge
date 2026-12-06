@@ -633,7 +633,7 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
 - **一体化安装包依赖目录（`{app}\deps\`）与全新电脑免手工部署**：
   - `.gitignore` 放行经 SHA-256 固定的开源构建载荷（`assets/windows-setup/capture.zip`、`driver.zip`、`VDD-LICENSE.txt` 及 `assets/receiver/moonlight-output-final`），使 GitHub Actions 正式发布与本地构建保持完全一致的一体化交付能力。
   - `SetupPayload` 同时支持从程序集内嵌资源（绿色便携版 / 自更新单文件）或安装目录旁的 `{app}\deps\` 目录（安装向导版，避免安装包内重复打包两份 25 MB 载荷）读取 `capture.zip`（Sunshine + `display-probe.exe`）与 `driver.zip`（签名版 MttVDD 虚拟显示驱动），两路径均严格执行 SHA-256 完整性校验。
-  - 新增 `--setup-environment` CLI 入口与 Inno Setup 默认勾选任务 `prepareenv`：安装向导在释放 `{app}\ScreenBridge.exe` 与 `{app}\deps\*` 后，自动将 Sunshine 校验释放到 `%LOCALAPPDATA%\ScreenBridge\capture\`，并在未安装虚拟显示驱动或缺少局域网防火墙规则时一次性提权自动安装（已有环境覆盖升级时零 UAC 静默跳过）。
+  - 新增 `--setup-environment` CLI 入口与 Inno Setup 默认勾选任务 `prepareenv`：安装向导在释放 `{app}\ScreenBridge.exe` 与 `{app}\deps\*` 后，自动将 Sunshine 校验释放到 `%LOCALAPPDATA%\ScreenBridge\capture\`，并在未安装虚拟显示驱动或缺少局域网防火墙规则时一次性提权自动安装（已有环境覆盖升级时零 UAC 静默跳过）；首次安装虚拟显示驱动如遇 `0xE0000242`（`ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED`），自动回退为交互式 `UpdateDriverForPlugAndPlayDevices(..., 0)`，由 Windows 原生安全窗口请用户确认信任发布者（`SignPath Foundation`）后完成安装。
 
 ## 20. 跨平台接收端全屏、远程输入与自动编解码
 

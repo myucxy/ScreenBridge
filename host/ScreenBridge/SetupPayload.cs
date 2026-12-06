@@ -90,23 +90,23 @@ sealed class SetupPayload(string settings)
         var driverMissing=(extend||installDriver)&&!WindowsDisplay.HasInstalledDriver();
         var engine=Path.Combine(_root,"sunshine.exe");
         if(driverMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing);
-        if(extend && WindowsDisplay.Find() is null)
+        if(extend && WindowsDisplay.FindVirtualDisplays().Count==0)
         {
             var timer=Stopwatch.StartNew();
             do
             {
-                if(WindowsDisplay.TryEnableSecondary()||WindowsDisplay.Find() is not null)break;
+                if(WindowsDisplay.TryEnableVirtualDisplays(1)||WindowsDisplay.TryEnableSecondary()||WindowsDisplay.FindVirtualDisplays().Count>0)break;
                 await Task.Delay(900);
             }while(timer.Elapsed<TimeSpan.FromSeconds(12));
         }
-        if(extend && WindowsDisplay.Find() is null)
-            throw new InvalidOperationException(Text("未检测到唯一的活动虚拟副屏。请在高级设置中打开 Windows 显示设置检查。", "A single active virtual secondary display was not found. Check Windows display settings under Advanced."));
+        var virtualScreen=WindowsDisplay.FindVirtualDisplays().FirstOrDefault();
+        if(extend && virtualScreen is null)
+            throw new InvalidOperationException(Text("未检测到活动的虚拟副屏。请在高级设置中打开 Windows 显示设置检查。", "No active virtual secondary display was found. Check Windows display settings under Advanced."));
 
         var probe=Path.Combine(_root,"display-probe.exe");
         if(!Matches(probe,ProbeHash))throw InvalidBinding();
         var displays=await DetectDisplays(probe);
         var primary=WindowsDisplay.PrimaryMonitorId()??throw InvalidBinding();
-        var virtualScreen=WindowsDisplay.Find();
         var primaryId=FindOutput(displays,primary,Screen.PrimaryScreen?.DeviceName)??throw InvalidBinding();
         var virtualId=FindOutput(displays,virtualScreen?.MonitorId,virtualScreen?.Name);
         if((extend&&virtualId is null)||primaryId==virtualId)throw InvalidBinding();

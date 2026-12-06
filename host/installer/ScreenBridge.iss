@@ -1,7 +1,7 @@
 ; ScreenBridge Windows Setup Script (Inno Setup 6)
 ; Per-user installer aligned with ScreenBridge's user-scoped DPAPI credentials, Run registry key, and in-app shortcuts.
 ; Compiles via:
-;   ISCC.exe /DAppVersion=0.2.4 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
+;   ISCC.exe /DAppVersion=0.2.5 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
 
 #ifndef AppVersion
   #define AppVersion "0.2.1"
@@ -56,7 +56,7 @@ english.TaskDesktop=Create desktop shortcut (创建桌面快捷方式)
 english.TaskStartMenu=Create Start Menu shortcut (创建开始菜单快捷方式)
 english.TaskAutoStart=Start ScreenBridge at Windows sign-in, minimized to tray (登录 Windows 时自动启动并静默进托盘)
 english.TaskPrepareEnv=Prepare built-in Sunshine, virtual display driver, and LAN firewall rules (自动准备内置 Sunshine、虚拟显示驱动与局域网防火墙)
-english.StatusPrepareEnv=Preparing built-in Sunshine streaming components and virtual display driver…
+english.StatusPrepareEnv=Preparing built-in Sunshine and virtual display driver (approve Windows Security prompt if shown)…
 english.LaunchAfter=Launch ScreenBridge now (立即启动屏桥 ScreenBridge)
 english.RemoveUserData=Also delete saved ScreenBridge pairings, display plans, and settings?%n%n是否同时删除本机保存的接收端配对记录与设置？
 #if FileExists(CompilerPath + "Languages\ChineseSimplified.isl")
@@ -64,7 +64,7 @@ chinesesimplified.TaskDesktop=创建桌面快捷方式
 chinesesimplified.TaskStartMenu=创建开始菜单快捷方式
 chinesesimplified.TaskAutoStart=登录 Windows 时自动启动（静默进托盘）
 chinesesimplified.TaskPrepareEnv=自动准备内置 Sunshine 串流组件、虚拟显示驱动与局域网防火墙（首次安装推荐）
-chinesesimplified.StatusPrepareEnv=正在准备内置 Sunshine 串流组件与虚拟显示驱动…
+chinesesimplified.StatusPrepareEnv=正在准备内置 Sunshine 与虚拟显示驱动（若弹出 Windows 安全窗口请点击“安装”）…
 chinesesimplified.LaunchAfter=立即启动 屏桥 ScreenBridge
 chinesesimplified.RemoveUserData=是否同时删除本机保存的接收端配对记录、选屏方案与设置？
 #endif
@@ -110,7 +110,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 #ifdef SetupAssetsDir
-Filename: "{app}\ScreenBridge.exe"; Parameters: "--setup-environment"; StatusMsg: "{cm:StatusPrepareEnv}"; Flags: runhidden waituntilterminated skipifsilent; Tasks: prepareenv
+Filename: "{app}\ScreenBridge.exe"; Parameters: "--setup-environment"; StatusMsg: "{cm:StatusPrepareEnv}"; Flags: waituntilterminated skipifsilent; Tasks: prepareenv
 #endif
 Filename: "{app}\ScreenBridge.exe"; Description: "{cm:LaunchAfter}"; Flags: nowait postinstall skipifsilent
 

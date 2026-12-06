@@ -31,7 +31,7 @@ static class DriverSetup
     {
         if(!SetupPayload.Bundled)throw new InvalidOperationException(Text("请使用 Windows 一体安装包。", "Use the all-in-one Windows setup package."));
         var executable=Environment.ProcessPath??throw new InvalidOperationException();
-        var start=new ProcessStartInfo(executable){UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Hidden};
+        var start=new ProcessStartInfo(executable){UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Normal};
         start.ArgumentList.Add(command);
         foreach(var value in values)start.ArgumentList.Add(value);
         try
@@ -41,6 +41,8 @@ static class DriverSetup
             if(child.ExitCode==3010)throw new InvalidOperationException(Text("驱动已安装。请重启 Windows 后再连接。", "The driver is installed. Restart Windows, then connect again."));
             if(child.ExitCode==1260)throw new InvalidOperationException(Text("Windows 防火墙策略阻止添加局域网规则。请在高级设置检查网络。", "Windows Firewall policy blocked the local network rules. Check the network under Advanced."));
             if(child.ExitCode==5)throw new InvalidOperationException(Text("需要管理员权限才能完成此操作。", "Administrator permission is required for this operation."));
+            if(child.ExitCode==1223)throw new InvalidOperationException(Text("已取消 Windows 授权，可重新点「一键准备 Windows」。", "Windows authorization was canceled. Select Prepare Windows to try again."));
+            if(child.ExitCode==unchecked((int)0xE0000242))throw new InvalidOperationException(Text("请在弹出的 Windows 安全窗口中点击「安装」以信任虚拟显示驱动（发布者：SignPath Foundation），然后重试。", "Select Install in the Windows Security prompt to trust the virtual display driver (Publisher: SignPath Foundation), then try again."));
             if(child.ExitCode==1150)throw new InvalidOperationException(Text("当前系统版本不受支持，需要 Windows 10 22H2 或 Windows 11 x64。", "Unsupported Windows version. Windows 10 22H2 or Windows 11 x64 is required."));
             if(child.ExitCode==1168)throw new InvalidOperationException(Text("未找到匹配的虚拟显示驱动（25.7.23），请先在高级设置中准备 Windows 驱动。", "The expected virtual display driver (25.7.23) was not found. Run Prepare Windows under Advanced."));
             if(child.ExitCode==1460)throw new InvalidOperationException(Text("重启虚拟显示驱动超时，请稍后重试。", "Timed out restarting the virtual display driver. Try again."));
@@ -94,6 +96,19 @@ static class DriverSetup
             {
                 var entry=archive.Entries.Single(candidate=>candidate.Name.Equals(file,StringComparison.OrdinalIgnoreCase));
                 entry.ExtractToFile(Path.Combine(staging,file));
+            }
+            // Seed default vdd_settings.xml on a fresh PC before driver start so MttVDD brings up 1 virtual display immediately.
+            var configDir=Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!,"VirtualDisplayDriver");
+            var configFile=Path.Combine(configDir,"vdd_settings.xml");
+            if(!File.Exists(configFile)&&archive.Entries.FirstOrDefault(candidate=>candidate.Name.Equals("vdd_settings.xml",StringComparison.OrdinalIgnoreCase)) is { } settingsEntry)
+            {
+                try
+                {
+                    var dirInfo=Directory.CreateDirectory(configDir);
+                    if((dirInfo.Attributes&FileAttributes.ReparsePoint)==0)
+                        settingsEntry.ExtractToFile(configFile,overwrite:false);
+                }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
             }
             return AddDevice(Path.Combine(staging,"MttVDD.inf"));
         }
@@ -197,7 +212,16 @@ static class DriverSetup
                 !SetupDiCallClassInstaller(register,devices,ref info))throw new Win32Exception();
             registered=true;
             const uint nonInteractive=4;
-            if(!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero,HardwareId,inf,nonInteractive,out var reboot))throw new Win32Exception();
+            const int publisherNotTrusted=unchecked((int)0xE0000242);
+            if(!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero,HardwareId,inf,nonInteractive,out var reboot))
+            {
+                var error=Marshal.GetLastWin32Error();
+                if(error!=publisherNotTrusted)throw new Win32Exception(error);
+                // On a fresh PC where SignPath Foundation is not yet in Trusted Publishers,
+                // allow Windows itself to show the native driver publisher trust dialog.
+                if(!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero,HardwareId,inf,0,out reboot))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            }
             installed=true;
             return reboot?3010:0;
         }

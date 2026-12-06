@@ -49,11 +49,11 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ### 1. 准备两端和局域网
 
-将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.4)
+将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.5)
 
-- **Windows 安装向导（推荐）** `ScreenBridge-0.2.4-Setup-x64.exe`：内置完整依赖（Sunshine 串流采集组件 + 签名版 MttVDD 虚拟显示驱动，统一释放到安装目录下的 `deps\` 依赖目录），支持自选安装目录（升级自动检测上次路径）、首次安装自动部署虚拟显示驱动与局域网防火墙、桌面/开始菜单快捷方式、静默开机自启动与系统卸载项，全新电脑开箱即用。
-- **Windows 绿色便携版** `ScreenBridge-0.2.4-Windows-x64.exe`：单文件离线一体包，内置 .NET 10 运行时、六位码配对、Ed25519 更新验签组件以及完整的 Sunshine 与虚拟显示驱动载荷（亦用于应用内一键自更新）。
-- **Debian 13 接收端** `wyse-3040-receiver_0.2.4-1_amd64.deb`：已内置独立逐屏串流修补版 Moonlight，搭配 Debian `i965-va-driver-shaders` 安装即用。
+- **Windows 安装向导（推荐）** `ScreenBridge-0.2.5-Setup-x64.exe`：内置完整依赖（Sunshine 串流采集组件 + 签名版 MttVDD 虚拟显示驱动，统一释放到安装目录下的 `deps\` 依赖目录），支持自选安装目录（升级自动检测上次路径）、首次安装自动部署虚拟显示驱动与局域网防火墙、桌面/开始菜单快捷方式、静默开机自启动与系统卸载项，全新电脑开箱即用。
+- **Windows 绿色便携版** `ScreenBridge-0.2.5-Windows-x64.exe`：单文件离线一体包，内置 .NET 10 运行时、六位码配对、Ed25519 更新验签组件以及完整的 Sunshine 与虚拟显示驱动载荷（亦用于应用内一键自更新）。
+- **Debian 13 接收端** `wyse-3040-receiver_0.2.5-1_amd64.deb`：已内置独立逐屏串流修补版 Moonlight，搭配 Debian `i965-va-driver-shaders` 安装即用。
 
 已有离线一体包时，使用一体包准备 Windows 串流环境，并在 Debian 安装随包提供的完整 `.deb`。公开版与离线一体包的区别见 [接收端安装说明](receiver/README.md) 和下文的「本地构建与测试」。
 
@@ -63,7 +63,7 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ```bash
 sudo apt update
-sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.4-1_amd64.deb
+sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.5-1_amd64.deb
 ```
 
 使用公开版做单屏联调时，以运行接收端的普通用户执行 `wyse-receiver fetch` 下载并校验官方 Moonlight。手里已有官方 AppImage 时可用 `wyse-receiver fetch --from-file ./Moonlight-6.2.0-x86_64.AppImage`。做独立逐屏扩展时，使用随本地完整 `.deb` 提供的修补版播放器。
@@ -108,7 +108,7 @@ startx /usr/bin/wyse-receiver-session -- :0
 ### 使用统一脚本（Windows 推荐）
 ```powershell
 .\scripts\Build-ScreenBridge.ps1 -Target Verify
-.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.4
+.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.5
 ```
 候选包按时间戳输出到 `work/builds/`，验收后再移入 `outputs/`。
 
@@ -131,7 +131,7 @@ startx /usr/bin/wyse-receiver-session -- :0
   dotnet work/tests/ScreenBridge.Tests.dll
   dotnet publish host/ScreenBridge/ScreenBridge.csproj -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=None -p:Version=0.2.4 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
+    -p:DebugType=None -p:Version=0.2.5 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
   ```
 - **接收端界面语言检查**（在 Wyse Xorg 会话内运行）：
   ```bash

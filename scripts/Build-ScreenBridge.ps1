@@ -2,13 +2,16 @@
 param(
     [ValidateSet('Verify','Windows','Receiver','WindowsReceiver','All')]
     [string]$Target = 'Verify',
-    [ValidatePattern('^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
-    [string]$WindowsVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\VERSION') -Raw).Trim(),
+    [ValidatePattern('^$|^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
+    [string]$WindowsVersion = '',
     [string]$WindowsReceiverPlayerZip
 )
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($WindowsVersion)) {
+    $WindowsVersion = (Get-Content -LiteralPath (Join-Path $project 'VERSION') -Raw).Trim()
+}
 $manifest = Get-Content -LiteralPath 'D:\Dev\DEV_ENV_MANIFEST.json' -Raw | ConvertFrom-Json
 $configuration = 'Release'
 $tag = [DateTimeOffset]::Now.ToString('yyyyMMdd-HHmmss-fff')
