@@ -6,19 +6,14 @@
 
 ### 本版变更与验证范围
 
-- **Wyse 3040 接收端新增 Apple AirPlay 与安卓 / 小米 DLNA 投屏**：
-  - **Apple AirPlay（iPhone / iPad / Mac）**：由 `wyse-receiver-agent` 托管 `uxplay`（基于 GStreamer `i965` VA-API 硬件解码，通过 `avahi-daemon` 广播），并通过 `xdotool` + `xprop` 去边框持续将画面精确锚定至目标物理显示器。
-  - **安卓 / 小米 DLNA MediaRenderer**：原生 Go 实现 SSDP（`239.255.255.250:1900`）发现与 UPnP `AVTransport:1` / `RenderingControl:1` 控制，兼容哔哩哔哩、小米相册/视频、腾讯、爱奇艺等 App 内「TV 投屏」按钮；播放由 `mpv`（`--hwdec=vaapi --vo=gpu --no-border --ytdl=no --load-scripts=no`）严格限定于目标物理显示器区域，支持暂停、恢复、停止与音量/静音控制，并对媒体 URL 执行协议/非规范 IP/链路本地/回环/控制端口 `47995` 与 DNS 解析 SSRF 拦截。
-- **多屏空闲优先智能仲裁（绝不打断 Windows 扩展屏）**：
-  - 全部在线屏空闲时优先投向主屏（设备名 `ScreenBridge`）；
-  - 当 1 块屏正在扩展 Windows、另 1 块在线屏空闲时，自动将 AirPlay 与 DLNA 路由至空闲在线显示器（设备名 `ScreenBridge (<接口>)`，并发时 AirPlay 建议分辨率上限 1080p），绝不中断已连接的 Windows 扩展屏；
-  - 全部在线屏均在扩展 Windows 时自动暂停 AirPlay 与 DLNA 广播，待任一屏幕断开空闲后立即恢复；
-  - 外部投屏期间保持 DPMS 亮屏且两路外部投屏互斥；Windows 若尝试向正被投屏占用的屏幕发起扩展会收到 `409 CAST_IN_USE`，显示器列表高亮展示「AirPlay 投屏中 / DLNA 投屏中」，不影响扩展至其余空闲屏；已配对主机可通过 `POST /v3/cast/stop` 主动停止外部投屏；Wyse 等待页仅隐藏正在投屏的屏幕遮罩并在空闲屏底部提示就绪/占用状态。
-- **平滑升级与存量 Wyse 启用说明**：投屏运行依赖置于 `.deb` 的 `Recommends:`，不破坏旧版 Wyse 在线 OTA `dpkg -i` 升级。全新 `sudo apt install` 自动配齐依赖；通过在线 OTA 升级的存量 Wyse 如需启用 AirPlay / DLNA，只需在终端执行一次：
-  ```bash
-  sudo apt update && sudo apt install uxplay avahi-daemon mpv xdotool gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-vaapi
-  ```
-- **验证范围**：通过全套 Go 单元测试（含多屏空闲仲裁、DLNA SSRF/XML/UTF-8 与并发冲突测试）、`go vet`、Linux `amd64` 交叉编译、`receiver.py` 语法检查、Windows 发送端/接收端全量测试（0 警告 0 错误）及 `agy` 独立安全/并发审查（12 项意见已全部落实）。Wyse 3040 实机上多屏并发 Windows 扩展 + AirPlay / 安卓 DLNA 画面呈现请以实机升级测试为准。
+- **Windows 控制端新增「删除接收端」与全量配置/虚拟屏清理**：
+  - **三处统一入口**：主窗口当前接收端顶栏「刷新」旁新增低调的 **「移除」** 按钮；左侧接收端列表卡片支持深色主题右键菜单（**「切换到此接收端」「重新配对…」「删除接收端…」**），离线或废弃 IP 无需先切换即可直接清理；「设置 → 设备与诊断」底部危险区同步升级为 **「删除接收端」**。
+  - **安全确认与彻底清理**：无论在线或离线均先弹窗二次确认（不阻塞后台轮询），停止该接收端全部串流并撤销远端配对（离线自动降级继续清理本机），彻底移除 `receivers\<ip>\`、匹配的旧版 `device.json`、`outputs-<deviceId>.json`、`receiver-plans\<fp>.json` 与 `last-receiver.txt`，同步撤销用户态及 **LocalSystem `ScreenBridgeCapture` 服务槽位**中的 Sunshine 证书，并回收该接收端占用的虚拟副屏（本机无其他在用接收端时将窗口召回主屏并清理残留空闲 MttVDD 虚拟屏）。
+- **同 IP 接收端重装 / 身份变更识别与一键重新配对**：
+  - 精准区分网络离线、**TLS 证书指纹变化**（如 Android / 接收端卸载重装或清数据后保留同 IP）与 **配对已失效（`AUTH_EXPIRED`）**，左栏与顶栏清晰显示 **「需重新配对」** 暖色状态徽章与原因说明，不再误报「离线」并停止后台无效重试。
+  - 右侧主操作按钮自动切换为 **「重新配对」**（左栏右键菜单亦随时可用），点击后弹出预填该 IP 且光标直达 6 位配对码框的配对对话框，继续严守 TLS 公钥指纹固定安全边界（不静默信任新证书）。
+  - 同 IP 使用新 6 位码重配成功后，自动解除旧会话挂起自连标记、仅对全新重装身份继承安全通用偏好（不盲目沿用旧屏幕勾选与 `ResumeRequested`），并自动清理旧指纹/旧 `DeviceId` 遗留的映射文件、草稿、虚拟屏预留与 Sunshine 证书。
+- **验证范围**：通过全套 Go 单元测试、Windows 发送端与接收端单元测试（新增删除接收端存储/证书清理、路径穿越围栏、畸形 JSON 容错、`IsIdentityMismatch` 判定与 `CleanupReplacedIdentity` 单元测试，0 警告 0 错误）及两轮 `agy` 独立安全/并发审查（全部建议已落实修复）。
 
 ### 下载
 
@@ -31,19 +26,14 @@
 
 ### Changes and verification scope
 
-- **Apple AirPlay & Android / Xiaomi DLNA casting on Wyse 3040 receiver**:
-  - **Apple AirPlay (iPhone / iPad / Mac)**: Managed `uxplay` lifecycle using GStreamer `i965` VA-API hardware decoding and `avahi-daemon` discovery, continuously pinned borderless (`xdotool` + `xprop`) to the exact target display geometry.
-  - **Android / Xiaomi DLNA MediaRenderer**: Built-in Go SSDP (`239.255.255.250:1900`, LAN-only and rate-limited) + UPnP `AVTransport:1` / `RenderingControl:1` SOAP server compatible with in-app TV Cast buttons (Bilibili, Xiaomi Gallery/Video, iQiyi, etc.). Media plays via hardened `mpv` (`--hwdec=vaapi --vo=gpu --no-border --ytdl=no --load-scripts=no --demuxer-lavf-o=protocol_whitelist=http,https,tcp,tls,crypto`) pinned strictly to the target monitor geometry, with syntax + non-canonical IP + loopback/link-local/port-`47995` + DNS-resolved SSRF protection.
-- **Smart multi-display idle-first arbitration (never interrupts active Windows extended displays)**:
-  - All online displays idle → targets the primary display (`ScreenBridge`).
-  - One display extending Windows while another online display is idle → automatically routes AirPlay and DLNA strictly to the idle online display (`ScreenBridge (<connector>)`, capping AirPlay resolution hint to 1080p during concurrent Windows streaming) without disturbing the Windows extended display.
-  - All online displays extending Windows → automatically suspends AirPlay and sends DLNA `ssdp:byebye`, resuming immediately once any display becomes idle.
-  - Keeps DPMS awake during active casting, enforces at most one active external cast at a time, returns `409 CAST_IN_USE` if Windows targets a cast-occupied display (displayed as "AirPlay casting" / "DLNA casting" on Windows while remaining idle displays can still be extended), allows paired hosts to stop casting via `POST /v3/cast/stop`, and hides only the casting display's standby overlay on Wyse.
-- **Non-breaking upgrades & enabling on existing Wyse receivers**: Casting runtime packages are declared under `Recommends:` so existing OTA `dpkg -i` upgrades never fail. Fresh `sudo apt install` installs them automatically; existing OTA-upgraded Wyse devices can enable AirPlay/DLNA anytime with:
-  ```bash
-  sudo apt update && sudo apt install uxplay avahi-daemon mpv xdotool gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-vaapi
-  ```
-- **Verification scope**: Passed all Go unit tests (including multi-display idle arbitration, DLNA SSRF/XML/UTF-8, and conflict tests), `go vet`, Linux `amd64` cross-build, `receiver.py` syntax check, Windows host & receiver test suites (0 warnings / 0 errors), and independent `agy` security & concurrency review (all 12 findings fixed). On-device Wyse 3040 dual-display concurrent Windows + AirPlay/DLNA playback should be validated on target hardware after upgrading.
+- **Receiver deletion with full local config, cert & virtual display cleanup on Windows host**:
+  - **Three unified entry points**: Added a subtle **Remove** button next to Refresh in the receiver header card, added a dark-themed **right-click context menu** on every left-sidebar receiver card (**Open receiver / Re-pair… / Remove receiver…**) so offline or obsolete entries can be removed directly, and renamed the Settings danger-zone action to **Remove receiver**.
+  - **Safe confirmation & complete cleanup**: Prompts for confirmation without blocking background polling, stops active outputs and attempts remote unpair (gracefully falling back to local cleanup when offline), removes `receivers\<ip>\`, matching legacy `device.json`, `outputs-<deviceId>.json`, `receiver-plans\<fp>.json`, and `last-receiver.txt`, revokes Sunshine client certificates across both user-mode slots and **LocalSystem `ScreenBridgeCapture` service slots**, and reclaims unused MttVDD virtual displays (safely recalling open windows to the primary display first when no other receiver is extending).
+- **Same-IP receiver reinstall / identity change detection & one-click Re-pair**:
+  - Accurately distinguishes true network offline state from **TLS certificate fingerprint changes** (e.g., Android/receiver reinstalled or cleared at the same IP) and **revoked pairing (`AUTH_EXPIRED`)**, displaying a clear **Re-pair needed** warning badge instead of misleadingly showing **Offline**, and halting fruitless background reconnect loops.
+  - Switches the primary action button directly to **Re-pair** (also available via sidebar context menu), opening the pairing dialog with the IP pre-filled and focus directly in the 6-digit code box while preserving strict SPKI SHA-256 TLS pinning (never silently trusting a changed certificate).
+  - After re-pairing at the same IP with a new 6-digit code, automatically clears stale pending-resume state, inherits safe general preferences for freshly reinstalled identities (without carrying over `ResumeRequested` or stale display selections), and cleans up orphaned files, drafts, virtual display reservations, and Sunshine certificates belonging to the replaced identity.
+- **Verification scope**: Passed all Go, Windows host, and Windows receiver unit tests (including new tests for receiver deletion storage/cert cleanup, path-traversal guards, malformed JSON handling, `IsIdentityMismatch`, and `CleanupReplacedIdentity`, 0 warnings / 0 errors), plus two independent `agy` security & concurrency reviews with all findings fixed.
 
 ### Downloads
 

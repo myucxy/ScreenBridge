@@ -104,4 +104,40 @@ static class ScreenBridgeTheme
         }
         foreach(Control child in control.Controls)Apply(child,primary);
     }
+
+    sealed class DarkMenuColorTable : ProfessionalColorTable
+    {
+        public override Color ToolStripDropDownBackground => Panel;
+        public override Color MenuBorder => Border;
+        public override Color MenuItemBorder => Border;
+        public override Color MenuItemSelected => ButtonHover;
+        public override Color MenuItemSelectedGradientBegin => ButtonHover;
+        public override Color MenuItemSelectedGradientEnd => ButtonHover;
+        public override Color ImageMarginGradientBegin => Panel;
+        public override Color ImageMarginGradientMiddle => Panel;
+        public override Color ImageMarginGradientEnd => Panel;
+        public override Color SeparatorDark => SubtleDivider;
+        public override Color SeparatorLight => SubtleDivider;
+    }
+
+    sealed class DarkMenuRenderer() : ToolStripProfessionalRenderer(new DarkMenuColorTable())
+    {
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+        {
+            if (!SystemInformation.HighContrast && e.Item is ToolStripMenuItem item)
+                e.TextColor = !item.Enabled ? DisabledInk : item.Tag as string == "Danger" ? DangerInk : Ink;
+            base.OnRenderItemText(e);
+        }
+    }
+
+    static readonly DarkMenuRenderer MenuRenderer = new();
+
+    internal static void Apply(ContextMenuStrip menu)
+    {
+        if (SystemInformation.HighContrast) return;
+        menu.Renderer = MenuRenderer;
+        menu.BackColor = Panel;
+        menu.ForeColor = Ink;
+        menu.ShowImageMargin = false;
+    }
 }

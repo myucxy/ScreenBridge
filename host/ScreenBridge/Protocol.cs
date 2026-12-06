@@ -76,6 +76,13 @@ public sealed class BoxClient : IDisposable
         Fingerprint=fingerprint;
     }
     internal BoxClient AtAddress(System.Net.IPAddress address)=>new(address.ToString(),Fingerprint,_token);
+    internal static bool IsIdentityMismatch(Exception error)
+    {
+        var current=error;
+        for(var depth=0;depth<8&&current is not null;depth++,current=current.InnerException)
+            if(current is System.Security.Authentication.AuthenticationException)return true;
+        return false;
+    }
     async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null)
     {
         using var request=new HttpRequestMessage(method,path);

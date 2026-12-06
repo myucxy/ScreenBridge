@@ -361,7 +361,7 @@ sealed partial class MainWindow : Form
                 try
                 {
                     await client.HostDisplayPower(asleep,deadline.Token);
-                    _powerSent[address]=(asleep,Environment.TickCount64);
+                    if(_pairedReceivers.ContainsKey(address))_powerSent[address]=(asleep,Environment.TickCount64);
                 }
                 catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException or ObjectDisposedException) { }
             }));
@@ -451,7 +451,8 @@ sealed partial class MainWindow : Form
                 row.Cells[2].ToolTipText=string.Join("\n",new[]{actual,stream,scaling}.Where(text=>text.Length>0));
                 row.Cells[1].ToolTipText=display.SharedEdid?Text("此 EDID 由多台显示器共用，按接收端接口区分。", "Multiple displays share this EDID. The receiver uses the port to distinguish them."):actual;
                 var castOnDisplay=_box?.ExternalCast is { } cast && cast.State=="active" && cast.Connector==display.Connector ? cast : null;
-                row.Cells[3].Value=_offlineReceivers.Contains(Client.Address.ToString())?Text("上次记录","Last seen"):
+                var currentAddr=Client.Address.ToString();
+                row.Cells[3].Value=_offlineReceivers.Contains(currentAddr)||_repairReasons.ContainsKey(currentAddr)?Text("上次记录","Last seen"):
                     display.LinkBad?Text("显示链路恢复中", "Recovering display link"):
                     castOnDisplay is not null?(castOnDisplay.Protocol=="airplay"?Text("AirPlay 投屏中","AirPlay casting"):Text("DLNA 投屏中","DLNA casting")):
                     error??(ReceiverPlaybackBlocked?Text("暂不可播放", "Playback unavailable"):
@@ -585,54 +586,120 @@ sealed partial class MainWindow : Form
         }
     }
 
-    async Task Unpair()
+    bool ConfirmRemoveReceiver(string address)
     {
-        var client=Client;
-        var address=client.Address.ToString();
-        string? knownDeviceId=_box?.DeviceId;
-        var remoteUnpaired=false;
+        IWin32Window owner = _settingsWindow is { Visible: true, IsDisposed: false } ? _settingsWindow : this;
+        var confirm = MessageBox.Show(owner,
+            Text($"确定要删除接收端 {address} 吗？\n\n将断开该接收端的扩展连接、撤销配对授权，并清理本机保存的显示器映射、偏好配置与未使用的虚拟副屏。",
+                $"Remove receiver {address}?\n\nThis disconnects active outputs for this receiver, revokes pairing access, and cleans up saved display mappings, preferences, and unused virtual displays."),
+            Text("删除接收端", "Remove receiver"),
+            MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        return confirm == DialogResult.Yes;
+    }
+
+    async Task PromptRemoveReceiver(string address)
+    {
+        if (_userBusy || _connectCancellation is not null || !_pairedReceivers.ContainsKey(address)) return;
+        if (!ConfirmRemoveReceiver(address)) return;
+        await Act(() => RemoveReceiver(address, skipConfirmation: true), userAction: true);
+    }
+
+    async Task RemoveReceiver(string address, bool skipConfirmation = false)
+    {
+        if (_connectCancellation is not null || !_pairedReceivers.TryGetValue(address, out var client)) return;
+        if (!skipConfirmation && !ConfirmRemoveReceiver(address)) return;
+
+        var isSelected = _client == client;
+        var controller = _outputControllers.GetValueOrDefault(address);
+        string? knownDeviceId = _inventories.GetValueOrDefault(address)?.DeviceId
+            ?? _receiverInfo.GetValueOrDefault(address)?.DeviceId
+            ?? _receiverDeviceIds.GetValueOrDefault(address);
+        var remoteUnpaired = false;
+        var hadLegacy = isSelected && _desiredConnection;
+
+        if (hadLegacy)
+        {
+            _desiredConnection = false;
+            if (_capture.Available && _capture.Pairing.Configured && knownDeviceId is { Length: 32 } && _capture.Running)
+            {
+                try { await _capture.Pairing.Revoke(knownDeviceId); }
+                catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException) { }
+            }
+            if (_desiredVideoPort != 0) _capture.Stop();
+            ReleaseLegacyDisplay();
+        }
+        _resumePending.Remove(address);
+        _powerSent.Remove(address);
+
         try
         {
-            if(_receiverInfo.GetValueOrDefault(address)?.ExclusiveSession!=true||client.HasLease)await Pause();
-            var managed=_capture.Available;
-            if(managed&&_capture.Pairing.Configured)
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            if (hadLegacy || controller?.Requested == true || client.HasLease || _receiverInfo.GetValueOrDefault(address)?.ExclusiveSession != true)
             {
-                var info=await client.Info();
-                knownDeviceId=info.DeviceId;
-                if(SetupPayload.Bundled)await _setup.Prepare(extend:false);
-                await _capture.EnsureStarted("mirror",client.Address);
-                await _capture.Pairing.Revoke(info.DeviceId);
+                try { await client.Stop(deadline.Token); }
+                catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException) { }
+            }
+            controller?.Stop();
+            if (knownDeviceId is null)
+            {
+                try { knownDeviceId = (await client.Info(deadline.Token)).DeviceId; }
+                catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException) { }
+            }
+            await client.Unpair(deadline.Token);
+            remoteUnpaired = true;
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException)
+        {
+            controller?.Stop();
+        }
+        finally
+        {
+            controller?.Stop();
+            if (client.HasLease) await ReleaseReceiverLease(client);
+        }
+
+        // Revoke device certificate from any LocalSystem CaptureService slots independently of remote timeout.
+        if (knownDeviceId is { Length: 32 })
+        {
+            if (_capture.Available && _capture.Pairing.Configured && !_desiredConnection && _capture.Running)
+            {
+                try { await _capture.Pairing.Revoke(knownDeviceId); }
+                catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException) { }
                 _capture.Stop();
             }
-            await client.Unpair();
-            remoteUnpaired=true;
+            await CaptureService.TryRevokeDeviceAsync(knownDeviceId);
         }
-        catch(Exception error) when(error is HttpRequestException or OperationCanceledException)
+
+        // Reclaim virtual displays owned by this receiver (unconditionally trimming released slots,
+        // and detaching any remaining idle MttVDD virtual displays if no other receiver is extending).
+        if (knownDeviceId is { Length: 32 })
         {
-            _capture.Stop();
-            ReleaseLegacyDisplay();
-            _multi.Stop();
-            var confirm=MessageBox.Show(this,
-                Text($"无法联系接收端 {address}。是否仅清除 Windows 本机保存的配对记录？\n（接收端恢复在线后可在其界面或重装后重新配对。）",
-                    $"Could not reach receiver {address}. Remove the saved pairing on this Windows PC anyway?"),
-                Text("移除离线接收端","Remove offline receiver"),
-                MessageBoxButtons.YesNo,MessageBoxIcon.Question);
-            if(confirm!=DialogResult.Yes)throw;
+            _reservations.TrackPreviousBindings(MultiDisplay.ReadSavedBindings(_settingsFolder, knownDeviceId));
+            _reservations.Release(knownDeviceId);
         }
+        var anyOtherActive = _desiredConnection || _outputControllers.Any(pair => pair.Key != address && pair.Value.Requested);
+        if (!anyOtherActive)
+        {
+            ReleaseLegacyDisplay();
+            _reservations.TrackActiveDisplays();
+        }
+        _reservations.Trim();
+
         _preferences.Remove(client);
         _drafts.Remove(client.Fingerprint);
-        if(knownDeviceId is {Length:32})_multi.RevokeOfflineOutputPairings(knownDeviceId);
+        CleanupReceiverStorage(_settingsFolder, address, client.Fingerprint, knownDeviceId);
         ForgetReceiverAddress(address);
-        var directory=PairedFolder(address);
-        var saved=Path.Combine(directory,"device.json");
-        if(File.Exists(saved))File.Delete(saved);
-        if(File.Exists(_path)&&LegacyAddress()==address)File.Delete(_path);
-        SelectReceiver(_pairedReceivers.Keys.Order(StringComparer.Ordinal).FirstOrDefault());
+
+        if (isSelected)
+            SelectReceiver(_pairedReceivers.Keys.Order(StringComparer.Ordinal).FirstOrDefault());
         UpdateProfiles();
+        UpdateDashboard();
         SyncStartup();
-        SetStatus(()=>!remoteUnpaired?Text("已移除本机配对记录（接收端当时离线）。","Removed local pairing record (receiver was offline)."):
-            _capture.Available?Text("配对与串流授权已撤销。", "Pairing and streaming access were revoked."):
-            Text("控制配对已撤销。旧版 Sunshine 的视频授权可在其管理页中撤销。", "The receiver is unpaired. Revoke its video access in the legacy Sunshine settings."));
+        SetStatus(() => !remoteUnpaired
+            ? Text($"已删除接收端 {address}，并清理本机配置与空闲虚拟屏（接收端当时离线）。", $"Removed receiver {address} and cleaned up local settings and unused virtual displays (receiver was offline).")
+            : _capture.Available
+                ? Text($"已删除接收端 {address}，配对授权、本机配置与空闲虚拟屏均已清理。", $"Removed receiver {address} and cleaned up pairing, local settings, and unused virtual displays.")
+                : Text($"已删除接收端 {address} 并清理本机配置。旧版 Sunshine 的视频授权可在其管理页中撤销。", $"Removed receiver {address} and cleaned up local settings. Revoke its video access in legacy Sunshine settings if needed."));
     }
 
     async Task<BoxInfo> RequireManagedReceiver()
@@ -717,12 +784,33 @@ sealed partial class MainWindow : Form
             }
             _receiverInfo[address]=info;
             _inventories[address]=status;
+            if(info.DeviceId is {Length:32} deviceId&&_receiverDeviceIds.GetValueOrDefault(address)!=deviceId)
+            {
+                _receiverDeviceIds[address]=deviceId;
+                try { SavePairing(PairedFolder(address),address,client.Fingerprint,client.PairingToken,deviceId); }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+            }
             _offlineReceivers.Remove(address);
+            _repairReasons.Remove(address);
             return status;
         }
         catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException)
         {
-            _offlineReceivers.Add(address);
+            if(BoxClient.IsIdentityMismatch(error))
+            {
+                _repairReasons[address]="IDENTITY_CHANGED";
+                _offlineReceivers.Remove(address);
+            }
+            else if(error is BoxRequestException { Code: "AUTH_EXPIRED" })
+            {
+                _repairReasons[address]="AUTH_EXPIRED";
+                _offlineReceivers.Remove(address);
+            }
+            else
+            {
+                _repairReasons.Remove(address);
+                _offlineReceivers.Add(address);
+            }
             throw;
         }
     }
@@ -739,7 +827,9 @@ sealed partial class MainWindow : Form
         catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException)
         {
             UpdateOutputList();
-            throw new InvalidOperationException(error is BoxRequestException?error.Message:
+            throw new InvalidOperationException(
+                BoxClient.IsIdentityMismatch(error)?Text("此 IP 的接收端证书已变化（可能已重装或更换设备），请点击「重新配对」。","The receiver identity at this IP changed (reinstalled or replaced). Select Re-pair."):
+                error is BoxRequestException?error.Message:
                 Text("接收端暂时无法连接，请检查网络后刷新。","Receiver is unavailable. Check the network and refresh."),error);
         }
         _outputCapability=_receiverInfo[client.Address.ToString()].OutputStreaming;
@@ -880,11 +970,13 @@ sealed partial class MainWindow : Form
 
     async Task HandleUnavailable(BoxClient client,MultiDisplay controller)
     {
+        var address=client.Address.ToString();
         var requested=controller.Requested;
-        controller.Unreachable();
+        if(_repairReasons.ContainsKey(address))controller.Stop();
+        else controller.Unreachable();
         if(requested&&!controller.Requested)
         {
-            if(_preferences.Read(client).ResumeRequested)_resumePending.Add(client.Address.ToString());
+            if(!_repairReasons.ContainsKey(address)&&_preferences.Read(client).ResumeRequested)_resumePending.Add(address);
             await ReleaseReceiverLease(client);
         }
     }
@@ -927,6 +1019,12 @@ sealed partial class MainWindow : Form
             {
                 _resumePending.Remove(address);
                 if(client==_client)SetStatus(()=>Error("RECEIVER_IN_USE"));
+            }
+            catch(Exception error) when(BoxClient.IsIdentityMismatch(error)||error is BoxRequestException { Code: "AUTH_EXPIRED" })
+            {
+                _resumePending.Remove(address);
+                _unverifiedPlans.Remove(address);
+                UpdateDashboard();
             }
             catch(Exception error) when(error is InvalidOperationException or HttpRequestException or OperationCanceledException or IOException or System.ComponentModel.Win32Exception)
             {
@@ -1227,22 +1325,101 @@ sealed partial class MainWindow : Form
         WindowsDisplay.Recall(target);
         if(WindowsDisplay.DetachVirtualDisplay(target))_legacyDisplay=null;
     }
-    record HostState(string Ip,string Fingerprint,string EncryptedToken);
-    internal static void SavePairing(string folder,string ip,string fingerprint,string token)
+    record HostState(string Ip,string Fingerprint,string EncryptedToken,string? DeviceId=null);
+    internal static void SavePairing(string folder,string ip,string fingerprint,string token,string? deviceId=null)
     {
         Directory.CreateDirectory(folder);
         var temporary=Path.Combine(folder,$"device-{Guid.NewGuid():N}.tmp");
         try
         {
-            File.WriteAllText(temporary,JsonSerializer.Serialize(new HostState(ip,fingerprint,Protect(token))));
+            File.WriteAllText(temporary,JsonSerializer.Serialize(new HostState(ip,fingerprint,Protect(token),deviceId)));
             File.Move(temporary,Path.Combine(folder,"device.json"),overwrite:true);
         }
         finally { if(File.Exists(temporary))File.Delete(temporary); }
     }
-    internal static (string Ip,string Fingerprint,BoxClient Client) ReadPairing(string path)
+    internal static (string Ip,string Fingerprint,BoxClient Client,string? DeviceId) ReadPairing(string path)
     {
         var state=JsonSerializer.Deserialize<HostState>(File.ReadAllText(path)) ?? throw new InvalidDataException();
-        return (state.Ip,state.Fingerprint,new BoxClient(state.Ip,state.Fingerprint,Unprotect(state.EncryptedToken)));
+        return (state.Ip,state.Fingerprint,new BoxClient(state.Ip,state.Fingerprint,Unprotect(state.EncryptedToken)),state.DeviceId);
+    }
+    internal static void CleanupReceiverStorage(string settingsFolder,string address,string fingerprint,string? deviceId)
+    {
+        if(IPAddress.TryParse(address,out var parsed))
+        {
+            var canonical=parsed.ToString();
+            var receiversRoot=Path.GetFullPath(Path.Combine(settingsFolder,"receivers"));
+            var receiverDir=Path.GetFullPath(Path.Combine(receiversRoot,canonical));
+            if(receiverDir.StartsWith(receiversRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase)&&Directory.Exists(receiverDir))
+            {
+                try { Directory.Delete(receiverDir,recursive:true); }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException)
+                {
+                    var deviceFile=Path.Combine(receiverDir,"device.json");
+                    try { if(File.Exists(deviceFile))File.Delete(deviceFile); }
+                    catch(Exception inner) when(inner is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            var legacyPath=Path.Combine(settingsFolder,"device.json");
+            if(File.Exists(legacyPath))
+            {
+                try
+                {
+                    var legacyIp=JsonSerializer.Deserialize<HostState>(File.ReadAllText(legacyPath))?.Ip;
+                    if(IPAddress.TryParse(legacyIp,out var legacyParsed)&&legacyParsed.Equals(parsed))
+                        File.Delete(legacyPath);
+                }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException) { }
+            }
+        }
+        if(fingerprint is {Length:64}&&fingerprint.All(Uri.IsHexDigit))
+        {
+            var plansRoot=Path.GetFullPath(Path.Combine(settingsFolder,"receiver-plans"));
+            var planPath=Path.GetFullPath(Path.Combine(plansRoot,fingerprint+".json"));
+            if(planPath.StartsWith(plansRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+            {
+                foreach(var candidate in new[]{planPath,planPath+".pending"})
+                {
+                    try { if(File.Exists(candidate))File.Delete(candidate); }
+                    catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            var lastPath=Path.Combine(settingsFolder,"last-receiver.txt");
+            if(File.Exists(lastPath))
+            {
+                try
+                {
+                    if(StringComparer.OrdinalIgnoreCase.Equals(File.ReadAllText(lastPath).Trim(),fingerprint))
+                        File.Delete(lastPath);
+                }
+                catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        MultiDisplay.DeleteSavedBindings(settingsFolder,deviceId);
+        MultiDisplay.RevokeOfflinePairings(settingsFolder,deviceId);
+    }
+
+    internal static void CleanupReplacedIdentity(string settingsFolder,string oldFingerprint,string? oldDeviceId,string newFingerprint,string? newDeviceId)
+    {
+        if(oldFingerprint is {Length:64}&&oldFingerprint.All(Uri.IsHexDigit)&&
+            !StringComparer.OrdinalIgnoreCase.Equals(oldFingerprint,newFingerprint))
+        {
+            var plansRoot=Path.GetFullPath(Path.Combine(settingsFolder,"receiver-plans"));
+            var planPath=Path.GetFullPath(Path.Combine(plansRoot,oldFingerprint+".json"));
+            if(planPath.StartsWith(plansRoot+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase))
+            {
+                foreach(var candidate in new[]{planPath,planPath+".pending"})
+                {
+                    try { if(File.Exists(candidate))File.Delete(candidate); }
+                    catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+                }
+            }
+        }
+        if(oldDeviceId is {Length:32}&&oldDeviceId.All(Uri.IsHexDigit)&&
+            !StringComparer.OrdinalIgnoreCase.Equals(oldDeviceId,newDeviceId))
+        {
+            MultiDisplay.DeleteSavedBindings(settingsFolder,oldDeviceId);
+            MultiDisplay.RevokeOfflinePairings(settingsFolder,oldDeviceId);
+        }
     }
     string PairedFolder(string address)=>Path.Combine(_settingsFolder,"receivers",IPAddress.Parse(address).ToString());
 
@@ -1311,6 +1488,7 @@ sealed partial class MainWindow : Form
                         continue;
                     }
                     RegisterReceiver(state.Client);
+                    if(state.DeviceId is {Length:32})_receiverDeviceIds[state.Client.Address.ToString()]=state.DeviceId;
                 }
                 catch { anyFailed=true; }
             }

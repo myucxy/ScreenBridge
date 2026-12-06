@@ -23,12 +23,15 @@ sealed partial class MainWindow
     readonly RoundedButton _savePlan = new() { Name="SaveDisplayPlan" };
     readonly RoundedButton _disconnectAction = new() { Name="DisconnectDisplays" };
     readonly RoundedButton _refreshAction = new();
+    readonly RoundedButton _removeReceiverAction = new() { Name="RemoveReceiver" };
     readonly RoundedButton _firstReceiverAction = new() { Name="AddFirstReceiver", AutoSize=true };
     readonly ToolTip _dashboardTips=new();
     readonly Dictionary<string,RoundedButton> _receiverButtons = new(StringComparer.Ordinal);
     readonly Dictionary<string,OutputSelection[]> _drafts = new(StringComparer.Ordinal);
     readonly Dictionary<string,BoxStatus> _inventories = new(StringComparer.Ordinal);
     readonly Dictionary<string,BoxInfo> _receiverInfo = new(StringComparer.Ordinal);
+    readonly Dictionary<string,string> _receiverDeviceIds = new(StringComparer.Ordinal);
+    readonly Dictionary<string,string> _repairReasons = new(StringComparer.Ordinal);
     readonly HashSet<string> _offlineReceivers = new(StringComparer.Ordinal);
     CancellationTokenSource? _connectCancellation;
     bool _userBusy;
@@ -127,12 +130,28 @@ sealed partial class MainWindow
         _receiverSummary.Margin=new Padding(0,3,0,0);
         header.Controls.Add(_receiverStatus,0,1);
         header.Controls.Add(_receiverSummary,0,2);
-        header.SizeChanged+=(_,_)=>_receiverSummary.MaximumSize=new Size(Math.Max(1,header.ClientSize.Width-header.Padding.Horizontal-_refreshAction.Width-_refreshAction.Margin.Horizontal),0);
+        var headerActions=Stack(FlowDirection.LeftToRight);
+        headerActions.Anchor=AnchorStyles.Right;
         WireAction(_refreshAction,"刷新","Refresh",RefreshBox);
         _refreshAction.AutoSize=true;
-        header.Controls.Add(_refreshAction,1,0);
-        header.SetRowSpan(_refreshAction,3);
-        _refreshAction.Anchor=AnchorStyles.Right;
+        _refreshAction.Margin=new Padding(0,0,8,0);
+        Bind(_removeReceiverAction,"移除","Remove");
+        _removeReceiverAction.AutoSize=true;
+        _removeReceiverAction.Margin=Padding.Empty;
+        _removeReceiverAction.Click+=async (_,_)=>{ if(_client is { } c) await PromptRemoveReceiver(c.Address.ToString()); };
+        _actionButtons.Add(_removeReceiverAction);
+        headerActions.Controls.AddRange([_refreshAction,_removeReceiverAction]);
+        header.Controls.Add(headerActions,1,0);
+        header.SetRowSpan(headerActions,3);
+        void UpdateHeaderSummaryWidth()=>_receiverSummary.MaximumSize=new Size(Math.Max(1,header.ClientSize.Width-header.Padding.Horizontal-headerActions.Width-headerActions.Margin.Horizontal-header.LogicalToDeviceUnits(12)),0);
+        header.SizeChanged+=(_,_)=>UpdateHeaderSummaryWidth();
+        headerActions.SizeChanged+=(_,_)=>UpdateHeaderSummaryWidth();
+        _translate.Add(()=>{
+            var tip=UiLanguage.Text("删除当前接收端并清理本机配置与空闲虚拟屏","Remove this receiver and clean up saved settings and unused virtual displays");
+            _removeReceiverAction.AccessibleName=UiLanguage.Text("删除接收端","Remove receiver");
+            _dashboardTips.SetToolTip(_removeReceiverAction,tip);
+            UpdateHeaderSummaryWidth();
+        });
         content.Controls.Add(header);
         var emptyState=new RoundedCard { Name="ReceiverEmptyState", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(22,24,22,24), Margin=Padding.Empty };
         var emptyTitle=SectionTitle("连接第一台接收端","Connect your first receiver");
@@ -731,12 +750,11 @@ sealed partial class MainWindow
         dangerRow.ColumnStyles.Add(new(SizeType.Percent,100));
         dangerRow.ColumnStyles.Add(new(SizeType.AutoSize));
         var dangerHint=new Label { Tag="SettingsHint", AutoSize=true, Anchor=AnchorStyles.Left, Margin=new Padding(0,4,12,0) };
-        Bind(dangerHint,"移除当前接收端的控制配对与串流授权（离线时也可仅清除本机记录）。","Remove pairing and streaming access for the selected receiver.");
-        var unpair=(RoundedButton)ActionButton("取消配对","Unpair",Unpair);
-        unpair.Danger=true;
-        unpair.Margin=Padding.Empty;
-        unpair.MinimumSize=new Size(96,34);
-        unpair.Anchor=AnchorStyles.Right;
+        Bind(dangerHint,"删除当前接收端、撤销配对授权，并清理本机保存的配置与空闲虚拟屏（离线时也可清理）。","Remove the selected receiver, revoke pairing access, and clean up saved settings and unused virtual displays.");
+        var unpair=new RoundedButton { Name="SettingsRemoveReceiver", AutoSize=true, Danger=true, Margin=Padding.Empty, MinimumSize=new Size(96,34), Anchor=AnchorStyles.Right };
+        Bind(unpair,"删除接收端","Remove receiver");
+        unpair.Click+=async (_,_)=>{ if(_client is { } c) await PromptRemoveReceiver(c.Address.ToString()); };
+        _actionButtons.Add(unpair);
         dangerRow.Controls.Add(dangerHint,0,0);
         dangerRow.Controls.Add(unpair,1,0);
         dangerRow.Layout+=(_,_)=>dangerHint.MaximumSize=new Size(Math.Max(1,dangerRow.ClientSize.Width-unpair.Width-dangerHint.Margin.Horizontal-unpair.Margin.Horizontal-dangerRow.LogicalToDeviceUnits(4)),0);
@@ -797,13 +815,38 @@ sealed partial class MainWindow
                     var initWidth=_receiverNavigation.ClientSize.Width>0?_receiverNavigation.ClientSize.Width:ScaleWidth(182);
                     button=new RoundedButton { Width=Math.Max(1,initWidth), Height=ScaleWidth(54), TextAlign=ContentAlignment.MiddleLeft, Margin=new Padding(0,0,0,ScaleWidth(6)) };
                     ScreenBridgeTheme.Apply(button,_primaryAction);
-                    button.Click+=async (_,_)=>{if(!_userBusy)await Act(()=>OpenReceiver(address),userAction:true);};
+                    var targetAddress=address;
+                    button.Click+=async (_,_)=>{if(!_userBusy)await Act(()=>OpenReceiver(targetAddress),userAction:true);};
+                    var menu=new ContextMenuStrip();
+                    ScreenBridgeTheme.Apply(menu);
+                    var selectItem=new ToolStripMenuItem();
+                    selectItem.Click+=async (_,_)=>{if(!_userBusy)await Act(()=>OpenReceiver(targetAddress),userAction:true);};
+                    var repairItem=new ToolStripMenuItem();
+                    repairItem.Click+=async (_,_)=>{if(!_userBusy&&_connectCancellation is null)await Act(()=>ShowAddReceiver(targetAddress),userAction:true);};
+                    var removeItem=new ToolStripMenuItem { Tag="Danger" };
+                    removeItem.Click+=async (_,_)=>await PromptRemoveReceiver(targetAddress);
+                    menu.Items.Add(selectItem);
+                    menu.Items.Add(repairItem);
+                    menu.Items.Add(new ToolStripSeparator());
+                    menu.Items.Add(removeItem);
+                    menu.Opening+=(_,_)=>{
+                        var busy=_userBusy||_connectCancellation is not null;
+                        selectItem.Text=UiLanguage.Text("切换到此接收端","Open receiver");
+                        selectItem.Enabled=!busy&&targetAddress!=_client?.Address.ToString();
+                        repairItem.Text=UiLanguage.Text("重新配对…","Re-pair…");
+                        repairItem.Enabled=!busy;
+                        removeItem.Text=UiLanguage.Text("删除接收端…","Remove receiver…");
+                        removeItem.Enabled=!busy;
+                    };
+                    button.ContextMenuStrip=menu;
+                    button.Disposed+=(_,_)=>menu.Dispose();
                     _receiverNavigation.Controls.Add(button);
                     _receiverButtons.Add(address,button);
                 }
                 var selected=address==_client?.Address.ToString();
                 var active=_outputControllers[address].Requested;
-                var status=_offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
+                var status=_repairReasons.ContainsKey(address)?UiLanguage.Text("需重新配对","Re-pair needed"):
+                    _offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
                     _inventories.GetValueOrDefault(address)?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
                     active?UiLanguage.Text("扩展桌面","Extending"):_inventories.ContainsKey(address)?UiLanguage.Text("在线","Online"):
                     UiLanguage.Text("已配对","Paired");
@@ -833,6 +876,15 @@ sealed partial class MainWindow
         var active=status.Displays?.Where(display=>display.Active).ToArray()??[];
         var mode=active.FirstOrDefault(display=>display.Primary)?.Current;
         var blockers=status.PlaybackBlockers??[];
+        if(blockers.Contains("PREVIEW_ANDROID_CONTROL_ONLY",StringComparer.Ordinal))
+            return Text("Android 接收端已配对。此预览提供配对和显示器信息，串流播放正在开发。",
+                "Android receiver paired. This preview provides pairing and display information. Streaming playback is in development.");
+        if(blockers.Contains("PREVIEW_ANDROID_PLAYER_UNAVAILABLE",StringComparer.Ordinal))
+            return Text("请在 Android 上打开等待页，并确认设备支持当前档位的 H.264 解码。",
+                "Open the Android standby page and check H.264 decoder support for the current display mode.");
+        if(blockers.Contains("PREVIEW_ANDROID_MODE_UNSUPPORTED",StringComparer.Ordinal))
+            return Text("Android 播放预览支持 24–60 Hz、像素总数不超过 1920 × 1080 的显示模式。",
+                "Android playback preview supports 24–60 Hz and up to 1920 × 1080 total pixels.");
         bool Blocked(string code,bool inferred=false)=>blockers.Contains(code,StringComparer.Ordinal)||blockers.Length==0&&inferred;
         var reasons=new List<string>();
         if(Blocked("PREVIEW_SINGLE_DISPLAY_REQUIRED",active.Length!=1))
@@ -856,26 +908,34 @@ sealed partial class MainWindow
         _receiverEmptyState.Visible=_pairedReceivers.Count==0;
         _displayWorkspace.Visible=_pairedReceivers.Count>0;
         UpdateSettingsReceiver(address);
-        var offline=address is not null&&_offlineReceivers.Contains(address);
-        var receiverInUse=!offline&&_box?.Usage=="busy";
+        var repairReason=address is not null?_repairReasons.GetValueOrDefault(address):null;
+        var needsRepair=repairReason is not null;
+        var offline=!needsRepair&&address is not null&&_offlineReceivers.Contains(address);
+        var receiverInUse=!offline&&!needsRepair&&_box?.Usage=="busy";
         var count=_box?.Displays?.Count(output=>output.Modes is {Length:>0})??0;
         _receiverTitle.Text=address??UiLanguage.Text("局域网扩展屏","LAN displays");
-        _receiverStatus.Visible=address is not null&&(_box is not null||offline);
-        _receiverStatus.Text=offline?UiLanguage.Text("离线","Offline"):
+        _receiverStatus.Visible=address is not null&&(_box is not null||offline||needsRepair);
+        _receiverStatus.Text=needsRepair?UiLanguage.Text("需重新配对","Re-pair needed"):
+            offline?UiLanguage.Text("离线","Offline"):
             receiverInUse?UiLanguage.Text("使用中","In use"):UiLanguage.Text("在线","Online");
         if(!SystemInformation.HighContrast)
         {
-            _receiverStatus.ForeColor=offline?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
-            _receiverStatus.FillColor=offline?ScreenBridgeTheme.NeutralFill:ScreenBridgeTheme.LiveFill;
+            _receiverStatus.ForeColor=needsRepair?ScreenBridgeTheme.Warning:offline?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
+            _receiverStatus.FillColor=needsRepair?ScreenBridgeTheme.DangerSurface:offline?ScreenBridgeTheme.NeutralFill:ScreenBridgeTheme.LiveFill;
         }
         _receiverSummary.Text=address is null?UiLanguage.Text("从左侧添加接收端。","Add a receiver from the sidebar."):
+            repairReason=="IDENTITY_CHANGED"?UiLanguage.Text("检测到此 IP 的接收端已重装或身份已变化，请重新输入 6 位配对码。","The receiver at this IP appears reinstalled or its identity changed. Enter its new 6-digit pairing code."):
+            needsRepair?UiLanguage.Text("接收端已清除本机配对授权，请重新输入 6 位配对码。","This computer's pairing was revoked on the receiver. Enter its new 6-digit pairing code."):
             offline?UiLanguage.Text("显示上次读取的屏幕信息","Showing last known displays"):
             receiverInUse?UiLanguage.Text("另一台电脑正在使用此接收端。","Another computer is using this receiver."):
             ReceiverPlaybackBlocked?PlaybackExplanation(_box):
             _box is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
             UiLanguage.Text($"已接入 {count} 块显示器",$"Displays attached: {count}");
         _refreshAction.Visible=client is not null;
+        _removeReceiverAction.Visible=client is not null;
+        _removeReceiverAction.Enabled=client is not null&&!_userBusy&&_connectCancellation is null;
         _emptyDisplays.Text=client is null?UiLanguage.Text("配对后可以勾选要扩展的显示器。","Pair a receiver to select displays."):
+            needsRepair?UiLanguage.Text("重新配对后将自动读取此接收端的显示器。","Displays will load automatically after re-pairing."):
             offline?UiLanguage.Text("没有已读取的显示器信息。","No previous display information is available."):
             _box is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
             UiLanguage.Text("当前没有可用的显示器。","No displays are available.");
@@ -893,7 +953,7 @@ sealed partial class MainWindow
         var available=outputMode&&_box is { } box?(saved with { Selected=plan??[] }).Eligible(box).Length:0;
         var adjust=applying||draft is not null&&active;
         var retry=active&&_multi.Errors.Count>0;
-        _primaryDisconnect=active&&!adjust&&!retry;
+        _primaryDisconnect=!needsRepair&&active&&!adjust&&!retry;
         _planState.Text=!outputMode?"":draft is not null?UiLanguage.Text("有未保存更改","Unsaved changes"):
             saved.Selected is not null?UiLanguage.Text("已保存","Saved"):UiLanguage.Text("未保存","Not saved");
         if(!SystemInformation.HighContrast)_planState.ForeColor=draft is null?ScreenBridgeTheme.Muted:ScreenBridgeTheme.Warning;
@@ -915,6 +975,7 @@ sealed partial class MainWindow
         _disconnectAction.Visible=autoWaiting||active&&(adjust||retry||run is not null);
         _disconnectAction.Enabled=!_userBusy;
         _primaryAction.Text=run is not null?(run.IsCancellationRequested?UiLanguage.Text("正在取消…","Cancelling…"):UiLanguage.Text("取消连接","Cancel connection")):
+            needsRepair?UiLanguage.Text("重新配对","Re-pair"):
             receiverInUse?UiLanguage.Text("接收端使用中","Receiver in use"):
             ReceiverPlaybackBlocked&&!active?Text("暂不可播放", "Playback unavailable"):
             adjust?(draft is not null?UiLanguage.Text("保存并应用","Save and apply"):UiLanguage.Text("应用方案","Apply plan")):
@@ -924,8 +985,8 @@ sealed partial class MainWindow
             available>0?UiLanguage.Text($"连接 {available} 块显示器",available==1?"Connect 1 display":$"Connect {available} displays"):
             UiLanguage.Text("连接","Connect");
         _primaryAction.Enabled=run is not null?!run.IsCancellationRequested:
-            !_userBusy&&!receiverInUse&&client is not null&&(_primaryDisconnect||!ReceiverPlaybackBlocked&&!offline&&_box is not null&&(!outputMode||available>0||active&&plan is []));
-        _outputList.ReadOnly=run is not null||ReceiverPlaybackBlocked;
+            !_userBusy&&client is not null&&(needsRepair||!receiverInUse&&(_primaryDisconnect||!ReceiverPlaybackBlocked&&!offline&&_box is not null&&(!outputMode||available>0||active&&plan is [])));
+        _outputList.ReadOnly=run is not null||ReceiverPlaybackBlocked||needsRepair;
         _signIn.Enabled=_followPower.Enabled=client is not null&&!_userBusy;
     }
 
@@ -944,6 +1005,11 @@ sealed partial class MainWindow
 
     async Task DashboardConnect()
     {
+        if(_client is { } current&&_repairReasons.ContainsKey(current.Address.ToString()))
+        {
+            await ShowAddReceiver(current.Address.ToString());
+            return;
+        }
         if(_primaryDisconnect)
         {
             await Pause();
@@ -1004,10 +1070,13 @@ sealed partial class MainWindow
         UpdateDisplayDetails();
     }
 
-    Task ShowAddReceiver()
+    Task ShowAddReceiver()=>ShowAddReceiver(null);
+
+    Task ShowAddReceiver(string? initialAddress)
     {
+        var repairing=!string.IsNullOrWhiteSpace(initialAddress);
         using var dialog=new Form {
-            Name="PairReceiver", Text=UiLanguage.Text("添加接收端","Add receiver"), Icon=BrandIcon, Font=_baseFont??Font,
+            Name="PairReceiver", Text=repairing?UiLanguage.Text("重新配对接收端","Re-pair receiver"):UiLanguage.Text("添加接收端","Add receiver"), Icon=BrandIcon, Font=_baseFont??Font,
             StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(469,320),
             FormBorderStyle=FormBorderStyle.FixedDialog, MinimizeBox=false, MaximizeBox=false, ShowInTaskbar=false
         };
@@ -1017,12 +1086,14 @@ sealed partial class MainWindow
         body.ColumnStyles.Add(new(SizeType.Percent,100));
         dialog.Controls.Add(body);
         var ipLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("接收端 IPv4 地址","Receiver IPv4 address") };
-        var ip=new TextBox { Name="ReceiverIp", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), PlaceholderText="192.168.9.18", AccessibleName=ipLabel.Text };
+        var ip=new TextBox { Name="ReceiverIp", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), PlaceholderText="192.168.9.18", Text=initialAddress??"", AccessibleName=ipLabel.Text };
         var codeLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("6 位一次性连接码","Six-digit pairing code") };
         var pin=new TextBox { Name="ReceiverCode", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), MaxLength=6, AccessibleName=codeLabel.Text };
-        var note=new Label { AutoSize=true, Margin=new Padding(0,2,0,12), Text=UiLanguage.Text("输入接收端等待页上显示的 IP 地址和配对码。","Enter the address and pairing code shown on the receiver’s standby screen.") };
+        var note=new Label { AutoSize=true, Margin=new Padding(0,2,0,12), Text=repairing
+            ? UiLanguage.Text("输入该接收端等待页上显示的新 6 位配对码（旧身份残留将自动清理）。","Enter the new 6-digit pairing code shown on the receiver's standby screen (stale local records will be cleaned automatically).")
+            : UiLanguage.Text("输入接收端等待页上显示的 IP 地址和配对码。","Enter the address and pairing code shown on the receiver’s standby screen.") };
         var actions=new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Top, FlowDirection=FlowDirection.RightToLeft, WrapContents=false };
-        var next=new RoundedButton { AutoSize=true, Margin=new Padding(8,0,0,0), MinimumSize=new Size(84,34), Text=UiLanguage.Text("配对","Pair") };
+        var next=new RoundedButton { AutoSize=true, Margin=new Padding(8,0,0,0), MinimumSize=new Size(84,34), Text=repairing?UiLanguage.Text("重新配对","Re-pair"):UiLanguage.Text("配对","Pair") };
         var cancel=new RoundedButton { AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(84,34), Text=UiLanguage.Text("取消","Cancel"), DialogResult=DialogResult.Cancel };
         actions.Controls.AddRange([next,cancel]);
         body.Controls.AddRange([ipLabel,ip,codeLabel,pin,note,actions]);
@@ -1042,7 +1113,7 @@ sealed partial class MainWindow
                 dialog.ClientSize=new Size(dialog.ClientSize.Width,Math.Min(needed,maxClientH));
             }
         }
-        dialog.Shown+=(_,_)=>{FitPairDialog(this,clampLocation:true);ip.Focus();};
+        dialog.Shown+=(_,_)=>{FitPairDialog(this,clampLocation:true);if(repairing)pin.Focus();else ip.Focus();};
         dialog.DpiChanged+=(_,_)=>{WindowChrome.Apply(dialog);FitPairDialog(dialog,clampLocation:false);};
         dialog.ResizeEnd+=(_,_)=>FitPairDialog(dialog,clampLocation:true);
         string? registered=null;
@@ -1093,13 +1164,34 @@ sealed partial class MainWindow
     async Task<string> PairReceiver(IPAddress address,string pin,CancellationToken cancellation)
     {
         var key=address.ToString();
+        string? replacedFingerprint=null;
+        string? replacedDeviceId=null;
+        ReceiverPreferences? replacedPrefs=null;
         if(_pairedReceivers.TryGetValue(key,out var existing))
         {
+            replacedFingerprint=existing.Fingerprint;
+            replacedDeviceId=_inventories.GetValueOrDefault(key)?.DeviceId
+                ??_receiverInfo.GetValueOrDefault(key)?.DeviceId
+                ??_receiverDeviceIds.GetValueOrDefault(key);
+            try { replacedPrefs=_preferences.Read(existing); }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException) { }
             using var probe=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             probe.CancelAfter(TimeSpan.FromSeconds(3));
             try { await ReadInventory(existing,probe.Token);return key; }
             catch(Exception error) when((error is HttpRequestException or BoxRequestException or OperationCanceledException)&&!cancellation.IsCancellationRequested) { }
-            if(_outputControllers[key].Requested||_resumePending.Contains(key)||existing==_client&&_desiredConnection)
+            if(_repairReasons.ContainsKey(key))
+            {
+                // Receiver identity changed (reinstalled) or pairing revoked: clear stale local session flags so re-pairing succeeds.
+                _resumePending.Remove(key);
+                _outputControllers[key].Stop();
+                if(existing==_client&&_desiredConnection)
+                {
+                    _desiredConnection=false;
+                    if(_desiredVideoPort!=0)_capture.Stop();
+                    ReleaseLegacyDisplay();
+                }
+            }
+            else if(_outputControllers[key].Requested||_resumePending.Contains(key)||existing==_client&&_desiredConnection)
                 throw new InvalidOperationException(UiLanguage.Text("此地址原有扩展会话仍在工作，请先断开。","A previous session is still extending at this address. Disconnect it first."));
         }
         var result=await ShortPairing.Pair(_settingsFolder,address,pin,cancellation);
@@ -1135,13 +1227,45 @@ sealed partial class MainWindow
             }
             cancellation.ThrowIfCancellationRequested();
             if(oldAddress!=key)_preferences.ArchiveUnverifiedLegacy(initial);
-            SavePairing(PairedFolder(key),key,initial.Fingerprint,token);
+            SavePairing(PairedFolder(key),key,initial.Fingerprint,token,result.DeviceId);
             keepNewToken=token==result.Token;
             var legacy=LegacyAddress();
             if(_pairedReceivers.Count==0||legacy==key||related.Any(client=>client.Address.ToString()==legacy))
-                SavePairing(_settingsFolder,key,initial.Fingerprint,token);
+                SavePairing(_settingsFolder,key,initial.Fingerprint,token,result.DeviceId);
             if(existing is not null)ForgetReceiverAddress(key);
-            RegisterReceiver(new BoxClient(key,initial.Fingerprint,token));
+            var registeredClient=new BoxClient(key,initial.Fingerprint,token);
+            RegisterReceiver(registeredClient);
+            if(result.DeviceId is {Length:32})_receiverDeviceIds[key]=result.DeviceId;
+            _repairReasons.Remove(key);
+            _offlineReceivers.Remove(key);
+            if(replacedFingerprint is not null&&!StringComparer.OrdinalIgnoreCase.Equals(replacedFingerprint,initial.Fingerprint))
+            {
+                // Receiver at this IP was reinstalled with a new identity: clean up stale local artifacts and
+                // inherit safe general preferences only for genuinely new identities (never overwriting an already-paired
+                // receiver that moved to this IP, and never carrying over ResumeRequested or stale display selections).
+                _drafts.Remove(replacedFingerprint);
+                if(related.Length==0&&replacedPrefs is not null&&_preferences.Read(registeredClient).Selected is null)
+                    _preferences.Save(registeredClient,new ReceiverPreferences(
+                        Selected:null,
+                        ResumeAtSignIn:replacedPrefs.ResumeAtSignIn,
+                        ResumeRequested:false,
+                        FollowWindows:replacedPrefs.FollowWindows,
+                        Experimental:replacedPrefs.Experimental));
+                if(replacedDeviceId is {Length:32}&&!StringComparer.OrdinalIgnoreCase.Equals(replacedDeviceId,result.DeviceId))
+                {
+                    _reservations.TrackPreviousBindings(MultiDisplay.ReadSavedBindings(_settingsFolder,replacedDeviceId));
+                    _reservations.Release(replacedDeviceId);
+                    _reservations.Trim();
+                    try
+                    {
+                        using var revokeTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                        await CaptureService.TryRevokeDeviceAsync(replacedDeviceId,revokeTimeout.Token);
+                    }
+                    catch(OperationCanceledException) { }
+                }
+                CleanupReplacedIdentity(_settingsFolder,replacedFingerprint,replacedDeviceId,initial.Fingerprint,result.DeviceId);
+                SyncStartup();
+            }
             foreach(var oldClient in related.Where(client=>!client.Address.Equals(address)))
             {
                 var obsolete=oldClient.Address.ToString();
@@ -1167,6 +1291,8 @@ sealed partial class MainWindow
     {
         _inventories.Remove(address);
         _receiverInfo.Remove(address);
+        _receiverDeviceIds.Remove(address);
+        _repairReasons.Remove(address);
         _offlineReceivers.Remove(address);
         _resumePending.Remove(address);
         _unverifiedPlans.Remove(address);

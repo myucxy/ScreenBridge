@@ -971,12 +971,95 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
     var pref=combo.GetPreferredSize(Size.Empty);
     Require(pref.Height>=textH+6,"DarkComboBox preferred height must not clip text");
 }
+{
+    var tmpSettings=Path.Combine(Path.GetTempPath(),"sb-remove-test-"+Guid.NewGuid().ToString("N"));
+    try
+    {
+        var ipA="192.168.9.18";
+        var ipB="192.168.9.20";
+        var fpA=new string('a',64);
+        var fpB=new string('b',64);
+        var devA=new string('1',32);
+        var devB=new string('2',32);
+        var dirA=Path.Combine(tmpSettings,"receivers",ipA);
+        var dirB=Path.Combine(tmpSettings,"receivers",ipB);
+        MainWindow.SavePairing(dirA,ipA,fpA,"tok-a",devA);
+        MainWindow.SavePairing(dirB,ipB,fpB,"tok-b",devB);
+        MainWindow.SavePairing(tmpSettings,ipA,fpA,"tok-a",devA);
+        var readA=MainWindow.ReadPairing(Path.Combine(dirA,"device.json"));
+        Require(readA.DeviceId==devA,"ReadPairing must preserve saved DeviceId");
+        readA.Client.Dispose();
+
+        File.WriteAllText(Path.Combine(dirA,"preferences.json"),"{}");
+        Directory.CreateDirectory(Path.Combine(tmpSettings,"receiver-plans"));
+        File.WriteAllText(Path.Combine(tmpSettings,"receiver-plans",fpA+".json"),"{}");
+        File.WriteAllText(Path.Combine(tmpSettings,"receiver-plans",fpB+".json"),"{}");
+        File.WriteAllText(Path.Combine(tmpSettings,$"outputs-{devA}.json"),"[]");
+        File.WriteAllText(Path.Combine(tmpSettings,$"outputs-{devA}.json.pending"),"[]");
+        File.WriteAllText(Path.Combine(tmpSettings,$"outputs-{devB}.json"),"[]");
+        File.WriteAllText(Path.Combine(tmpSettings,"last-receiver.txt"),fpA);
+
+        var legacyCfg=Path.Combine(tmpSettings,"capture","config");
+        var slotCfg=Path.Combine(tmpSettings,"capture-outputs","48989","config");
+        Directory.CreateDirectory(legacyCfg);
+        Directory.CreateDirectory(slotCfg);
+        var stateJson=JsonSerializer.Serialize(new { root=new { named_certs=new[] { new { name=$"Wyse {devA}", cert="a" }, new { name=$"Wyse {devB}", cert="b" } } } });
+        File.WriteAllText(Path.Combine(legacyCfg,"sunshine_state.json"),stateJson);
+        File.WriteAllText(Path.Combine(slotCfg,"sunshine_state.json"),stateJson);
+
+        MainWindow.CleanupReceiverStorage(tmpSettings,ipA,fpA,devA);
+
+        Require(!Directory.Exists(dirA),"Deleted receiver directory must be removed");
+        Require(!File.Exists(Path.Combine(tmpSettings,"device.json")),"Matching legacy device.json must be removed");
+        Require(!File.Exists(Path.Combine(tmpSettings,"receiver-plans",fpA+".json")),"Deleted receiver plan must be removed");
+        Require(!File.Exists(Path.Combine(tmpSettings,$"outputs-{devA}.json")),"Deleted receiver outputs file must be removed");
+        Require(!File.Exists(Path.Combine(tmpSettings,$"outputs-{devA}.json.pending")),"Deleted receiver pending outputs file must be removed");
+        Require(!File.Exists(Path.Combine(tmpSettings,"last-receiver.txt")),"Matching last-receiver.txt must be removed");
+        Require(!File.ReadAllText(Path.Combine(legacyCfg,"sunshine_state.json")).Contains(devA),"Legacy Sunshine cert for deleted receiver must be revoked");
+        Require(!File.ReadAllText(Path.Combine(slotCfg,"sunshine_state.json")).Contains(devA),"Output-slot Sunshine cert for deleted receiver must be revoked");
+
+        Require(Directory.Exists(dirB)&&File.Exists(Path.Combine(dirB,"device.json")),"Unrelated receiver directory must be preserved");
+        Require(File.Exists(Path.Combine(tmpSettings,"receiver-plans",fpB+".json")),"Unrelated receiver plan must be preserved");
+        Require(File.Exists(Path.Combine(tmpSettings,$"outputs-{devB}.json")),"Unrelated receiver outputs file must be preserved");
+        Require(File.ReadAllText(Path.Combine(legacyCfg,"sunshine_state.json")).Contains(devB),"Unrelated receiver legacy cert must be preserved");
+        Require(File.ReadAllText(Path.Combine(slotCfg,"sunshine_state.json")).Contains(devB),"Unrelated receiver slot cert must be preserved");
+
+        // Path traversal guard on malformed fingerprint and resilience against malformed sunshine_state.json
+        var outsideJson=Path.Combine(tmpSettings,"keep-outside.json");
+        File.WriteAllText(outsideJson,"{}");
+        File.WriteAllText(Path.Combine(legacyCfg,"sunshine_state.json"),"[]");
+        MainWindow.CleanupReceiverStorage(tmpSettings,"192.168.9.99","..\\keep-outside",devA);
+        Require(File.Exists(outsideJson),"Path traversal fingerprint must never delete files outside receiver-plans");
+
+        // Same-IP receiver reinstall: identity mismatch detection + stale identity cleanup preserving new pairing
+        Require(BoxClient.IsIdentityMismatch(new HttpRequestException("tls",new System.Security.Authentication.AuthenticationException("bad cert"))),
+            "Wrapped AuthenticationException must be detected as identity mismatch");
+        Require(!BoxClient.IsIdentityMismatch(new HttpRequestException("offline")),
+            "Plain network HttpRequestException must not be misclassified as identity mismatch");
+        var fpNew=new string('c',64);
+        var devNew=new string('3',32);
+        File.WriteAllText(Path.Combine(tmpSettings,"receiver-plans",fpNew+".json"),"{}");
+        File.WriteAllText(Path.Combine(tmpSettings,$"outputs-{devNew}.json"),"[]");
+        File.WriteAllText(Path.Combine(slotCfg,"sunshine_state.json"),
+            JsonSerializer.Serialize(new { root=new { named_certs=new[] { new { name=$"Wyse {devB}", cert="old" }, new { name=$"Wyse {devNew}", cert="new" } } } }));
+        MainWindow.CleanupReplacedIdentity(tmpSettings,fpB,devB,fpNew,devNew);
+        Require(!File.Exists(Path.Combine(tmpSettings,"receiver-plans",fpB+".json")),"Replaced old plan must be deleted");
+        Require(!File.Exists(Path.Combine(tmpSettings,$"outputs-{devB}.json")),"Replaced old outputs file must be deleted");
+        Require(!File.ReadAllText(Path.Combine(slotCfg,"sunshine_state.json")).Contains(devB),"Replaced old cert must be revoked");
+        Require(Directory.Exists(dirB)&&File.Exists(Path.Combine(dirB,"device.json")),"Same-IP device.json must remain intact on identity replacement");
+        Require(File.Exists(Path.Combine(tmpSettings,"receiver-plans",fpNew+".json")),"New receiver plan must be preserved");
+        Require(File.Exists(Path.Combine(tmpSettings,$"outputs-{devNew}.json")),"New outputs file must be preserved");
+        Require(File.ReadAllText(Path.Combine(slotCfg,"sunshine_state.json")).Contains(devNew),"New cert must be preserved");
+    }
+    finally { if(Directory.Exists(tmpSettings))Directory.Delete(tmpSettings,recursive:true); }
+}
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
 Console.WriteLine("Passed: Windows Chinese/English interface switch and saved language reload.");
 Console.WriteLine("Passed: automatic retry backoff, stable recovery, and pause isolation.");
 Console.WriteLine("Passed: release version ordering, channel selection, and atomic self-update swap.");
 Console.WriteLine("Passed: multi-DPI stroke scaling, working-area clamping, and non-truncating button sizing.");
+Console.WriteLine("Passed: receiver deletion cleanup of pairing files, output bindings, preferences, and Sunshine certs.");
 
 static class DashboardSnapshot
 {

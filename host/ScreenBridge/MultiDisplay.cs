@@ -53,23 +53,59 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         if (refreshStreams) _refreshAfterUnlock = true;
     }
 
-    internal void RevokeOfflineOutputPairings(string deviceId)
+    internal static string? BindingsPath(string settings, string? deviceId)
     {
-        var outputs = Path.Combine(settings, "capture-outputs");
-        if (!Directory.Exists(outputs)) return;
-        var targetName = $"Wyse {deviceId}";
-        foreach (var directory in Directory.EnumerateDirectories(outputs))
+        if (deviceId is not { Length: 32 } || !deviceId.All(Uri.IsHexDigit)) return null;
+        return Path.Combine(settings, $"outputs-{deviceId}.json");
+    }
+
+    internal static DisplayLayoutPlan.Binding[] ReadSavedBindings(string settings, string? deviceId)
+    {
+        var path = BindingsPath(settings, deviceId);
+        if (path is null || !File.Exists(path)) return [];
+        try { return JsonSerializer.Deserialize<DisplayLayoutPlan.Binding[]>(File.ReadAllText(path)) ?? []; }
+        catch (Exception error) when (error is JsonException or IOException or UnauthorizedAccessException) { return []; }
+    }
+
+    internal static void DeleteSavedBindings(string settings, string? deviceId)
+    {
+        var path = BindingsPath(settings, deviceId);
+        if (path is null) return;
+        foreach (var candidate in new[] { path, path + ".pending" })
         {
-            var statePath = Path.Combine(directory, "config", "sunshine_state.json");
-            if (!File.Exists(statePath)) continue;
+            try { if (File.Exists(candidate)) File.Delete(candidate); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        }
+    }
+
+    internal void RevokeOfflineOutputPairings(string deviceId) => RevokeOfflinePairings(settings, deviceId);
+
+    internal static void RevokeOfflinePairings(string settings, string? deviceId)
+    {
+        if (deviceId is not { Length: 32 } || !deviceId.All(Uri.IsHexDigit)) return;
+        var stateFiles = new List<string>();
+        var legacyState = Path.Combine(settings, "capture", "config", "sunshine_state.json");
+        if (File.Exists(legacyState)) stateFiles.Add(legacyState);
+        var outputs = Path.Combine(settings, "capture-outputs");
+        if (Directory.Exists(outputs))
+        {
+            foreach (var directory in Directory.EnumerateDirectories(outputs))
+            {
+                var statePath = Path.Combine(directory, "config", "sunshine_state.json");
+                if (File.Exists(statePath)) stateFiles.Add(statePath);
+            }
+        }
+        var targetName = $"Wyse {deviceId}";
+        foreach (var statePath in stateFiles)
+        {
             try
             {
-                var doc = JsonNode.Parse(File.ReadAllText(statePath))?.AsObject();
-                if (doc?["root"]?["named_certs"] is not JsonArray certs) continue;
+                if (JsonNode.Parse(File.ReadAllText(statePath)) is not JsonObject doc ||
+                    doc["root"]?["named_certs"] is not JsonArray certs) continue;
                 var removed = false;
                 for (var i = certs.Count - 1; i >= 0; i--)
                 {
-                    if (certs[i]?["name"]?.GetValue<string>() == targetName)
+                    if (certs[i]?["name"] is JsonValue val && val.TryGetValue<string>(out var name) && name == targetName)
                     {
                         certs.RemoveAt(i);
                         removed = true;

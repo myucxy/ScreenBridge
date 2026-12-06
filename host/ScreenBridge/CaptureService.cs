@@ -231,6 +231,13 @@ static partial class CaptureService
         return resp is { Ok: true };
     }
 
+    internal static async Task<bool> TryRevokeDeviceAsync(string? deviceId, CancellationToken cancellation = default)
+    {
+        if (deviceId is not { Length: 32 } || !deviceId.All(Uri.IsHexDigit)) return false;
+        var resp = await SendAsync(new PipeRequest("revoke", Name: deviceId), timeoutMs: 2500, cancellation).ConfigureAwait(false);
+        return resp is { Ok: true };
+    }
+
     internal static bool TryIsRunning(int videoPort)
     {
         try
@@ -457,10 +464,55 @@ static partial class CaptureService
                     return new PipeResponse(true);
                 case "start":
                     return HandleStartRequestLocked(req, clientPid);
+                case "revoke":
+                    return HandleRevokeRequestLocked(req, clientPid);
                 default:
                     return new PipeResponse(false, Error: "UNKNOWN_CMD");
             }
         }
+    }
+
+    static PipeResponse HandleRevokeRequestLocked(PipeRequest req, uint clientPid)
+    {
+        if (req.Name is not { Length: 32 } deviceId || !deviceId.All(Uri.IsHexDigit))
+            return new PipeResponse(false, Error: "INVALID_DEVICE_ID");
+        if (!VerifyCallerInActiveSession(clientPid, out _))
+            return new PipeResponse(false, Error: "UNAUTHORIZED_SESSION");
+        if (!Directory.Exists(SlotsDirectory) || HasReparsePoint(SlotsDirectory))
+            return new PipeResponse(true);
+
+        var targetName = $"Wyse {deviceId}";
+        foreach (var slotDir in Directory.EnumerateDirectories(SlotsDirectory))
+        {
+            if (HasReparsePoint(slotDir)) continue;
+            var stateFile = Path.Combine(slotDir, "sunshine_state.json");
+            if (!File.Exists(stateFile) || HasReparsePoint(stateFile)) continue;
+            try
+            {
+                if (JsonNode.Parse(File.ReadAllText(stateFile)) is not JsonObject doc ||
+                    doc["root"]?["named_certs"] is not JsonArray certs)
+                    continue;
+                var removed = false;
+                for (var i = certs.Count - 1; i >= 0; i--)
+                {
+                    if (certs[i]?["name"] is JsonValue val && val.TryGetValue<string>(out var name) && name == targetName)
+                    {
+                        certs.RemoveAt(i);
+                        removed = true;
+                    }
+                }
+                if (!removed) continue;
+                var temp = stateFile + ".pending";
+                try
+                {
+                    File.WriteAllText(temp, doc.ToJsonString());
+                    File.Move(temp, stateFile, overwrite: true);
+                }
+                finally { if (File.Exists(temp)) try { File.Delete(temp); } catch (IOException) { } }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException) { }
+        }
+        return new PipeResponse(true);
     }
 
     static PipeResponse HandleStartRequestLocked(PipeRequest req, uint clientPid)

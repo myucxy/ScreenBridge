@@ -656,6 +656,22 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
     - Wyse 等待页（`receiver/receiver.py`）仅隐藏正在外部投屏的那块显示器上的待机遮罩，其余空闲显示器保持正常等待页并在底部提示 AirPlay/DLNA 就绪或占用状态。
 - **平滑升级兼容**：`uxplay`、`avahi-daemon`、`mpv`、`xdotool` 及 GStreamer VA-API 插件置于 `debian/control` 的 `Recommends:` 而非 `Depends:`，确保新装 `sudo apt install` 自动配齐全部投屏依赖，而存量 Wyse 设备通过 OTA `dpkg -i` 升级时不会因缺包中断（未装对应组件时自动静默降级，待用户按需补装即自动生效）。
 
+### 19.8 Windows 控制端接收端删除与全量配置/虚拟屏清理
+
+- **三处一致入口**：
+  - **主窗口顶栏**：在当前接收端卡片右侧「刷新」按钮旁新增低调次要按钮 **「移除」**（无接收端时自动隐藏，连接进行中禁用）；
+  - **左侧接收端列表右键菜单**：每张接收端卡片支持深色主题右键菜单（`切换到此接收端` / `删除接收端…`），无需先切换连接即可直接清理离线或废弃设备；
+  - **设置 → 设备与诊断 危险区**：原「取消配对」统一更名为 **「删除接收端」**，与主界面复用同一套 `RemoveReceiver(address)` 流程。
+- **二次确认与全量清理链路**：
+  - 无论在线还是离线均先弹出二次确认弹窗（默认焦点落在「否」防止误触）；
+  - 停止该接收端的单屏/多屏采集并尝试带 4 秒超时撤销远端控制配对（离线时自动降级跳过远端请求，不阻塞清理）；
+  - 回收该接收端绑定的虚拟显示槽位，若本机已无其他接收端仍在扩展，则先将窗口召回主屏再断开并清理残留的空闲 MttVDD 虚拟副屏；
+  - 持久化 `DeviceId` 于 `device.json` 中，删除时由 `CleanupReceiverStorage` 彻底移除 `receivers\<ip>\` 目录、匹配的旧版根 `device.json`、`outputs-<deviceId>.json`（含 `.pending`）、`receiver-plans\<fingerprint>.json`、匹配的 `last-receiver.txt`，并离线撤销 `capture` 与 `capture-outputs\*` 中该接收端对应的 Sunshine 证书，同时确保不影响其他已配对接收端。
+- **同 IP 接收端重装 / 身份变更识别与一键重新配对**：
+  - `ReadInventory` 精准区分网络不可达（`离线`）、TLS 公钥指纹不匹配（`AuthenticationException` → `IDENTITY_CHANGED`）与远端清除授权（`AUTH_EXPIRED`），在左栏与顶栏清晰呈现 **「需重新配对」** 徽章及原因说明，不再误报为「离线」；
+  - 右侧主操作按钮自动切换为 **「重新配对」**（左栏右键菜单亦提供 **「重新配对…」**），点击后弹出预填该 IP 且光标直达 6 位配对码框的配对对话框，继续严守 TLS 公钥指纹固定安全边界（不静默信任新证书）；
+  - 同 IP 使用新 6 位码完成重新配对后，自动解除旧会话的挂起自连标记、继承安全的通用偏好（`FollowWindows` / `ResumeAtSignIn` / `Experimental`，不盲目继承旧屏幕勾选与 `ResumeRequested`），并通过 `CleanupReplacedIdentity` + `CaptureService.TryRevokeDeviceAsync` 清理旧指纹/旧 `DeviceId` 遗留的映射文件、偏好与 Sunshine 证书。
+
 ## 20. 跨平台接收端全屏、远程输入与自动编解码
 
 本节记录待实现方案。Windows 主机继续主动添加、配对和连接接收端。控制协议沿用设备身份、六位码、逐输出接口和整机独占租约。现有 Debian amd64 接收端用作视频、配对和选屏兼容性基线。新版输入按本节单独协商，接收应用启动到等待页或播放页。
@@ -738,3 +754,19 @@ Android 9（API 28）及以上的首个开发包面向 ARM64。等待页沿用�
 前台等待页使用 APK 安装目录中的 Go 代理，复用六位码、TLS 身份、已配对主机及独占租约。代理监听可信局域网 TCP 47995，Activity 停止显示后关闭监听。配对身份留在应用私有存储，回到等待页可继续使用已有配对。显示模式通过私有原子文件提供给 Go，代理状态经现有认证接口上报给 Windows 主控端。
 
 本阶段仅提供控制和显示清单。Android 预览明确报告 `PREVIEW_ANDROID_CONTROL_ONLY`，主控端可以读取只读屏幕信息，不为它申请播放租约或虚拟副屏。后续接入 Moonlight Android 的串流与 MediaCodec，先验收 Windows 主动连接至单屏 H.264 上屏，再接入授权输入和自动档位选择。
+
+### 20.11 Android 单屏 H.264 播放预览
+
+Android 播放构建在同一个 APK 内接入固定版本 Moonlight Java/JNI 与 MediaCodec。Go 代理继续处理六位码控制配对和独占租约，并复用已认证的逐输出配对、启动和停止 API。应用私有目录的请求只使用租约实际 IPv4 对端，携带随机会话 ID 和端口。Activity 仅处理当前前台代次，视频身份按已授权主机和端口隔离，由现有 Sunshine 配对流程批准。解除控制配对时清理对应视频身份。
+
+代理根据 Android 播放器心跳和单屏模式上报能力。当前预览限制为 24–60 Hz、宽高为偶数、像素总数不超过 1920 × 1080 的单屏 H.264，优先选硬解。等待期间显示连接状态，由 MediaCodec 的 Surface 首帧回调确认上屏。旧会话回执无效，超时、后台、断开或租约到期使请求失效。输入回传和更高档位仍分别验收。
+
+Windows 主控端取得独占租约后会先调用 `PUT /v1/host/presence`（`online`），再发起逐屏视频配对或播放。Android 和带播放器的 Windows 接收端预览均需开放这一已认证请求；复用原租约鉴权，拒绝未授权、无租约和其他主机的请求。纯配对预览仍限制播放接口。Android 实机 `1080 × 1920 @ 60 Hz` 曾因该前置请求遗漏而返回 `PLAYBACK_UNAVAILABLE`，`0.1.0-preview3` 修复此问题。
+
+`0.1.0-preview4` 修正 Android 播放包的网络兼容性。Moonlight 的视频配对引导需要使用标准 GameStream HTTP 请求，仅允许发往租约指定的地址和端口的 `serverinfo`、`pair` 和 `unpair`，禁用重定向。首次视频证书通过已有 PIN 挑战及签名交换确认并持久化。后续视频证书确认、应用列表及启动仍使用与已配对 Sunshine 证书绑定的 HTTPS，屏桥控制通道持续使用 TLS。独立的控制预览仍禁用明文 HTTP。视频配对通信、服务端拒绝及身份落盘失败分别报告错误。Android 实际模式可直接为 Windows 虚拟屏分配分辨率，当前竖屏实机的 Windows 采集日志已显示 1080 × 1920 @ 60 Hz，无需伪造物理 EDID。
+
+Android 首次视频配对使用平台原生 RSA 密钥生成器，仍生成 2048 位 RSA 密钥并沿用上游 SHA256withRSA 证书签名算法，以降低弱性能设备首次生成证书的等待时间。
+
+`0.1.0-preview5` 在连接前从固定视频证书的 Sunshine HTTPS 应用列表解析 `Desktop` 的真实非零应用 ID，并把完整应用对象交给 Moonlight 的 `StreamConfiguration`。此前名称参数的上游内部查找没有更新启动时读取的配置，发送默认 ID 0 时 Sunshine 在 `CLIENT CONNECTED` 后立即记录 `Process terminated`。找不到有效应用时返回 `VIDEO_DESKTOP_UNAVAILABLE`，避免启动未关联的串流会话。
+
+验收分别记录 Go 控制协议、模拟器解码与 Surface、真实 Sunshine 串流和 Android 9 ARM64 实机硬解。对外分发同时提供固定上游提交、ScreenBridge 对应源码、构建说明及 GPL 许可。 [构建与来源](../receiver/android/README.md)
