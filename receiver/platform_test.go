@@ -46,6 +46,12 @@ func TestPlaybackPreviewRequiresSinglePrimaryOutput(t *testing.T) {
 		t.Fatal("multi-display playback is not verified")
 	}
 	a.status.Displays[0].Current = Mode{Width: 3840, Height: 2160, Rate: 59}
+	a.status.Displays = a.status.Displays[:1]
+	if !a.supportsOutputSessions() {
+		t.Fatal("4K single-display preview should advertise playback")
+	}
+	a.status.Displays = append(a.status.Displays, Display{Connector: "DISPLAY2", Active: true})
+	a.status.Displays[0].Current = Mode{Width: 5120, Height: 2880, Rate: 60}
 	status := a.snapshotLocked()
 	if status.PlaybackSupported == nil || *status.PlaybackSupported || len(status.Displays) != 2 ||
 		!strings.Contains(strings.Join(status.PlaybackBlockers, ","), "PREVIEW_RESOLUTION_UNSUPPORTED") ||

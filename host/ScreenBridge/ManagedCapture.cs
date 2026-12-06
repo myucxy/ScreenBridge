@@ -19,15 +19,20 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         ? Path.Combine(settingsFolder,"capture-binding.json") : Path.Combine(settingsFolder,"verified-capture.json");
     readonly string _root = Path.Combine(settingsFolder, "capture");
     Process? _process;
+    int _servicePort;
     IntPtr _job;
     string? _layout;
     VerifiedHost? _record;
     bool _disposed;
 
     public bool Available => File.Exists(BindingPath);
-    public string LogPath => Path.Combine(_root,"config","sunshine.log");
-    public ManagedVideoPairing Pairing => new(Path.Combine(_root,"config"));
-    public bool IsReady(string layout) => _layout == layout && _process is { HasExited: false };
+    public string LogPath => _servicePort != 0 && File.Exists(CaptureService.SlotLogPath(_servicePort))
+        ? CaptureService.SlotLogPath(_servicePort)
+        : Path.Combine(_root,"config","sunshine.log");
+    public ManagedVideoPairing Pairing => new(Path.Combine(_root,"config"), VideoPort,
+        _servicePort != 0 && File.Exists(CaptureService.SlotCertPath(_servicePort)) ? CaptureService.SlotCertPath(_servicePort) : null);
+    public bool IsReady(string layout) => _layout == layout && Running;
+    internal bool ServiceBacked => _servicePort != 0;
 
     VerifiedHost ReadVerification() => JsonSerializer.Deserialize<VerifiedHost>(File.ReadAllText(BindingPath)) ??
         throw new InvalidOperationException(Text("Sunshine 验收记录无效。", "The Sunshine verification record is invalid."));
@@ -80,7 +85,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         }
     }
 
-    internal bool Running => _process is { HasExited: false };
+    internal bool Running => _servicePort != 0 ? CaptureService.TryIsRunning(_servicePort) : _process is { HasExited: false };
 
     internal async Task Start(Guid output, string sha256, IPAddress? receiver, int videoPort, string root,CancellationToken cancellation=default)
     {
@@ -127,17 +132,27 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             cancellation.ThrowIfCancellationRequested();
             if (videoPort != VideoPort) pairing.PersistIdentity();
             ObjectDisposedException.ThrowIf(_disposed,this);
-            var process = Process.Start(start) ?? throw new InvalidOperationException(Text("无法启动串流组件。", "Could not start the streaming component."));
-            _process = process;
-            AttachKillOnCloseJob(process);
+            // Prefer LocalSystem CaptureService so Win+L (Winlogon secure desktop) never interrupts DXGI capture.
+            var startedByService = await CaptureService.TryStartAsync(videoPort, config, output, name, cancellation);
+            Process? process = null;
+            if (startedByService)
+            {
+                _servicePort = videoPort;
+            }
+            else
+            {
+                process = Process.Start(start) ?? throw new InvalidOperationException(Text("无法启动串流组件。", "Could not start the streaming component."));
+                _process = process;
+                AttachKillOnCloseJob(process);
+            }
             var timer = Stopwatch.StartNew();
             do
             {
                 var address = HostComponents.LocalAddress(receiver) ?? IPAddress.Loopback;
-                if (await HostComponents.SunshineResponds(address, videoPort, name) && !process.HasExited)
+                if (await HostComponents.SunshineResponds(address, videoPort, name) && (startedByService || !process!.HasExited))
                     return;
                 await Task.Delay(300,cancellation);
-            } while (!process.HasExited && timer.Elapsed < TimeSpan.FromSeconds(18));
+            } while ((startedByService || !process!.HasExited) && timer.Elapsed < TimeSpan.FromSeconds(18));
             throw new InvalidOperationException(Text("串流组件未就绪，请查看 Sunshine 日志。", "The streaming component did not become ready. Check the Sunshine log."));
         }
         catch
@@ -157,6 +172,13 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
 
     void Stop(bool throwOnTimeout)
     {
+        if (_servicePort != 0)
+        {
+            var port = _servicePort;
+            _servicePort = 0;
+            try { CaptureService.TryStopAsync(port).GetAwaiter().GetResult(); }
+            catch { }
+        }
         if (_process is { } process)
         {
             try

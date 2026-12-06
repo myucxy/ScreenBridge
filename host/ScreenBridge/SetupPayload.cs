@@ -89,7 +89,8 @@ sealed class SetupPayload(string settings)
         await EnsureCapture();
         var driverMissing=(extend||installDriver)&&!WindowsDisplay.HasInstalledDriver();
         var engine=Path.Combine(_root,"sunshine.exe");
-        if(driverMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing);
+        var serviceMissing=installDriver&&IsDefaultInstallLocation()&&!CaptureService.IsInstalled();
+        if(driverMissing||serviceMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing);
         if(extend && WindowsDisplay.FindVirtualDisplays().Count==0)
         {
             var timer=Stopwatch.StartNew();
@@ -131,7 +132,8 @@ sealed class SetupPayload(string settings)
         var driverMissing=!WindowsDisplay.HasInstalledDriver();
         var engine=Path.Combine(_root,"sunshine.exe");
         var firewallMissing=IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine);
-        if(driverMissing||firewallMissing)
+        var serviceMissing=IsDefaultInstallLocation()&&!CaptureService.IsInstalled();
+        if(driverMissing||firewallMissing||serviceMissing)
             await DriverSetup.RequestInstall(engine,driverMissing);
     }
 

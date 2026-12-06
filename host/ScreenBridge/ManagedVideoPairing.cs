@@ -11,11 +11,11 @@ using static ScreenBridge.UiLanguage;
 
 namespace ScreenBridge;
 
-sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.VideoPort)
+sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.VideoPort, string? certOverride = null)
 {
     const string Username = "wysehost";
     readonly string _credential = Path.Combine(config, "wyse-local-auth.dat");
-    readonly string _cert = Path.Combine(config, "credentials", "cacert.pem");
+    readonly string _cert = certOverride ?? Path.Combine(config, "credentials", "cacert.pem");
     public bool Configured => File.Exists(_credential) && File.Exists(_cert);
 
     public async Task Prepare(string executable, string settings)

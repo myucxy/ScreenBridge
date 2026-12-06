@@ -332,7 +332,22 @@ sealed class DarkComboBox : ComboBox
         if(SystemInformation.HighContrast||DrawMode!=DrawMode.OwnerDrawFixed)return;
         var textHeight=TextRenderer.MeasureText("Ag",Font).Height;
         var target=Math.Max(LogicalToDeviceUnits(22),textHeight+LogicalToDeviceUnits(6));
-        if(ItemHeight!=target)ItemHeight=target;
+        if(ItemHeight!=target)
+        {
+            ItemHeight=target;
+            Parent?.PerformLayout();
+            Parent?.Parent?.PerformLayout();
+        }
+    }
+
+    public override Size GetPreferredSize(Size proposedSize)
+    {
+        var baseSize=base.GetPreferredSize(proposedSize);
+        if(SystemInformation.HighContrast||DrawMode!=DrawMode.OwnerDrawFixed)return baseSize;
+        var textHeight=TextRenderer.MeasureText("Ag",Font).Height;
+        var itemHeight=Math.Max(ItemHeight,Math.Max(LogicalToDeviceUnits(22),textHeight+LogicalToDeviceUnits(6)));
+        var minHeight=itemHeight+LogicalToDeviceUnits(6);
+        return new Size(baseSize.Width,Math.Max(baseSize.Height,minHeight));
     }
 
     protected override void OnHandleCreated(EventArgs e)

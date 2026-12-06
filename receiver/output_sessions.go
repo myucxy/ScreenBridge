@@ -56,8 +56,8 @@ func (p Profile) validOutput() bool {
 
 func (d Display) acceptsOutputProfile(p Profile) bool {
 	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && math.Abs(d.Current.Rate-float64(p.FPS)) <= .51 &&
-		p.Width >= 640 && p.Width <= 2560 && p.Height >= 480 && p.Height <= 1440 && p.Width%2 == 0 && p.Height%2 == 0 &&
-		p.FPS >= 24 && p.FPS <= 75 && p.Bitrate >= 8000 && p.Bitrate <= 50000
+		p.Width >= 640 && p.Width <= 3840 && p.Height >= 480 && p.Height <= 2160 && p.Width%2 == 0 && p.Height%2 == 0 &&
+		p.FPS >= 24 && p.FPS <= 75 && p.Bitrate >= 8000 && p.Bitrate <= 80000
 	if exact {
 		return true
 	}
@@ -102,7 +102,7 @@ func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
 		return append(blockers, "PREVIEW_PRIMARY_DISPLAY_REQUIRED")
 	}
 	mode := displays[primary].Current
-	if mode.Width < 640 || mode.Width > 2560 || mode.Height < 480 || mode.Height > 1440 || mode.Width%2 != 0 || mode.Height%2 != 0 {
+	if mode.Width < 640 || mode.Width > 3840 || mode.Height < 480 || mode.Height > 2160 || mode.Width%2 != 0 || mode.Height%2 != 0 {
 		blockers = append(blockers, "PREVIEW_RESOLUTION_UNSUPPORTED")
 	}
 	if mode.Rate < 24 || mode.Rate > 75 {
@@ -412,8 +412,12 @@ func (e *playerEvidence) observe(line string) bool {
 }
 
 func streamArguments(videoHost string, profile Profile) []string {
+	codec := "H.264"
+	if profile.Width > 2560 || profile.Height > 1440 {
+		codec = "auto"
+	}
 	return []string{"stream", videoHost, "Desktop", "--resolution", fmt.Sprintf("%dx%d", profile.Width, profile.Height),
-		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(profile.Bitrate), "--video-codec", "H.264",
+		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(profile.Bitrate), "--video-codec", codec,
 		"--video-decoder", "hardware", "--display-mode", "fullscreen", "--capture-system-keys", "never", "--audio-on-host", "--no-game-optimization"}
 }
 

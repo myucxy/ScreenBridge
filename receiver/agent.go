@@ -335,8 +335,8 @@ func (d Display) match(p Profile) (Mode, bool) {
 	return best, distance <= 0.2
 }
 func (p Profile) valid() bool {
-	return ((p.Width == 1920 && p.Height == 1080) || (p.Width == 2560 && p.Height == 1440)) &&
-		(p.FPS == 60 || p.FPS == 75) && p.Bitrate >= 8000 && p.Bitrate <= 50000
+	return ((p.Width == 1920 && p.Height == 1080) || (p.Width == 2560 && p.Height == 1440) || (p.Width == 3840 && p.Height == 2160)) &&
+		(p.FPS == 60 || p.FPS == 75) && p.Bitrate >= 8000 && p.Bitrate <= 80000
 }
 func digest(v string) string { h := sha256.Sum256([]byte(v)); return hex.EncodeToString(h[:]) }
 func atomicWrite(name string, data []byte) error {

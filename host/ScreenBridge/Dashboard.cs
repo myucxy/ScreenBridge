@@ -438,6 +438,7 @@ sealed partial class MainWindow
             general.Visible=tab==0;
             _advanced.Visible=tab==1;
             updatesPage.Visible=tab==2;
+            if(tab==1)_advanced.PerformLayout();
             UpdateSettingsChoice(generalTab,tab==0);
             UpdateSettingsChoice(deviceTab,tab==1);
             UpdateSettingsChoice(updateTab,tab==2);
@@ -623,12 +624,12 @@ sealed partial class MainWindow
         displayHeader.Controls.Add(_settingsReceiver,1,0);
         displayCard.Controls.Add(displayHeader,0,0);
 
-        var modeRow=Stack(FlowDirection.LeftToRight);
-        modeRow.Margin=new Padding(0,0,0,4);
-        var modeLabel=new Label { Tag="SettingsFieldLabel", AutoSize=true, Margin=new Padding(0,5,10,0) };
+        var modeRow=new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink, FlowDirection=FlowDirection.LeftToRight, WrapContents=false, Margin=new Padding(0,0,0,6) };
+        var modeLabel=new Label { Tag="SettingsFieldLabel", AutoSize=true, Anchor=AnchorStyles.Left, Margin=new Padding(0,0,10,0) };
         Bind(modeLabel,"显示方式","Display mode");
         _layoutMode.Name="DisplayMode";
         _layoutMode.Width=220;
+        _layoutMode.Anchor=AnchorStyles.Left;
         _layoutMode.Margin=Padding.Empty;
         _translate.Add(()=>{
             var previous=Math.Max(0,_layoutMode.SelectedIndex);
@@ -641,7 +642,7 @@ sealed partial class MainWindow
         displayCard.Controls.Add(modeRow,0,1);
         _receiverSettings.Add(_layoutMode);
 
-        Bind(_experimental,"显示待验收的 2K / 75 Hz 模式","Show experimental 1440p / 75 Hz modes");
+        Bind(_experimental,"启用 75 Hz 高刷新率模式（2K / 4K 60 Hz 已默认支持）","Enable 75 Hz refresh rate modes (2K / 4K 60 Hz enabled by default)");
         _experimental.CheckedChanged+=(_,_)=>{UpdateProfiles();if(!_renderingOutputs)ChangePreferences(p=>p with {Experimental=_experimental.Checked});};
         _experimental.Dock=DockStyle.Top;
         _experimental.MinimumSize=new Size(0,34);
@@ -667,9 +668,13 @@ sealed partial class MainWindow
         var powerTitle=SectionTitle("接收端电源","Receiver display power");
         var powerHint=new Label { Tag="SettingsHint", AutoSize=true, Margin=new Padding(0,0,0,8) };
         Bind(powerHint,"无活动串流时，接收端等待页按此时间进入待机；重新连接时自动唤醒。","Idle timeout before the receiver standby screen sleeps. Reconnecting wakes it automatically.");
-        var powerRow=new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, FlowDirection=FlowDirection.LeftToRight, WrapContents=true, Margin=Padding.Empty };
-        _idleTimeout.Margin=new Padding(0,3,10,0);
+        var powerRow=new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink, FlowDirection=FlowDirection.LeftToRight, WrapContents=true, Margin=Padding.Empty };
+        _idleLabel.Anchor=AnchorStyles.Left;
+        _idleLabel.Margin=new Padding(0,0,10,0);
+        _idleTimeout.Anchor=AnchorStyles.Left;
+        _idleTimeout.Margin=new Padding(0,0,10,0);
         var wakeBtn=(RoundedButton)ActionButton("唤醒屏幕","Wake screen",async()=>{await Client.WakeDisplay();await RefreshBox();});
+        wakeBtn.Anchor=AnchorStyles.Left;
         wakeBtn.Margin=Padding.Empty;
         wakeBtn.MinimumSize=new Size(0,32);
         powerRow.Controls.AddRange([_idleLabel,_idleTimeout,wakeBtn]);

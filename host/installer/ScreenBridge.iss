@@ -1,10 +1,10 @@
 ; ScreenBridge Windows Setup Script (Inno Setup 6)
 ; Per-user installer aligned with ScreenBridge's user-scoped DPAPI credentials, Run registry key, and in-app shortcuts.
 ; Compiles via:
-;   ISCC.exe /DAppVersion=0.2.6 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
+;   ISCC.exe /DAppVersion=0.2.7 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.2.6"
+  #define AppVersion "0.2.7"
 #endif
 #ifndef SourceExe
   #error SourceExe must be defined (path to published ScreenBridge.exe)
@@ -260,7 +260,15 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   RunVal, RunExe, InstalledExe, DataDir: String;
+  ErrorCode: Integer;
 begin
+  if (CurUninstallStep = usUninstall) and (not UninstallSilent) and
+     RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\ScreenBridgeCapture') then
+  begin
+    InstalledExe := ExpandConstant('{app}\ScreenBridge.exe');
+    if FileExists(InstalledExe) then
+      ShellExec('runas', InstalledExe, '--uninstall-capture-service', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     InstalledExe := ExpandConstant('{app}\ScreenBridge.exe');

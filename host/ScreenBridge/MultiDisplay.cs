@@ -17,6 +17,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     long _lastResponse;
     int _growthRequested;
     bool _refreshAfterUnlock;
+    long _fastRetryUntil;
 
     sealed record RunningOutput(DisplayLayoutPlan.Route Route, ManagedCapture Capture,WindowsDisplay.Target Target);
     sealed record Sources(Guid Primary, DisplayLayoutPlan.VirtualDisplay[] Virtual, Dictionary<Guid, WindowsDisplay.Target> Targets);
@@ -39,12 +40,14 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         catch(InvalidOperationException) { return null; }
     }
     internal IReadOnlyDictionary<string, string> Errors => _errors;
+    internal bool AllServiceBacked => _running.Count > 0 && _running.Values.All(output => output.Capture.ServiceBacked);
     internal void ResetUnreachableGrace() { if (_requested) _lastResponse = Environment.TickCount64; }
     internal void ResetLockRecovery(bool refreshStreams = false)
     {
         if (!_requested) return;
         _lastResponse = Environment.TickCount64;
         _nextTopologyCheck = 0;
+        _fastRetryUntil = Environment.TickCount64 + 15_000;
         _retryAfter.Clear();
         _errors.Clear();
         if (refreshStreams) _refreshAfterUnlock = true;
@@ -87,10 +90,13 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
 
     internal string? LatestLogPath()
     {
+        var candidates = new List<string>();
         var outputs = Path.Combine(settings, "capture-outputs");
-        if (!Directory.Exists(outputs)) return null;
-        return Directory.EnumerateDirectories(outputs)
-            .Select(dir => Path.Combine(dir, "config", "sunshine.log"))
+        if (Directory.Exists(outputs))
+            candidates.AddRange(Directory.EnumerateDirectories(outputs).Select(dir => Path.Combine(dir, "config", "sunshine.log")));
+        foreach (var output in _running.Values)
+            if (output.Capture.ServiceBacked) candidates.Add(CaptureService.SlotLogPath(output.Route.VideoPort));
+        return candidates
             .Where(File.Exists)
             .OrderByDescending(File.GetLastWriteTimeUtc)
             .FirstOrDefault();
@@ -217,10 +223,13 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
         var refreshAfterUnlock = _refreshAfterUnlock;
         _refreshAfterUnlock = false;
+        var toStop = new List<string>();
         foreach (var (connector, existing) in _running.ToArray())
         {
             cancellation.ThrowIfCancellationRequested();
-            var valid = !refreshAfterUnlock && routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
+            // Only force-restart user-mode outputs after unlock; LocalSystem service-backed outputs stream seamlessly through Win+L.
+            var needsUnlockRefresh = refreshAfterUnlock && !existing.Capture.ServiceBacked;
+            var valid = !needsUnlockRefresh && routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
                 existing.Capture.Running && displays.Any(display => display.Active && display.Connector == connector);
             if (valid && reported.GetValueOrDefault(connector)?.State is null or "starting" or "rendering_unverified" or "streaming" &&
                 sources.Targets.TryGetValue(existing.Route.CaptureId, out var target))
@@ -234,10 +243,19 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 catch(InvalidOperationException error) { _errors[connector]=error.Message; }
             }
             Drop(connector);
-            try { await client.StopOutput(connector,cancellation); }
-            catch(OperationCanceledException) when(cancellation.IsCancellationRequested) { throw; }
-            catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException)
-            { _errors[connector] = error.Message; }
+            toStop.Add(connector);
+        }
+        if (toStop.Count > 0)
+        {
+            var stopResults = await Task.WhenAll(toStop.Select(async connector =>
+            {
+                try { await client.StopOutput(connector, cancellation); return (connector, Error: (string?)null); }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException)
+                { return (connector, Error: (string?)error.Message); }
+            }));
+            foreach (var (connector, error) in stopResults)
+                if (error is not null) _errors[connector] = error;
         }
 
         foreach (var connector in _errors.Keys.Where(connector => displays.All(display => display.Connector != connector)).ToArray())
@@ -247,6 +265,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 ? Text($"需准备 {requested.Width} × {requested.Height}。请点连接。", $"Prepare {requested.Width} × {requested.Height} by selecting Connect.")
                 : Text("正在等待可用的独立显示输出。", "Waiting for an independent display output.");
 
+        var toStart = new List<DisplayLayoutPlan.Route>();
         foreach (var route in plan.Routes)
         {
             cancellation.ThrowIfCancellationRequested();
@@ -257,39 +276,95 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 _errors[route.Connector] = Text("接收端尚未启用此输出。", "The receiver has not activated this output.");
                 continue;
             }
-            try
+            toStart.Add(route);
+        }
+        if (toStart.Count > 0)
+        {
+            // Verify fresh sources once and apply Windows display modes sequentially (global display topology),
+            // then launch capture instances + receiver pairing/apply in parallel.
+            var freshSources = await ReadSources();
+            var prepared = new List<(DisplayLayoutPlan.Route Route, WindowsDisplay.Target Fresh)>();
+            var retryDelay = Environment.TickCount64 < _fastRetryUntil ? 2_000 : 12_000;
+            foreach (var route in toStart)
             {
-                await StartOutput(client, status.DeviceId, route, sources.Targets[route.CaptureId],cancellation);
-                _errors.Remove(route.Connector);
+                cancellation.ThrowIfCancellationRequested();
+                try
+                {
+                    var target = sources.Targets[route.CaptureId];
+                    if (!freshSources.Targets.TryGetValue(route.CaptureId, out var fresh) ||
+                        !StringComparer.OrdinalIgnoreCase.Equals(target.MonitorId, fresh.MonitorId))
+                        throw new InvalidOperationException(Text("Windows 虚拟屏已变化。", "The Windows virtual display changed."));
+                    WindowsDisplay.Apply(fresh, route.Profile);
+                    prepared.Add((route, fresh));
+                }
+                catch (InvalidOperationException error)
+                {
+                    _errors[route.Connector] = error.Message;
+                    _retryAfter[route.Connector] = Environment.TickCount64 + retryDelay;
+                }
             }
-            catch(OperationCanceledException) when(cancellation.IsCancellationRequested) { throw; }
-            catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException or System.ComponentModel.Win32Exception or HttpRequestException or UnauthorizedAccessException or OperationCanceledException)
+            if (prepared.Count > 0)
             {
-                _errors[route.Connector] = error.Message;
-                _retryAfter[route.Connector] = Environment.TickCount64 + 12_000;
+                var startResults = await Task.WhenAll(prepared.Select(async item =>
+                {
+                    try
+                    {
+                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, cancellation);
+                        return (item.Route.Connector, Running: (RunningOutput?)running, Error: (string?)null, Canceled: false);
+                    }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                    {
+                        return (item.Route.Connector, Running: (RunningOutput?)null, Error: (string?)null, Canceled: true);
+                    }
+                    catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException or System.ComponentModel.Win32Exception or HttpRequestException or UnauthorizedAccessException or OperationCanceledException)
+                    {
+                        return (item.Route.Connector, Running: (RunningOutput?)null, Error: (string?)error.Message, Canceled: false);
+                    }
+                }));
+                var canceled = startResults.Any(r => r.Canceled) || cancellation.IsCancellationRequested;
+                foreach (var (connector, running, error, _) in startResults)
+                {
+                    if (canceled)
+                    {
+                        if (running is not null)
+                        {
+                            running.Capture.Dispose();
+                            await StopRemoteOutput(client, connector);
+                        }
+                        continue;
+                    }
+                    if (running is not null)
+                    {
+                        _running[connector] = running;
+                        _errors.Remove(connector);
+                    }
+                    else if (error is not null)
+                    {
+                        _errors[connector] = error;
+                        _retryAfter[connector] = Environment.TickCount64 + retryDelay;
+                    }
+                }
+                if (canceled) cancellation.ThrowIfCancellationRequested();
             }
         }
         reservations.Trim();
     }
 
-    async Task StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target target,CancellationToken cancellation)
+    async Task<RunningOutput> StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target fresh, CancellationToken cancellation)
     {
         var root = Path.Combine(settings, "capture-outputs", route.VideoPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
         var capture = new ManagedCapture(settings);
         var touchedReceiver=false;
         try
         {
-            var current = await ReadSources();
-            if (!current.Targets.TryGetValue(route.CaptureId, out var fresh) ||
-                !StringComparer.OrdinalIgnoreCase.Equals(target.MonitorId, fresh.MonitorId))
-                throw new InvalidOperationException(Text("Windows 虚拟屏已变化。", "The Windows virtual display changed."));
             cancellation.ThrowIfCancellationRequested();
-            WindowsDisplay.Apply(fresh, route.Profile);
             StageCapture(root);
             await capture.Start(route.CaptureId, SetupPayload.CaptureHash, client.Address, route.VideoPort, root,cancellation);
 
             var status = await client.Status(cancellation);
-            var pairing = new ManagedVideoPairing(Path.Combine(root, "config"), route.VideoPort);
+            var certOverride = capture.ServiceBacked && File.Exists(CaptureService.SlotCertPath(route.VideoPort))
+                ? CaptureService.SlotCertPath(route.VideoPort) : null;
+            var pairing = new ManagedVideoPairing(Path.Combine(root, "config"), route.VideoPort, certOverride);
             await pairing.Ensure(client.Address, deviceId, () => {
                 touchedReceiver=true;
                 return client.PairOutput(status.DisplayGeneration, route,cancellation);
@@ -303,7 +378,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             }
             touchedReceiver=true;
             await client.ApplyOutput(status.DisplayGeneration, route,cancellation);
-            _running.Add(route.Connector, new(route, capture,fresh));
+            return new RunningOutput(route, capture, fresh);
         }
         catch
         {

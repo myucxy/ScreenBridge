@@ -28,17 +28,23 @@ public sealed record VideoPairing(string VideoPin);
 public static class Profiles
 {
     public static readonly Profile Baseline = new(1920, 1080, 60, 20000);
-    public static readonly Profile[] Catalog = [new(2560,1440,75,40000), new(2560,1440,60,30000), new(1920,1080,75,25000), Baseline];
+    public static readonly Profile[] Catalog = [
+        new(3840,2160,60,60000),
+        new(2560,1440,75,40000),
+        new(2560,1440,60,30000),
+        new(1920,1080,75,25000),
+        Baseline
+    ];
     public static bool Supports(Mode mode, Profile profile) => mode.Width == profile.Width && mode.Height == profile.Height &&
         (Math.Abs(mode.Rate-profile.Fps)<=0.2 || (profile.Fps==60 && Math.Abs(mode.Rate-59)<=0.2));
     public static Profile[] Available(DisplayInfo display, IEnumerable<Mode> windows, bool experimental) => Catalog.Where(profile =>
-        (experimental || profile == Baseline) && (display.Modes ?? []).Any(m => Supports(m,profile)) && windows.Any(m => Supports(m,profile))).ToArray();
+        (experimental || profile.Fps <= 60) && (display.Modes ?? []).Any(m => Supports(m,profile)) && windows.Any(m => Supports(m,profile))).ToArray();
     public static int? RecommendDpi(DisplayInfo display, Profile profile)
     {
         if(display.WidthMm is < 50 or > 2500 || display.HeightMm is < 50 or > 2500) return null;
         var ppi = Math.Sqrt((double)profile.Width*profile.Width+(double)profile.Height*profile.Height) /
             (Math.Sqrt((double)display.WidthMm*display.WidthMm+(double)display.HeightMm*display.HeightMm)/25.4);
-        return ppi switch { <100=>100, <120=>125, <155=>150, _=>175 };
+        return ppi switch { <100=>100, <120=>125, <155=>150, <200=>175, _=>200 };
     }
 }
 

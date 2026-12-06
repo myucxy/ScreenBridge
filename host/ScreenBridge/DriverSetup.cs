@@ -70,6 +70,7 @@ static class DriverSetup
             capture=Path.GetFullPath(capture);
             if(!CapturePathExpected(capture)||!SetupPayload.Matches(capture,SetupPayload.CaptureHash))return 13;
             var result=installDriver&&!WindowsDisplay.HasInstalledDriver()?InstallDriver():0;
+            if(Environment.ProcessPath is { } hostExe)CaptureService.InstallOrUpdate(hostExe);
             if(result==3010){ConfigureFirewall(capture);return result;}
             if(result!=0)return result;
             return ConfigureFirewall(capture)?result:1260;
@@ -162,6 +163,37 @@ static class DriverSetup
     {
         var suffix=Convert.ToHexString(SHA256.HashData(Encoding.Unicode.GetBytes(capture.ToUpperInvariant())))[..12];
         return $"ScreenBridge LAN Display {suffix} {protocol}";
+    }
+
+    internal static bool ConfigureServiceFirewall(string runtimeSunshine)
+    {
+        var policyType=Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+        var ruleType=Type.GetTypeFromProgID("HNetCfg.FWRule");
+        if(policyType is null||ruleType is null)return false;
+        try
+        {
+            dynamic policy=Activator.CreateInstance(policyType)!;
+            foreach(var (protocol,ports) in new[]{(6,"48984-49500"),(17,"48990-49500")})
+            {
+                var ruleName=$"ScreenBridge Capture Service {protocol}";
+                try { policy.Rules.Remove(ruleName); }
+                catch(COMException error) when(error.HResult==unchecked((int)0x80070002)) { }
+                dynamic rule=Activator.CreateInstance(ruleType)!;
+                rule.Name=ruleName;
+                rule.ApplicationName=runtimeSunshine;
+                rule.Protocol=protocol;
+                rule.LocalPorts=ports;
+                rule.RemoteAddresses="LocalSubnet";
+                rule.Profiles=2;
+                rule.Direction=1;
+                rule.Action=1;
+                rule.EdgeTraversal=false;
+                rule.Enabled=true;
+                policy.Rules.Add(rule);
+            }
+            return true;
+        }
+        catch(COMException){return false;}
     }
 
     static bool ConfigureFirewall(string capture)

@@ -13,6 +13,10 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        if(args.SequenceEqual([CaptureService.ServiceSwitch]))
+            return CaptureService.RunServiceHost();
+        if(args.SequenceEqual([CaptureService.UninstallSwitch]))
+            return CaptureService.Uninstall();
         if(SelfUpdateManager.TryRunSelfUpdate(args) is { } updateExit)
             return updateExit;
         if(args.SequenceEqual(["--setup-environment"]))
@@ -794,6 +798,12 @@ sealed partial class MainWindow : Form
                     await HandleReceiverLeaseLost(client,controller,status);
                     continue;
                 }
+                if(!_windowsPower.Asleep&&!_windowsPower.Locked&&status.HostDisplay=="off")
+                {
+                    using var wakeDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    status=await client.HostDisplayPower(false,wakeDeadline.Token);
+                    _powerSent[address]=(false,Environment.TickCount64);
+                }
                 await controller.Poll(client,status);
             }
             catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
@@ -827,6 +837,16 @@ sealed partial class MainWindow : Form
         if(_multi.Requested&&_box is not null)
         {
             if(_windowsPower.Locked||_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+            if(_box.HostDisplay=="off")
+            {
+                try
+                {
+                    using var wakeTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    _box=await Client.HostDisplayPower(false,wakeTimeout.Token);
+                    _powerSent[Client.Address.ToString()]=(false,Environment.TickCount64);
+                }
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { return; }
+            }
             try { await _multi.Poll(Client,_box,Visible?ConfigureVirtualDisplays:null); }
             catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { return; }
             UpdateOutputList();UpdateDpi();
@@ -883,20 +903,22 @@ sealed partial class MainWindow : Form
         foreach(var address in _resumePending.Concat(_unverifiedPlans).Distinct(StringComparer.Ordinal).ToArray())
         {
             if(_resumeRetry.GetValueOrDefault(address)>Environment.TickCount64)continue;
-            _resumeRetry[address]=Environment.TickCount64+12_000;
+            var retryInterval=Environment.TickCount64<_unlockGraceUntil+26_000 ? 3_000 : 12_000;
+            _resumeRetry[address]=Environment.TickCount64+retryInterval;
             var client=_pairedReceivers[address];
             try
             {
-                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(4));
-                var status=await ReadInventory(client,deadline.Token);
+                using var probeDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                var status=await ReadInventory(client,probeDeadline.Token);
                 _unverifiedPlans.Remove(address);
                 var preferences=_preferences.Read(client);
                 if(!_resumePending.Contains(address)||!preferences.ResumeRequested){_resumePending.Remove(address);continue;}
                 if(preferences.Eligible(status).Length==0)continue;
                 var capability=_receiverInfo[address];
                 if(status.PlaybackSupported==false||!capability.OutputStreaming){_resumePending.Remove(address);continue;}
-                await WithReceiverLease(client,capability,deadline.Token,
-                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false));
+                using var connectDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(18));
+                await WithReceiverLease(client,capability,connectDeadline.Token,
+                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false,connectDeadline.Token));
                 _resumePending.Remove(address);
             }
             catch(BoxRequestException error) when(error.Code=="RECEIVER_IN_USE")

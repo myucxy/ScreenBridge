@@ -15,9 +15,9 @@ static class DisplayLayoutPlan
     {
         var mode=display.Current;
         var fps=(int)Math.Round(mode.Rate);
-        if(!display.Active||display.LinkBad||mode.Width is <640 or >2560||mode.Height is <480 or >1440||
+        if(!display.Active||display.LinkBad||mode.Width is <640 or >3840||mode.Height is <480 or >2160||
             (mode.Width&1)!=0||(mode.Height&1)!=0||fps is <24 or >75)return null;
-        var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,40000);
+        var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,80000);
         return new Profile(mode.Width,mode.Height,fps,bitrate);
     }
 

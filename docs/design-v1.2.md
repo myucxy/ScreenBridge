@@ -632,8 +632,13 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
   - 自定义控件全面高 DPI 化：`RoundedGeometry.Paint`、`PlanSwitch`、`DarkComboBox` 按 `DeviceDpi` 自适应描边宽度（`1 / 1.5 / 2 px`）；`RoundedButton` 重写 `GetPreferredSize` 防止高 DPI 字体下标签截断省略号；`DisplayGrid` 在句柄创建、字体与 DPI 变更时同步缩放行高、复选框列宽、详情按钮最小列宽及标签徽章高度，并移除 `ScreenBridgeTheme` 中写死的表格行高/表头高度覆盖。
 - **一体化安装包依赖目录（`{app}\deps\`）与全新电脑免手工部署**：
   - `.gitignore` 放行经 SHA-256 固定的开源构建载荷（`assets/windows-setup/capture.zip`、`driver.zip`、`VDD-LICENSE.txt` 及 `assets/receiver/moonlight-output-final`），使 GitHub Actions 正式发布与本地构建保持完全一致的一体化交付能力。
-  - `SetupPayload` 同时支持从程序集内嵌资源（绿色便携版 / 自更新单文件）或安装目录旁的 `{app}\deps\` 目录（安装向导版，避免安装包内重复打包两份 25 MB 载荷）读取 `capture.zip`（Sunshine + `display-probe.exe`）与 `driver.zip`（签名版 MttVDD 虚拟显示驱动），两路径均严格执行 SHA-256 完整性校验。
-  - 新增 `--setup-environment` CLI 入口与 Inno Setup 默认勾选任务 `prepareenv`：安装向导在释放 `{app}\ScreenBridge.exe` 与 `{app}\deps\*` 后，自动将 Sunshine 校验释放到 `%LOCALAPPDATA%\ScreenBridge\capture\`，并在未安装虚拟显示驱动或缺少局域网防火墙规则时一次性提权自动安装（已有环境覆盖升级时零 UAC 静默跳过）；首次安装虚拟显示驱动如遇 `0xE0000242`（`ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED`），自动回退为交互式 `UpdateDriverForPlugAndPlayDevices(..., 0)`，由 Windows 原生安全窗口请用户确认信任发布者（`SignPath Foundation`）后完成安装。
+  - `SetupPayload` 同时支持从程序集内嵌资源（绿色便携版 / 自更新单文件）或安装目录旁的 `{app}\deps\` 目录（安装向导版，避免安装包内重复打包两份 25 MB 载荷）读取 `capture.zip`（Sunshine + `display-probe.exe`）与 `driver.zip`（签名版 MttVDD 虚拟显示驱动），两路径均严格执行整包 SHA-256 完整性校验。
+  - 新增 `--setup-environment` CLI 入口与 Inno Setup 默认勾选任务 `prepareenv`：安装向导在释放 `{app}\ScreenBridge.exe` 与 `{app}\deps\*` 后，自动将 Sunshine 校验释放到 `%LOCALAPPDATA%\ScreenBridge\capture\`，并在未安装虚拟显示驱动、缺少局域网防火墙规则或未注册采集服务时一次性提权自动安装（已有环境覆盖升级时零 UAC 静默跳过）；首次安装虚拟显示驱动如遇 `0xE0000242`（`ERROR_AUTHENTICODE_PUBLISHER_NOT_TRUSTED`），自动回退为交互式 `UpdateDriverForPlugAndPlayDevices(..., 0)`，由 Windows 原生安全窗口请用户确认信任发布者（`SignPath Foundation`）后完成安装。
+- **LocalSystem 采集服务（`Win + L` 锁屏不断流 + 亮灭同步）、并行恢复与默认 2K/4K 支持**：
+  - `CaptureService`（`ScreenBridgeCapture` Windows 系统服务，二进制与 SHA-256 固定版 `sunshine.exe` 及不可变 `wyse-apps.json` 隔离存放于管理员只写目录 `%ProgramFiles%\ScreenBridge\CaptureService\`）通过 `CreateProcessAsUserW` 将 `sunshine.exe` 启动于当前交互控制台会话中以 `LocalSystem` 权限运行，使其可在 `Win + L` 切入 `WinSta0\Winlogon` 安全桌面时持续采集、避免视频流中断；同时由用户态 `MainWindow` 继续监听 `WM_WTSSESSION_CHANGE` 与 `WM_POWERBROADCAST`，在锁屏期间依然向接收端同步主机屏幕熄屏/唤醒状态（`HostDisplayPower`）。
+  - 管道 `\\.\pipe\ScreenBridgeCaptureV1` 带并发上限（8）、128 KB 有界读与 3 秒超时，严格校验调用方位于当前活动控制台会话；所有 `SYSTEM` 写入的状态/证书/日志/槽位配置全部隔离于管理员只写目录 `%ProgramFiles%\ScreenBridge\CaptureService\slots\<port>\`（杜绝用户可写目录符号链接/硬链接提权），并持有 `SYNCHRONIZE` 进程句柄随调用方退出自动回收子进程；未安装服务时无缝回退至用户态采集。
+  - `MultiDisplay.Reconcile()` 多屏停流与重连改为全并行执行（`Task.WhenAll`），解锁宽限期内瞬态重试间隔由 12 秒缩短至 2 秒，租约恢复超时由 4 秒扩展至 18 秒并补齐 `HostDisplay == "off"` 唤醒兜底。
+  - 默认直接支持 **4K（3840×2160@60）**、**2K（2560×1440@60）** 与 **1080p（1920×1080@60）**（含 `Profiles`、`DisplayLayoutPlan.ExactProfile`、`VirtualDisplaySetup` 与接收端 `agent.go`/`output_sessions.go` 校验上限提升至 3840×2160 / 80 Mbps，4K 自动使用 `--video-codec auto`），实验开关仅控制 75 Hz 高刷新率档位；修复设置页「设备与诊断」中 `DarkComboBox` 在不同 DPI 下因容器未随 `ItemHeight` 重排而被裁切半个高度的问题。
 
 ## 20. 跨平台接收端全屏、远程输入与自动编解码
 

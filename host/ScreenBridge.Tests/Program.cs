@@ -791,11 +791,18 @@ Require(!recovery.ShouldRetry(active,8000)&&!recovery.ShouldRetry(active,23000),
 Require(recovery.ShouldRetry(waiting,24000),"Recovery was not available after the stream worked again");
 recovery.RecordAttempt(24000);
 Require(recovery.ShouldRetry(waiting,26000),"Stable playback did not reset the recovery backoff");
-var hostModes=new Mode[]{new(2560,1440,60),new(1920,1080,60)};
-Require(Profiles.Available(screen,hostModes,false).SequenceEqual([Profiles.Baseline]),"Unverified 2K profile exposed");
-Require(Profiles.Available(screen,hostModes,true).SequenceEqual([new Profile(2560,1440,60,30000),Profiles.Baseline]),"Intersection is wrong");
+var hostModes=new Mode[]{new(3840,2160,60),new(2560,1440,75),new(2560,1440,60),new(1920,1080,60)};
+var screen4k=screen with { Modes=[new(3840,2160,60),new(2560,1440,75),new(2560,1440,60),new(1920,1080,60)] };
+Require(Profiles.Available(screen4k,hostModes,false).SequenceEqual([new Profile(3840,2160,60,60000),new Profile(2560,1440,60,30000),Profiles.Baseline]),
+    "Default profiles must include 4K 60Hz, 2K 60Hz, and 1080p 60Hz while gating 75Hz");
+Require(Profiles.Available(screen4k,hostModes,true).SequenceEqual([new Profile(3840,2160,60,60000),new Profile(2560,1440,75,40000),new Profile(2560,1440,60,30000),Profiles.Baseline]),
+    "Experimental profiles should add 75Hz modes");
+Require(DisplayLayoutPlan.ExactProfile(new DisplayInfo("DP1",600,340,new Mode(3840,2160,60),[new Mode(3840,2160,60)],Active:true)) is { Width:3840, Height:2160, Fps:60, BitrateKbps:80000 },
+    "ExactProfile must support 4K 60Hz");
+Require(VirtualDisplaySetup.TryParseMode("3840x2160@60",out var parsed4k)&&parsed4k==new Mode(3840,2160,60),"VirtualDisplaySetup must accept 4K modes");
 Require(Profiles.Available(screen,[new(1280,720,60)],true).Length==0,"Unsupported mode allowed");
 Require(Profiles.RecommendDpi(screen,new Profile(2560,1440,60,30000))==125,"27-inch QHD recommendation is wrong");
+Require(Profiles.RecommendDpi(screen,new Profile(3840,2160,60,60000))==175,"27-inch 4K recommendation is wrong");
 Require(Profiles.RecommendDpi(screen with {WidthMm=0},Profiles.Baseline)==null,"Invalid EDID dimensions accepted");
 Require(Profiles.Supports(new Mode(1920,1080,59.94),Profiles.Baseline),"59.94 should match 60 fps");
 Require(Profiles.Supports(new Mode(1920,1080,59),Profiles.Baseline),"Windows integer 59 Hz should match 60 fps");
@@ -955,6 +962,14 @@ if(SetupPayload.Bundled)
     using var cap=SetupPayload.Read("Capture");
     using var drv=SetupPayload.Read("Driver");
     Require(cap.Length>0&&drv.Length>0,"Verified bundled archives must be non-empty");
+}
+Require(CaptureService.IsValidVideoPort(ManagedCapture.VideoPort)&&CaptureService.IsValidVideoPort(ManagedCapture.VideoPort+32)&&!CaptureService.IsValidVideoPort(ManagedCapture.VideoPort+1)&&!CaptureService.IsValidVideoPort(80),
+    "CaptureService port validation failed");
+using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
+{
+    var textH=TextRenderer.MeasureText("Ag",combo.Font).Height;
+    var pref=combo.GetPreferredSize(Size.Empty);
+    Require(pref.Height>=textH+6,"DarkComboBox preferred height must not clip text");
 }
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
