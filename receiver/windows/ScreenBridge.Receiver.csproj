@@ -8,6 +8,11 @@
     <Nullable>enable</Nullable>
     <AssemblyName>ScreenBridge.Receiver</AssemblyName>
     <ApplicationIcon>../../host/ScreenBridge/ScreenBridge.ico</ApplicationIcon>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Product>ScreenBridge Receiver</Product>
+    <Description>ScreenBridge LAN Display Receiver</Description>
+    <Version>0.2.13</Version>
+    <CetCompat>false</CetCompat>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="$(ScreenBridgeReceiverAgent)" LogicalName="ScreenBridge.Receiver.Agent" Condition="'$(ScreenBridgeReceiverAgent)' != ''" />

@@ -865,6 +865,11 @@ try
                 "Receiver update actions must be disabled without a receiver");
         });
         Require(window.Text=="ScreenBridge"&&Children(window).OfType<Button>().Any(c=>c.Text=="Add receiver"),"Live English update failed");
+        var layoutBtn=Children(window).OfType<Button>().Single(b=>b.Name=="OpenDisplayLayout");
+        var layoutPage=Children(window).Single(c=>c.Name=="DisplayLayoutPage");
+        Require(!layoutPage.Visible&&layoutBtn.Text=="Display layout","DisplayLayoutPage must start hidden and localize to English");
+        layoutBtn.PerformClick();
+        Require(layoutPage.Visible,"Clicking OpenDisplayLayout must reveal DisplayLayoutPage");
         Require(UiLanguage.State("paused")=="Paused"&&new BoxRequestException("AUTH_EXPIRED").Message.Contains("Pair again"),"English status or error missing");
     }
     using(var window=new MainWindow(languageTest.FullName))
@@ -1061,8 +1066,142 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
     Require(Profiles.Supports(new Mode(3840,2160,60),exact59!),"Normalized 60 fps profile must match 60 Hz MttVDD virtual display mode");
     Require(Profiles.Supports(new Mode(3840,2160,60),new Profile(3840,2160,59,60000)),"Symmetric 59<->60 fps support must hold");
 }
+{
+    // DisplayTopologyEngine & DisplayLayoutStore unit tests
+    var primary = new DisplayRect(0, 0, 1920, 1080);
+    var physSecond = new DisplayRect(-1920, 0, 1920, 1080);
+    var ctx1 = DisplayTopologyEngine.ComputePhysicalContextKey([
+        new PhysicalAnchor("MON-1", primary, true),
+        new PhysicalAnchor("MON-2", physSecond, false)
+    ]);
+    var ctx1Reordered = DisplayTopologyEngine.ComputePhysicalContextKey([
+        new PhysicalAnchor("MON-2", physSecond, false),
+        new PhysicalAnchor("MON-1", primary, true)
+    ]);
+    var ctxSingle = DisplayTopologyEngine.ComputePhysicalContextKey([
+        new PhysicalAnchor("MON-1", primary, true)
+    ]);
+    Require(ctx1 == ctx1Reordered && ctx1 != ctxSingle, "PhysicalContextKey must be order-independent and distinguish physical topologies");
+
+    // Default right placement with Y clamping for >= 64px shared edge
+    var offsetRight = new DisplayRect(1920, 900, 1366, 768);
+    var placedNew = DisplayTopologyEngine.PlaceDefaultRight(1920, 1080, [primary, offsetRight], primary);
+    Require(placedNew.X == offsetRight.Right && placedNew.TouchesSufficiently(offsetRight) && !placedNew.Intersects(offsetRight) && !placedNew.Intersects(primary),
+        "New display must default to the right of rightmost display with >=64px shared vertical edge");
+
+    // Preserve negative coordinates (left & above primary) + unseen defaults right
+    var resolvedNeg = DisplayTopologyEngine.ResolveAndCompact(
+        [primary],
+        primary,
+        [
+            new MovableDisplay("left", new DisplayRect(-1366, 0, 1366, 768), HasSavedPosition: true),
+            new MovableDisplay("top", new DisplayRect(0, -1080, 1920, 1080), HasSavedPosition: true),
+            new MovableDisplay("new-right", new DisplayRect(0, 0, 1920, 1080), HasSavedPosition: false)
+        ]).ToDictionary(r => r.Id, r => r.Rect);
+    Require(resolvedNeg["left"] == new DisplayRect(-1366, 0, 1366, 768) &&
+            resolvedNeg["top"] == new DisplayRect(0, -1080, 1920, 1080) &&
+            resolvedNeg["new-right"] == new DisplayRect(1920, 0, 1920, 1080),
+        "Saved negative coordinates must be preserved while unseen displays default to the right");
+
+    // Compaction closes gap when middle monitor detaches & is idempotent
+    var compacted = DisplayTopologyEngine.ResolveAndCompact(
+        [primary],
+        primary,
+        [new MovableDisplay("far-right", new DisplayRect(3840, 0, 1366, 768), HasSavedPosition: true)]);
+    Require(compacted.Single().Rect == new DisplayRect(1920, 0, 1366, 768),
+        "Floating display after middle disconnect must compact tightly onto primary right edge");
+    var compactedAgain = DisplayTopologyEngine.ResolveAndCompact(
+        [primary],
+        primary,
+        compacted.Select(r => new MovableDisplay(r.Id, r.Rect, HasSavedPosition: true)).ToArray());
+    Require(compactedAgain.SequenceEqual(compacted), "ResolveAndCompact must be idempotent without oscillation");
+
+    // Overlap resolution when left monitor grows from 1080p to 4K + multi-physical anchors stay fixed
+    var grownLeft = DisplayTopologyEngine.ResolveAndCompact(
+        [primary, physSecond],
+        primary,
+        [new MovableDisplay("grown", new DisplayRect(-1920, 0, 3840, 2160), HasSavedPosition: true)]).Single().Rect;
+    Require(!grownLeft.Intersects(primary) && !grownLeft.Intersects(physSecond) &&
+            (grownLeft.TouchesSufficiently(primary) || grownLeft.TouchesSufficiently(physSecond)),
+        "Resized display overlapping physical anchors must relocate to a valid non-overlapping adjacent edge");
+
+    // Scale-aware SnapDrag
+    var snapped = DisplayTopologyEngine.SnapDrag(1908, 12, 1366, 768, [primary], canvasScale: 0.15);
+    Require(snapped.X == 1920 && snapped.Y == 0 && snapped.Guides.Count == 2,
+        "SnapDrag must snap within screen-pixel-consistent threshold and produce alignment guides");
+
+    // 1-to-1 MatchEntry with SharedEdid guard and unique-EDID port swap
+    var entryA = new DisplayLayoutEntry("devA", "fpA", "DP1", "edid-1", 1920, 0, 1920, 1080);
+    var entryB = new DisplayLayoutEntry("devA", "fpA", "DP3", "edid-shared", 3840, 0, 1366, 768);
+    var entryC = new DisplayLayoutEntry("devA", "fpA", "HDMI1", "edid-shared", -1366, 0, 1366, 768);
+    var claimed = new HashSet<int>();
+    var swapIdx = DisplayTopologyEngine.MatchEntry(new LayoutKey("devA", "fpA", "DP2", "edid-1"), sharedEdid: false, [entryA, entryB, entryC], claimed, sameReceiverEdidCount: 1);
+    Require(swapIdx == 0, "Unique non-shared EDID must match across connector swap");
+    claimed.Add(swapIdx);
+    var sharedSwapBlocked = DisplayTopologyEngine.MatchEntry(new LayoutKey("devA", "fpA", "DP4", "edid-shared"), sharedEdid: true, [entryA, entryB, entryC], claimed, sameReceiverEdidCount: 1);
+    Require(sharedSwapBlocked == -1, "Shared EDID must not migrate across connectors");
+    var sharedExact = DisplayTopologyEngine.MatchEntry(new LayoutKey("devA", "fpA", "HDMI1", "edid-shared"), sharedEdid: true, [entryA, entryB, entryC], claimed, sameReceiverEdidCount: 2);
+    Require(sharedExact == 2, "Shared EDID must still match its exact connector");
+
+    // DisplayLayoutStore CRUD, non-destructive partial-online merge, context-keyed active profile, receiver deletion, corrupt recovery
+    var layoutDir = Directory.CreateTempSubdirectory("screenbridge-layout-store-");
+    try
+    {
+        var store = new DisplayLayoutStore(layoutDir.FullName);
+        Require(store.AutoRestore, "AutoRestore must default to true");
+        store.SetAutoRestore(false);
+        Require(!new DisplayLayoutStore(layoutDir.FullName).AutoRestore, "AutoRestore toggle must persist");
+        store.SetAutoRestore(true);
+
+        var p1 = store.CreateProfile("Office", ctx1, [
+            new DisplayLayoutEntry("devA", "fpA", "DP1", "edid-a", 1920, 0, 1920, 1080),
+            new DisplayLayoutEntry("devB", "fpB", "HDMI1", "edid-b", -1366, 0, 1366, 768)
+        ], makeActive: true);
+        var p2 = store.CreateProfile("Compact", ctxSingle, [
+            new DisplayLayoutEntry("devA", "fpA", "DP1", "edid-a", 1920, 0, 1920, 1080)
+        ], makeActive: true);
+
+        Require(store.GetActiveProfile(ctx1)?.Id == p1.Id && store.GetActiveProfile(ctxSingle)?.Id == p2.Id,
+            "Active profile must be tracked independently per physical display context");
+
+        // Partial-online merge: saving while only devA is online must preserve devB's entry!
+        store.MergeProfileEntries(p1.Id, ctx1, [
+            new DisplayLayoutEntry("devA", "fpA", "DP1", "edid-a", 1920, 120, 1920, 1080)
+        ]);
+        var reloaded = new DisplayLayoutStore(layoutDir.FullName);
+        var reloadedP1 = reloaded.GetProfile(p1.Id)!;
+        Require(reloadedP1.Entries.Count == 2 &&
+                reloadedP1.Entries.Single(e => e.DeviceId == "devA").Y == 120 &&
+                reloadedP1.Entries.Single(e => e.DeviceId == "devB").X == -1366,
+            "Partial-online merge must update live receiver without deleting offline receiver entries");
+
+        // Receiver removal strips only devB entries
+        Require(reloaded.RemoveReceiver("devB", "fpB"), "RemoveReceiver should report change when entries removed");
+        Require(reloaded.GetProfile(p1.Id)!.Entries.Count == 1 && reloaded.GetProfile(p1.Id)!.Entries[0].DeviceId == "devA",
+            "RemoveReceiver must strip removed receiver entries while preserving others");
+
+        // Rename & delete profile
+        Require(reloaded.RenameProfile(p2.Id, "Travel") && reloaded.GetProfile(p2.Id)!.Name == "Travel", "Profile rename failed");
+        Require(reloaded.DeleteProfile(p2.Id) && reloaded.GetProfile(p2.Id) is null, "Profile delete failed");
+
+        // Hand-edited JSON with null entries array must sanitize cleanly without throwing
+        File.WriteAllText(Path.Combine(layoutDir.FullName, "display-layouts.json"),
+            """{"schema_version":1,"auto_restore":true,"profiles":[{"id":"p1","name":"NullEntries","entries":null},null]}""");
+        var sanitized = new DisplayLayoutStore(layoutDir.FullName);
+        Require(sanitized.ListProfiles().Count == 1 && sanitized.ListProfiles()[0].Entries.Count == 0,
+            "Null entries or null profile records must sanitize cleanly on load");
+
+        // Corrupt JSON recovery
+        File.WriteAllText(Path.Combine(layoutDir.FullName, "display-layouts.json"), "{ not valid json");
+        var recovered = new DisplayLayoutStore(layoutDir.FullName);
+        Require(recovered.ListProfiles().Count == 0 && File.Exists(Path.Combine(layoutDir.FullName, "display-layouts.json.corrupt")),
+            "Corrupt display-layouts.json must back up and initialize cleanly");
+    }
+    finally { layoutDir.Delete(recursive: true); }
+}
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
+Console.WriteLine("Passed: display topology compaction, snapping, EDID matching, and non-destructive layout profile store.");
 Console.WriteLine("Passed: Windows Chinese/English interface switch and saved language reload.");
 Console.WriteLine("Passed: automatic retry backoff, stable recovery, and pause isolation.");
 Console.WriteLine("Passed: release version ordering, channel selection, and atomic self-update swap.");

@@ -5,19 +5,30 @@ namespace ScreenBridge.Receiver;
 
 static class Program
 {
+    static readonly object CrashLogGate = new();
+    static int _fatalReported;
+
     [STAThread]
     static void Main(string[] args)
     {
         using var instance = new Mutex(true, @"Local\ScreenBridge-Receiver-Preview", out var first);
         if (!first) return;
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         ApplicationConfiguration.Initialize();
-        var root = Path.GetFullPath(Environment.GetEnvironmentVariable("SCREENBRIDGE_RECEIVER_PREVIEW_HOME") ??
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenBridge Receiver Preview"));
-        var lan = !args.Contains("--loopback");
-        var windowed = args.Contains("--windowed");
-        Directory.CreateDirectory(root);
+        var defaultRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenBridge Receiver Preview");
+        var root = defaultRoot;
+        Application.ThreadException += (_, e) => ReportFatalError(root, e.Exception, exitApplication: true);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex) WriteCrashLog(root, ex);
+        };
         try
         {
+            var envRoot = Environment.GetEnvironmentVariable("SCREENBRIDGE_RECEIVER_PREVIEW_HOME");
+            root = Path.GetFullPath(string.IsNullOrWhiteSpace(envRoot) ? defaultRoot : envRoot);
+            var lan = !args.Contains("--loopback");
+            var windowed = args.Contains("--windowed");
+            Directory.CreateDirectory(root);
             string? player = null, playerError = null;
             if (!args.Contains("--pair-only") && (PortableMoonlight.IsBundled || args.Contains("--playback")))
             {
@@ -32,10 +43,45 @@ static class Program
             using var window = new StandbyWindow(agent, root, lan, windowed, playerError);
             Application.Run(window);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException or System.ComponentModel.Win32Exception)
+        catch (Exception error)
         {
-            MessageBox.Show(error.Message, "ScreenBridge Receiver", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            ReportFatalError(root, error, exitApplication: false);
         }
+    }
+
+    static void WriteCrashLog(string root, Exception error)
+    {
+        lock (CrashLogGate)
+        {
+            try
+            {
+                Directory.CreateDirectory(root);
+                var logPath = Path.Combine(root, "crash.log");
+                File.AppendAllText(logPath, $"[{DateTimeOffset.Now:O}] {error}{Environment.NewLine}{Environment.NewLine}");
+            }
+            catch { }
+        }
+    }
+
+    static void ReportFatalError(string root, Exception error, bool exitApplication)
+    {
+        WriteCrashLog(root, error);
+        if (Interlocked.Exchange(ref _fatalReported, 1) != 0)
+        {
+            if (exitApplication) Application.Exit();
+            return;
+        }
+        try
+        {
+            var logPath = Path.Combine(root, "crash.log");
+            MessageBox.Show(
+                $"{error.Message}{Environment.NewLine}{Environment.NewLine}Log: {logPath}",
+                "ScreenBridge Receiver",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Error);
+        }
+        catch { }
+        if (exitApplication) Application.Exit();
     }
 }
 

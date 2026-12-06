@@ -165,8 +165,11 @@ sealed partial class MainWindow : Form
 
     readonly CheckBox _signIn=new PlanSwitch(), _followPower=new PlanSwitch();
     readonly ReceiverPreferenceStore _preferences;
+    readonly DisplayLayoutStore _layoutStore;
+    readonly SemaphoreSlim _topologyLock=new(1,1);
     readonly WindowsPower _windowsPower=new();
     readonly SemaphoreSlim _powerSync=new(1,1);
+    bool _pendingLayoutApply;
     readonly HashSet<string> _resumePending=new(StringComparer.Ordinal);
     readonly HashSet<string> _unverifiedPlans=new(StringComparer.Ordinal);
     readonly Dictionary<string,(bool Asleep,long Sent)> _powerSent=new(StringComparer.Ordinal);
@@ -199,6 +202,7 @@ sealed partial class MainWindow : Form
         _settingsFolder=settingsFolder;
         _updates=new UpdateService(settingsFolder);
         _preferences=new ReceiverPreferenceStore(settingsFolder);
+        _layoutStore=new DisplayLayoutStore(settingsFolder);
         _launchHidden=signInLaunch;
         Icon=BrandIcon;
         _capture=new ManagedCapture(settingsFolder);
@@ -290,6 +294,7 @@ sealed partial class MainWindow : Form
         _windowsPower.Dispose();
         _tray.Visible=false;_tray.Dispose();
         _trayMenu?.Dispose();
+        DisplayIdentifyOverlay.DismissAll();
         _dashboardTips.Dispose();
         _settingsWindow?.Dispose();
         _brandImage?.Dispose();
@@ -301,6 +306,7 @@ sealed partial class MainWindow : Form
         foreach(var controller in _outputControllers.Values)controller.Dispose();
         foreach(var client in _pairedReceivers.Values)client.Dispose();
         _updates?.Dispose();
+        _topologyLock.Dispose();
         _powerSync.Dispose();
     }
 
@@ -582,7 +588,13 @@ sealed partial class MainWindow : Form
             _multi.Stop();
             if(releaseLease)await ReleaseReceiverLease(client);
             if(_box is not null)_box=_box with { Outputs=[], StreamProfile=null };
+            if(_outputControllers.Values.Any(c=>c.Requested)||(_desiredConnection&&_desiredLayout=="extend"))
+            {
+                try { await ApplyUnifiedTopologyAsync(null,[],CancellationToken.None); }
+                catch(InvalidOperationException) { }
+            }
             UpdateOutputList();
+            RefreshDisplayLayoutPageIfClean();
         }
     }
 
@@ -687,13 +699,20 @@ sealed partial class MainWindow : Form
 
         _preferences.Remove(client);
         _drafts.Remove(client.Fingerprint);
+        _layoutStore.RemoveReceiver(knownDeviceId, client.Fingerprint);
         CleanupReceiverStorage(_settingsFolder, address, client.Fingerprint, knownDeviceId);
         ForgetReceiverAddress(address);
 
         if (isSelected)
             SelectReceiver(_pairedReceivers.Keys.Order(StringComparer.Ordinal).FirstOrDefault());
+        if (anyOtherActive)
+        {
+            try { await ApplyUnifiedTopologyAsync(null, [], CancellationToken.None); }
+            catch (InvalidOperationException) { }
+        }
         UpdateProfiles();
         UpdateDashboard();
+        RefreshDisplayLayoutPageIfClean();
         SyncStartup();
         SetStatus(() => !remoteUnpaired
             ? Text($"已删除接收端 {address}，并清理本机配置与空闲虚拟屏（接收端当时离线）。", $"Removed receiver {address} and cleaned up local settings and unused virtual displays (receiver was offline).")
@@ -873,6 +892,12 @@ sealed partial class MainWindow : Form
         // While Windows is on the Winlogon lock screen, keep exclusive receiver leases alive and
         // keep virtual displays attached without reconciling against the inaccessible secure desktop.
         if(_windowsPower.Locked)return;
+        if(_pendingLayoutApply&&!_windowsPower.Asleep)
+        {
+            try { await ApplyUnifiedTopologyAsync(null,[],CancellationToken.None); }
+            catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
+            catch(InvalidOperationException) { _pendingLayoutApply=false; }
+        }
         await RestoreConnections();
         foreach(var (address,controller) in _outputControllers.Where(entry=>entry.Value.Requested&&entry.Key!=_client?.Address.ToString()).ToArray())
         {
@@ -941,7 +966,7 @@ sealed partial class MainWindow : Form
             }
             try { await _multi.Poll(Client,_box,Visible?ConfigureVirtualDisplays:null); }
             catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { return; }
-            UpdateOutputList();UpdateDpi();
+            UpdateOutputList();UpdateDpi();RefreshDisplayLayoutPageIfClean();
             return;
         }
         if(!_desiredConnection||_desiredProfile==null||_box==null||_desiredLayout==null)return;
@@ -1203,6 +1228,15 @@ sealed partial class MainWindow : Form
             {
                 WindowsDisplay.Apply(_screen!,selected);
                 _legacyDisplay=_screen?.MonitorId;
+                _desiredProfile=selected;
+                _desiredLayout=layout;
+                _desiredConnection=true;
+                if(_layoutStore.AutoRestore&&!_windowsPower.Locked)
+                {
+                    try { await ApplyUnifiedTopologyAsync(null,[],cancellation); }
+                    catch(InvalidOperationException) { }
+                }
+                _desiredConnection=false;
             }
             if(receiver is not null)await _capture.EnsureStarted(layout,client.Address,cancellation);
             await client.Presence("online",cancellation);
@@ -1229,6 +1263,7 @@ sealed partial class MainWindow : Form
         if(local==0)throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
         var controller=_outputControllers[client.Address.ToString()];
         var needed=_reservations.Required(initial.DeviceId,local);
+        var preferredPaths=PreferredMonitorPathsFor(initial.DeviceId);
         var existing=WindowsDisplay.FindVirtualDisplays().Select(display=>display.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         try
         {
@@ -1239,7 +1274,7 @@ sealed partial class MainWindow : Form
             {
                 if(!allowElevation)
                 {
-                    WindowsDisplay.TryEnableVirtualDisplays(needed);
+                    WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
                     if(WindowsDisplay.FindVirtualDisplays().Count<needed)
                         throw new InvalidOperationException(Text("正在等待 Windows 启用虚拟屏。", "Waiting for Windows to activate the virtual displays."));
                 }
@@ -1248,7 +1283,7 @@ sealed partial class MainWindow : Form
                     SetStatus(()=>Text($"正在分配 {needed} 块虚拟屏。", $"Allocating {needed} virtual displays."));
                     if(!WindowsDisplay.HasInstalledDriver())await _setup.Prepare(extend:false,installDriver:true);
                     cancellation.ThrowIfCancellationRequested();
-                    await ConfigureVirtualDisplays(needed,cancellation);
+                    await ConfigureVirtualDisplays(needed,cancellation,preferredPaths);
                 }
             }
             if(initial.StreamProfile is not null||initial.Layout!="outputs"&&initial.State=="video_pairing")
@@ -1276,7 +1311,7 @@ sealed partial class MainWindow : Form
                     var deadline=Stopwatch.StartNew();
                     do
                     {
-                        WindowsDisplay.TryEnableVirtualDisplays(needed);
+                        WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
                         if(WindowsDisplay.FindVirtualDisplays().Count>=needed)break;
                         await Task.Delay(400,cancellation);
                     }while(deadline.Elapsed<TimeSpan.FromSeconds(12));
@@ -1295,11 +1330,11 @@ sealed partial class MainWindow : Form
         if(layout=="mirror"){CaptureGuard.VerifyMirror();return;}
         throw new InvalidOperationException(UiLanguage.Text("扩展模式需要已通过副屏失效停流验收的 Sunshine 组件。", "Extend mode requires a Sunshine component verified to stop streaming when the virtual display is lost."));
     }
-    Task ConfigureVirtualDisplays(int needed)=>ConfigureVirtualDisplays(needed,CancellationToken.None);
+    Task ConfigureVirtualDisplays(int needed)=>ConfigureVirtualDisplays(needed,CancellationToken.None,PreferredMonitorPathsFor(_box?.DeviceId));
 
-    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation)
+    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation,IReadOnlyList<string>? preferredMonitorPaths=null)
     {
-        if(WindowsDisplay.TryEnableVirtualDisplays(needed))return;
+        if(WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths))return;
         for(var attempt=0;attempt<5;attempt++)
         {
             await Task.Delay(500,cancellation);
@@ -1311,10 +1346,270 @@ sealed partial class MainWindow : Form
         await DriverSetup.RequestVirtualDisplays(needed);
         cancellation.ThrowIfCancellationRequested();
         var timer=Stopwatch.StartNew();
-        WindowsDisplay.TryEnableVirtualDisplays(needed);
+        WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths);
         while(WindowsDisplay.FindVirtualDisplays().Count<needed&&timer.Elapsed<TimeSpan.FromSeconds(12))await Task.Delay(600,cancellation);
         if(WindowsDisplay.FindVirtualDisplays().Count<needed)
             throw new InvalidOperationException(Text("驱动已配置，请在 Windows 显示设置中启用所需的扩展屏。", "The driver is configured. Enable the required extended displays in Windows Display Settings."));
+    }
+
+    string[] PreferredMonitorPathsFor(string? primaryDeviceId)
+    {
+        var paths=new List<string>();
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddFromDevice(string? deviceId)
+        {
+            if(string.IsNullOrWhiteSpace(deviceId))return;
+            foreach(var binding in MultiDisplay.ReadSavedBindings(_settingsFolder,deviceId))
+                if(!string.IsNullOrWhiteSpace(binding.MonitorPath)&&seen.Add(binding.MonitorPath))
+                    paths.Add(binding.MonitorPath);
+        }
+        AddFromDevice(primaryDeviceId);
+        foreach(var (address,controller) in _outputControllers)
+        {
+            if(!controller.Requested)continue;
+            var id=_inventories.GetValueOrDefault(address)?.DeviceId??_receiverInfo.GetValueOrDefault(address)?.DeviceId??_receiverDeviceIds.GetValueOrDefault(address);
+            AddFromDevice(id);
+        }
+        return paths.ToArray();
+    }
+
+    sealed record UnifiedExtendedDisplay(
+        string TileId,
+        string ReceiverAddress,
+        LayoutKey Key,
+        bool SharedEdid,
+        WindowsDisplay.Target Target,
+        Profile? DesiredProfile,
+        int Width,
+        int Height,
+        string Label,
+        string Sublabel);
+
+    sealed record UnifiedDisplaySnapshot(
+        string PhysicalContextKey,
+        IReadOnlyList<WindowsDisplay.PhysicalTarget> Physicals,
+        WindowsDisplay.PhysicalTarget Primary,
+        IReadOnlyList<UnifiedExtendedDisplay> Extended);
+
+    UnifiedDisplaySnapshot? CollectUnifiedDisplaySnapshot(
+        string? triggerAddress=null,
+        IReadOnlyList<MultiDisplay.PendingOutputApply>? pendingForTrigger=null)
+    {
+        var physicals=WindowsDisplay.FindPhysicalDisplays();
+        var primary=physicals.FirstOrDefault(p=>p.Primary)??physicals.FirstOrDefault();
+        if(primary is null)return null;
+
+        var anchors=physicals.Select(p=>new PhysicalAnchor(p.MonitorId??p.Name,DisplayRect.FromRectangle(p.Bounds),p.Primary)).ToArray();
+        var contextKey=DisplayTopologyEngine.ComputePhysicalContextKey(anchors);
+        var liveVirtuals=WindowsDisplay.FindVirtualDisplays();
+        var extended=new List<UnifiedExtendedDisplay>();
+        var usedDeviceNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var pendingConnectors=new HashSet<string>(StringComparer.Ordinal);
+        if(triggerAddress is not null&&pendingForTrigger is {Count:>0})
+        {
+            foreach(var item in pendingForTrigger)
+                pendingConnectors.Add(item.Connector);
+        }
+
+        // 1. All actively connected multi-display outputs across ALL paired receivers.
+        foreach(var address in _outputControllers.Keys.Order(StringComparer.Ordinal))
+        {
+            var ctrl=_outputControllers[address];
+            if(!ctrl.Requested||!_pairedReceivers.TryGetValue(address,out var receiverClient))continue;
+            var inv=_inventories.GetValueOrDefault(address);
+            foreach(var output in ctrl.ActiveOutputs().OrderBy(o=>o.Connector,StringComparer.Ordinal))
+            {
+                if(address==triggerAddress&&pendingConnectors.Contains(output.Connector))continue;
+                var liveTarget=liveVirtuals.FirstOrDefault(v=>
+                    (!string.IsNullOrWhiteSpace(output.MonitorPath)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,output.MonitorPath))||
+                    StringComparer.OrdinalIgnoreCase.Equals(v.Name,output.DeviceName));
+                if(liveTarget is null||!usedDeviceNames.Add(liveTarget.Name))continue;
+                var displayInfo=inv?.Displays?.FirstOrDefault(d=>d.Connector==output.Connector);
+                var displayNumber=displayInfo?.Number??0;
+                var label=displayNumber>0?$"{address} · {output.Connector} (#{displayNumber})":$"{address} · {output.Connector}";
+                var sublabel=$"{output.Profile.Width} × {output.Profile.Height} @ {output.Profile.Fps} Hz";
+                extended.Add(new UnifiedExtendedDisplay(
+                    TileId:$"{address}|{output.Connector}",
+                    ReceiverAddress:address,
+                    Key:new LayoutKey(output.DeviceId,receiverClient.Fingerprint,output.Connector,output.EdidSha256),
+                    SharedEdid:output.SharedEdid,
+                    Target:liveTarget,
+                    DesiredProfile:output.Profile,
+                    Width:output.Profile.Width,
+                    Height:output.Profile.Height,
+                    Label:label,
+                    Sublabel:sublabel));
+            }
+        }
+
+        // 2. Pending outputs starting or mode-drifting in the current batch.
+        if(triggerAddress is not null&&pendingForTrigger is {Count:>0}&&_pairedReceivers.TryGetValue(triggerAddress,out var triggerClient))
+        {
+            var inv=_inventories.GetValueOrDefault(triggerAddress);
+            foreach(var item in pendingForTrigger.OrderBy(p=>p.Connector,StringComparer.Ordinal))
+            {
+                var liveTarget=liveVirtuals.FirstOrDefault(v=>
+                    (!string.IsNullOrWhiteSpace(item.Target.MonitorId)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,item.Target.MonitorId))||
+                    StringComparer.OrdinalIgnoreCase.Equals(v.Name,item.Target.Name))??item.Target;
+                if(!usedDeviceNames.Add(liveTarget.Name))continue;
+                var displayInfo=inv?.Displays?.FirstOrDefault(d=>d.Connector==item.Connector);
+                var displayNumber=displayInfo?.Number??0;
+                var label=displayNumber>0?$"{triggerAddress} · {item.Connector} (#{displayNumber})":$"{triggerAddress} · {item.Connector}";
+                var sublabel=$"{item.Profile.Width} × {item.Profile.Height} @ {item.Profile.Fps} Hz";
+                extended.Add(new UnifiedExtendedDisplay(
+                    TileId:$"{triggerAddress}|{item.Connector}",
+                    ReceiverAddress:triggerAddress,
+                    Key:new LayoutKey(item.DeviceId,triggerClient.Fingerprint,item.Connector,item.EdidSha256),
+                    SharedEdid:item.SharedEdid,
+                    Target:liveTarget,
+                    DesiredProfile:item.Profile,
+                    Width:item.Profile.Width,
+                    Height:item.Profile.Height,
+                    Label:label,
+                    Sublabel:sublabel));
+            }
+        }
+
+        // 3. Legacy single-display extend session (if active).
+        if(_desiredConnection&&_desiredLayout=="extend"&&_client is { } legacyClient)
+        {
+            var legacyTarget=liveVirtuals.FirstOrDefault(v=>
+                (!string.IsNullOrWhiteSpace(_legacyDisplay)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,_legacyDisplay))||
+                (_screen is not null&&StringComparer.OrdinalIgnoreCase.Equals(v.Name,_screen.Name)));
+            if(legacyTarget is not null&&usedDeviceNames.Add(legacyTarget.Name))
+            {
+                var addr=legacyClient.Address.ToString();
+                var deviceId=_inventories.GetValueOrDefault(addr)?.DeviceId??_receiverInfo.GetValueOrDefault(addr)?.DeviceId??_receiverDeviceIds.GetValueOrDefault(addr)??"";
+                var connector=_box?.Display.Connector is {Length:>0} c?c:"LEGACY";
+                var w=_desiredProfile?.Width??legacyTarget.Bounds.Width;
+                var h=_desiredProfile?.Height??legacyTarget.Bounds.Height;
+                var fps=_desiredProfile?.Fps??60;
+                extended.Add(new UnifiedExtendedDisplay(
+                    TileId:$"{addr}|{connector}",
+                    ReceiverAddress:addr,
+                    Key:new LayoutKey(deviceId,legacyClient.Fingerprint,connector,_box?.Display.EdidSha256),
+                    SharedEdid:false,
+                    Target:legacyTarget,
+                    DesiredProfile:_desiredProfile,
+                    Width:w,
+                    Height:h,
+                    Label:$"{addr} · {connector}",
+                    Sublabel:$"{w} × {h} @ {fps} Hz"));
+            }
+        }
+
+        return new UnifiedDisplaySnapshot(contextKey,physicals,primary,extended);
+    }
+
+    async Task<bool> ApplyUnifiedTopologyAsync(
+        string? triggerAddress,
+        IReadOnlyList<MultiDisplay.PendingOutputApply> pendingForTrigger,
+        CancellationToken cancellation,
+        string? overrideProfileId=null,
+        IReadOnlyDictionary<string,DisplayRect>? explicitDraft=null)
+    {
+        if(_cleanedUp||IsDisposed)return false;
+        if(_windowsPower.Locked)
+        {
+            _pendingLayoutApply=true;
+            return false;
+        }
+        try { await _topologyLock.WaitAsync(cancellation); }
+        catch(ObjectDisposedException) { return false; }
+        try
+        {
+            if(_cleanedUp||IsDisposed)return false;
+            if(_windowsPower.Locked)
+            {
+                _pendingLayoutApply=true;
+                return false;
+            }
+            var snapshot=CollectUnifiedDisplaySnapshot(triggerAddress,pendingForTrigger);
+            if(snapshot is null||snapshot.Extended.Count==0)
+            {
+                _pendingLayoutApply=false;
+                return true;
+            }
+
+            var fixedAnchors=snapshot.Physicals.Select(p=>DisplayRect.FromRectangle(p.Bounds)).ToArray();
+            var primaryRect=DisplayRect.FromRectangle(snapshot.Primary.Bounds);
+            var movables=new List<MovableDisplay>(snapshot.Extended.Count);
+
+            if(explicitDraft is not null)
+            {
+                foreach(var item in snapshot.Extended)
+                {
+                    if(explicitDraft.TryGetValue(item.TileId,out var draftRect))
+                        movables.Add(new MovableDisplay(item.TileId,new DisplayRect(draftRect.X,draftRect.Y,item.Width,item.Height),HasSavedPosition:true));
+                    else
+                        movables.Add(new MovableDisplay(item.TileId,new DisplayRect(item.Target.Bounds.X,item.Target.Bounds.Y,item.Width,item.Height),HasSavedPosition:true));
+                }
+            }
+            else if(overrideProfileId is not null||_layoutStore.AutoRestore)
+            {
+                var profile=overrideProfileId is not null
+                    ? _layoutStore.GetProfile(overrideProfileId)
+                    : _layoutStore.GetActiveProfile(snapshot.PhysicalContextKey);
+                var entries=profile?.Entries??[];
+                var claimed=new HashSet<int>();
+                var edidCounts=snapshot.Extended
+                    .Where(e=>!string.IsNullOrWhiteSpace(e.Key.EdidSha256))
+                    .GroupBy(e=>(e.ReceiverAddress,Edid:e.Key.EdidSha256!.ToLowerInvariant()))
+                    .ToDictionary(g=>g.Key,g=>g.Count());
+
+                foreach(var item in snapshot.Extended)
+                {
+                    var edidCount=string.IsNullOrWhiteSpace(item.Key.EdidSha256)?0:edidCounts.GetValueOrDefault((item.ReceiverAddress,item.Key.EdidSha256.ToLowerInvariant()));
+                    var matchedIdx=DisplayTopologyEngine.MatchEntry(item.Key,item.SharedEdid,entries,claimed,edidCount);
+                    if(matchedIdx>=0)
+                    {
+                        claimed.Add(matchedIdx);
+                        var entry=entries[matchedIdx];
+                        movables.Add(new MovableDisplay(item.TileId,new DisplayRect(entry.X,entry.Y,item.Width,item.Height),HasSavedPosition:true));
+                    }
+                    else
+                    {
+                        // New / unseen extended display defaults to the right of the rightmost display.
+                        movables.Add(new MovableDisplay(item.TileId,new DisplayRect(0,0,item.Width,item.Height),HasSavedPosition:false));
+                    }
+                }
+            }
+            else
+            {
+                // AutoRestore disabled: keep current Windows positions and only resolve overlaps/gaps on mode change or detach.
+                foreach(var item in snapshot.Extended)
+                    movables.Add(new MovableDisplay(item.TileId,new DisplayRect(item.Target.Bounds.X,item.Target.Bounds.Y,item.Width,item.Height),HasSavedPosition:true));
+            }
+
+            var resolved=DisplayTopologyEngine.ResolveAndCompact(fixedAnchors,primaryRect,movables);
+            var byId=resolved.ToDictionary(r=>r.Id,r=>r.Rect,StringComparer.Ordinal);
+            var placements=new List<WindowsDisplay.DisplayPlacement>(snapshot.Extended.Count);
+            foreach(var item in snapshot.Extended)
+            {
+                var rect=byId[item.TileId];
+                placements.Add(new WindowsDisplay.DisplayPlacement(item.Target.Name,rect.X,rect.Y,item.DesiredProfile));
+            }
+
+            if(!WindowsDisplay.ApplyModesAndPositions(placements,out var error))
+            {
+                if(pendingForTrigger.Count>0||explicitDraft is not null||overrideProfileId is not null)
+                    throw new InvalidOperationException(error??Text("无法应用显示器布局或模式。","Could not apply display layout or mode."));
+                return false;
+            }
+
+            var refreshedVirtuals=WindowsDisplay.FindVirtualDisplays();
+            foreach(var ctrl in _outputControllers.Values)
+                ctrl.RefreshRunningTargetBounds(refreshedVirtuals);
+            _screen=WindowsDisplay.Find();
+            _pendingLayoutApply=false;
+            return true;
+        }
+        finally
+        {
+            if(!_cleanedUp)
+                try { _topologyLock.Release(); } catch(ObjectDisposedException) { }
+        }
     }
 
     void ReleaseLegacyDisplay()
@@ -1398,7 +1693,7 @@ sealed partial class MainWindow : Form
         MultiDisplay.RevokeOfflinePairings(settingsFolder,deviceId);
     }
 
-    internal static void CleanupReplacedIdentity(string settingsFolder,string oldFingerprint,string? oldDeviceId,string newFingerprint,string? newDeviceId)
+    internal static void CleanupReplacedIdentity(string settingsFolder,string oldFingerprint,string? oldDeviceId,string newFingerprint,string? newDeviceId,DisplayLayoutStore? layoutStore=null)
     {
         if(oldFingerprint is {Length:64}&&oldFingerprint.All(Uri.IsHexDigit)&&
             !StringComparer.OrdinalIgnoreCase.Equals(oldFingerprint,newFingerprint))
@@ -1420,6 +1715,11 @@ sealed partial class MainWindow : Form
             MultiDisplay.DeleteSavedBindings(settingsFolder,oldDeviceId);
             MultiDisplay.RevokeOfflinePairings(settingsFolder,oldDeviceId);
         }
+        if(!StringComparer.OrdinalIgnoreCase.Equals(oldFingerprint,newFingerprint))
+        {
+            if(layoutStore is not null) layoutStore.RemoveReceiver(oldDeviceId,oldFingerprint);
+            else new DisplayLayoutStore(settingsFolder).RemoveReceiver(oldDeviceId,oldFingerprint);
+        }
     }
     string PairedFolder(string address)=>Path.Combine(_settingsFolder,"receivers",IPAddress.Parse(address).ToString());
 
@@ -1438,7 +1738,14 @@ sealed partial class MainWindow : Form
         var key=client.Address.ToString();
         if(_pairedReceivers.Remove(key,out var previous))previous.Dispose();
         _pairedReceivers[key]=client;
-        if(!_outputControllers.ContainsKey(key))_outputControllers[key]=new MultiDisplay(_settingsFolder,_setup,_reservations);
+        if(!_outputControllers.ContainsKey(key))
+        {
+            var ctrl=new MultiDisplay(_settingsFolder,_setup,_reservations)
+            {
+                OnApplyModesAndLayout=(pending,ct)=>ApplyUnifiedTopologyAsync(key,pending,ct)
+            };
+            _outputControllers[key]=ctrl;
+        }
     }
 
     void SelectReceiver(string? address)

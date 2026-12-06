@@ -6,34 +6,42 @@
 
 ### 本版变更与验证范围
 
-- **Android 接收端首次随正式版发布。** 支持 Android 9 及以上的 ARM64 设备、局域网六位码配对、单屏 H.264 播放预览和中英文等待页。
-- **横竖屏可锁定。** 在等待页「当前显示器」下方选择横屏或竖屏，重启后会保留选择。部分大屏、电视或多窗口环境由系统决定实际方向，接收端会报告真实尺寸。
-- **播放验证。** 此前已在 Android 手机验证 `1920 × 1080 @ 60 Hz` 横屏首帧和串流状态。方向选择、锁定和重新打开后恢复已通过模拟器验证。竖屏实机播放和触控回传待验收。
-- **首次从调试预览切换到正式包。** `preview1` 至 `preview6` 需要先卸载旧包，再安装本版并重新配对。后续正式版使用相同发行签名，可覆盖升级。
+- **新增 Windows 控制端统一「显示布局」页面与断线重连排布自恢复。**
+  - **底层防乱序加固**：优先按历史 `outputs-<deviceId>.json` 绑定重激活原 `MTT1337` 虚拟显示路径，保留既有活动路径模式且移除 `SDC_SAVE_TO_DATABASE`；通过 `ApplyModesAndPositions` 原子合批提交分辨率与坐标（失败自动回滚），并在 `Win + L` 锁屏期间延后布局写入、解锁后自动补做恢复。
+  - **统一交互式布局画布**：侧栏新增「显示布局」入口，仅统一呈现本机物理屏（固定不可拖动锚点）与当前所有接收端中已勾选且已连接的扩展屏；支持拖动实时边缘吸附对齐、单连通无振荡紧缩、新扩展屏默认放最右侧（保证 ≥64 px 公共边）、多方案保存/切换/重命名/删除、从当前 Windows 显式同步、重置默认及混合 DPI 精准「识别屏幕」编号浮窗。
+- **修复新装 Windows 系统打开 Win64 接收端（及发送端）报「系统警告：Unknown Hard Error」的问题。**
+  - 为 `.NET 10` 单文件发布的 `ScreenBridge.Receiver` 与 `ScreenBridge` 显式关闭 Intel CET 影子堆栈标记（`<CetCompat>false</CetCompat>`），消除在 Windows 10 旧版本或未兼容 CET 的系统/安全驱动环境中启动阶段触发 CoreCLR 原生 FailFast 导致 `Unknown Hard Error` 的根因。
+  - 为 Win64 接收端补充 Windows 10/11 兼容性清单（`app.manifest`）及全局异常捕获与启动崩溃日志（`%LOCALAPPDATA%\ScreenBridge Receiver Preview\crash.log`）。
+- **验证范围。**
+  - 已通过全量 Go 单元测试、Windows 控制端单元测试（含拓扑引擎紧缩/吸附/EDID 匹配/方案存储与 UI 视图切换测试）、`agy` CLI 独立代码审查，以及发布产物 PE 头 `EX_DLLCHARACTERISTICS = 0x0 (CET_COMPAT = False)` 校验；真机新装 Windows 10/11 接收端上屏与多屏长期断连重连稳定性按惯例在升级后实测确认。
 
 ### 下载
 
 - **Windows 发送端安装版（推荐）** `ScreenBridge-@VERSION@-Setup-x64.exe`：内置 `{app}\deps\`（Sunshine + 签名版 MttVDD 虚拟显示驱动），首次安装自动部署驱动、采集服务与局域网防火墙，支持自定义路径、快捷方式与开机自启。
 - **Windows 绿色发送端** `ScreenBridge-@VERSION@-Windows-x64.exe`：单文件离线一体包，内置 .NET 运行时、Sunshine 与虚拟显示驱动（亦用于应用内一键自更新）。
-- **Win64 绿色接收端预览** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，默认支持最高 3840 × 2160 偶数分辨率与 24–75 Hz（含 Windows 59 Hz）单活动主屏预览播放。
-- **Android ARM64 接收端** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`，需要 Android 9 或以上版本，内置 Moonlight Android v12.2。
+- **Win64 绿色接收端预览** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，关闭 `.NET 10` CET 影子堆栈标记以兼容新装 Windows 10/11，支持最高 3840 × 2160 偶数分辨率与 24–75 Hz（含 Windows 59 Hz）单活动主屏预览播放。
+- **Android ARM64 接收端** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`：适用于 Android 9 及以上版本，内置 Moonlight Android v12.2，支持横竖屏锁定。
 - **Debian 13 amd64 接收端** `@DEBIAN_ASSET@`：包含接收服务、等待页、更新组件、独立逐屏串流所用的修补版 Moonlight，以及 AirPlay / 安卓 DLNA 多屏空闲优先投屏支持。
 
 ## English
 
 ### Changes and verification scope
 
-- **First Android receiver in the stable release.** Supports ARM64 devices on Android 9 or later, six-digit LAN pairing, a single-display H.264 playback preview, and a Chinese and English standby screen.
-- **Lock landscape or portrait.** Choose the orientation under Current display. The selection is restored on launch. Some large displays, TVs, and multi-window environments keep the system orientation. The receiver reports the actual dimensions.
-- **Playback verification.** A physical Android phone previously confirmed the first frame and streaming status at the `1920 × 1080 @ 60 Hz` landscape profile. An emulator verified selecting and locking the orientation and restoring it on launch. Physical portrait playback and remote touch input are pending.
-- **Moving from a debug preview to the stable APK.** Uninstall `preview1` through `preview6`, install this release, and pair again. Subsequent stable APKs use the same release signer and can be installed as updates.
+- **Unified Windows host "Display layout" page & automatic display topology restoration on reconnect.**
+  - **Low-level Win32 anti-scramble hardening**: Prioritizes reactivating previously bound `MTT1337` virtual monitor paths, preserves active path modes while omitting `SDC_SAVE_TO_DATABASE`, commits resolutions and coordinates atomically via `ApplyModesAndPositions` with snapshot rollback on failure, and defers layout writes during `Win + L` lock screens until unlock.
+  - **Interactive layout canvas & profile management**: Adds a dedicated "Display layout" sidebar page showing only local physical displays (fixed anchors) and currently checked, connected extended displays across all paired receivers. Supports scale-aware edge snapping, deterministic gap/overlap compaction, default right-side placement for new displays (≥64 px shared edge), named profiles (save as / rename / delete / switch), explicit "Sync from Windows", reset to default, and mixed-DPI-accurate Identify overlays.
+- **Fixed "System Warning: Unknown Hard Error" on clean Windows systems when launching the Win64 receiver (and sender).**
+  - Disabled `.NET 10` Intel CET Shadow Stack opt-in (`<CetCompat>false</CetCompat>`) on both `ScreenBridge.Receiver` and `ScreenBridge` single-file executables, preventing pre-`Main` CoreCLR native FailFast crashes on older Windows 10 builds or environments with CET-incompatible system/security DLLs.
+  - Added a Windows 10/11 compatibility manifest (`app.manifest`) plus global exception handling and startup crash logging (`%LOCALAPPDATA%\ScreenBridge Receiver Preview\crash.log`) to the Win64 receiver.
+- **Verification scope.**
+  - Verified with full Go unit tests, Windows host & layout topology/store/UI unit tests, independent `agy` CLI code reviews, and PE header inspection confirming `EX_DLLCHARACTERISTICS = 0x0 (CET_COMPAT = False)`. Real-device fresh Windows 10/11 playback and multi-display reconnect soak tests follow post-upgrade.
 
 ### Downloads
 
 - **Windows sender installer (recommended)** `ScreenBridge-@VERSION@-Setup-x64.exe`: Bundles `{app}\deps\` (Sunshine + signed MttVDD virtual display driver), automatically prepares the driver, capture service, and LAN firewall on first install, and supports custom install directory, shortcuts, and sign-in autostart.
 - **Portable Windows sender** `ScreenBridge-@VERSION@-Windows-x64.exe`: Self-contained all-in-one executable bundling .NET runtime, Sunshine, and virtual display driver (also used by in-app self-update).
-- **Portable Win64 receiver preview** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 and supports single active primary monitor preview playback up to 3840 × 2160 (even dimensions, 24–75 Hz including Windows 59 Hz).
-- **Android ARM64 receiver** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` requires Android 9 or later and includes Moonlight Android v12.2.
+- **Portable Win64 receiver preview** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 with `.NET 10` CET opt-out for clean Windows 10/11 compatibility, supporting single active primary monitor preview playback up to 3840 × 2160 (even dimensions, 24–75 Hz including Windows 59 Hz).
+- **Android ARM64 receiver** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`: Requires Android 9 or later, includes Moonlight Android v12.2, and supports landscape/portrait lock.
 - **Debian 13 amd64 receiver** `@DEBIAN_ASSET@`: Includes the receiver service, standby screen, updater, patched Moonlight player for independent per-display streaming, and AirPlay / Android DLNA idle-first casting support.
 
 ## 校验与上游源码 · Verification and upstream source

@@ -19,10 +19,65 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     bool _refreshAfterUnlock;
     long _fastRetryUntil;
 
-    sealed record RunningOutput(DisplayLayoutPlan.Route Route, ManagedCapture Capture,WindowsDisplay.Target Target);
+    sealed record RunningOutput(DisplayLayoutPlan.Route Route, ManagedCapture Capture, WindowsDisplay.Target Target, bool SharedEdid);
     sealed record Sources(Guid Primary, DisplayLayoutPlan.VirtualDisplay[] Virtual, Dictionary<Guid, WindowsDisplay.Target> Targets);
 
+    internal sealed record ActiveOutputInfo(
+        string DeviceId,
+        string Connector,
+        string? EdidSha256,
+        bool SharedEdid,
+        string? MonitorPath,
+        string DeviceName,
+        Profile Profile,
+        Rectangle Bounds);
+
+    internal sealed record PendingOutputApply(
+        string DeviceId,
+        string Connector,
+        string? EdidSha256,
+        bool SharedEdid,
+        WindowsDisplay.Target Target,
+        Profile Profile);
+
+    internal Func<IReadOnlyList<PendingOutputApply>, CancellationToken, Task<bool>>? OnApplyModesAndLayout { get; set; }
+
     internal bool Requested => _requested;
+
+    internal IReadOnlyList<ActiveOutputInfo> ActiveOutputs()
+    {
+        if (_receiver is not { } deviceId || _running.Count == 0) return [];
+        var live = WindowsDisplay.FindVirtualDisplays();
+        var list = new List<ActiveOutputInfo>(_running.Count);
+        foreach (var (connector, output) in _running)
+        {
+            var target = live.FirstOrDefault(v =>
+                (!string.IsNullOrWhiteSpace(output.Target.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId, output.Target.MonitorId)) ||
+                StringComparer.OrdinalIgnoreCase.Equals(v.Name, output.Target.Name)) ?? output.Target;
+            list.Add(new ActiveOutputInfo(
+                deviceId,
+                connector,
+                output.Route.Edid,
+                output.SharedEdid,
+                target.MonitorId,
+                target.Name,
+                output.Route.Profile,
+                target.Bounds));
+        }
+        return list;
+    }
+
+    internal void RefreshRunningTargetBounds(IReadOnlyList<WindowsDisplay.Target> liveTargets)
+    {
+        foreach (var (connector, output) in _running.ToArray())
+        {
+            var matched = liveTargets.FirstOrDefault(v =>
+                (!string.IsNullOrWhiteSpace(output.Target.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId, output.Target.MonitorId)) ||
+                StringComparer.OrdinalIgnoreCase.Equals(v.Name, output.Target.Name));
+            if (matched is not null)
+                _running[connector] = output with { Target = matched };
+        }
+    }
     internal void Select(ReceiverPreferences preferences) { _preferences = preferences; _nextTopologyCheck = 0; }
     internal bool HasSelection(OutputSelection[] selected) => _preferences.Selected is { } current&&current.ToHashSet().SetEquals(selected);
     ReceiverPreferences IncludeRunning(ReceiverPreferences preferences,BoxStatus status,int available)
@@ -214,7 +269,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         {
             var existing=WindowsDisplay.FindVirtualDisplays().Select(display=>display.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var required=reservations.Required(status.DeviceId, demand);
-            if (!WindowsDisplay.TryEnableVirtualDisplays(required) && grow is not null && _growthRequested != required)
+            var preferredPaths=ReadSavedBindings(settings,status.DeviceId).Select(binding=>binding.MonitorPath).ToArray();
+            if (!WindowsDisplay.TryEnableVirtualDisplays(required,preferredPaths) && grow is not null && _growthRequested != required)
             {
                 _growthRequested = required;
                 try { await grow(required); }
@@ -260,6 +316,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var refreshAfterUnlock = _refreshAfterUnlock;
         _refreshAfterUnlock = false;
         var toStop = new List<string>();
+        var drifted = new List<(string Connector, WindowsDisplay.Target Target, DisplayLayoutPlan.Route Route, bool SharedEdid)>();
+        var displayByConnector = displays.ToDictionary(d => d.Connector, StringComparer.Ordinal);
         foreach (var (connector, existing) in _running.ToArray())
         {
             cancellation.ThrowIfCancellationRequested();
@@ -273,7 +331,14 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 try
                 {
                     if (!Profiles.Supports(WindowsDisplay.Current(target),existing.Route.Profile))
-                        WindowsDisplay.Apply(target,existing.Route.Profile);
+                    {
+                        if (OnApplyModesAndLayout is not null)
+                        {
+                            var shared = displayByConnector.GetValueOrDefault(connector)?.SharedEdid ?? existing.SharedEdid;
+                            drifted.Add((connector, target, existing.Route, shared));
+                        }
+                        else WindowsDisplay.Apply(target,existing.Route.Profile);
+                    }
                     continue;
                 }
                 catch(InvalidOperationException error) { _errors[connector]=error.Message; }
@@ -316,27 +381,87 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         }
         if (toStart.Count > 0)
         {
-            // Verify fresh sources once and apply Windows display modes sequentially (global display topology),
+            // Verify fresh sources once and apply Windows display modes + saved layout atomically,
             // then launch capture instances + receiver pairing/apply in parallel.
             var freshSources = await ReadSources();
-            var prepared = new List<(DisplayLayoutPlan.Route Route, WindowsDisplay.Target Fresh)>();
+            var prepared = new List<(DisplayLayoutPlan.Route Route, WindowsDisplay.Target Fresh, bool SharedEdid)>();
             var retryDelay = Environment.TickCount64 < _fastRetryUntil ? 2_000 : 12_000;
-            foreach (var route in toStart)
+            if (OnApplyModesAndLayout is not null)
             {
-                cancellation.ThrowIfCancellationRequested();
-                try
+                var pending = new List<PendingOutputApply>(toStart.Count);
+                foreach (var route in toStart)
                 {
-                    var target = sources.Targets[route.CaptureId];
-                    if (!freshSources.Targets.TryGetValue(route.CaptureId, out var fresh) ||
-                        !StringComparer.OrdinalIgnoreCase.Equals(target.MonitorId, fresh.MonitorId))
-                        throw new InvalidOperationException(Text("Windows 虚拟屏已变化。", "The Windows virtual display changed."));
-                    WindowsDisplay.Apply(fresh, route.Profile);
-                    prepared.Add((route, fresh));
+                    cancellation.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var target = sources.Targets[route.CaptureId];
+                        if (!freshSources.Targets.TryGetValue(route.CaptureId, out var fresh) ||
+                            !StringComparer.OrdinalIgnoreCase.Equals(target.MonitorId, fresh.MonitorId))
+                            throw new InvalidOperationException(Text("Windows 虚拟屏已变化。", "The Windows virtual display changed."));
+                        var shared = displayByConnector.GetValueOrDefault(route.Connector)?.SharedEdid ?? false;
+                        pending.Add(new PendingOutputApply(status.DeviceId, route.Connector, route.Edid, shared, fresh, route.Profile));
+                        prepared.Add((route, fresh, shared));
+                    }
+                    catch (InvalidOperationException error)
+                    {
+                        _errors[route.Connector] = error.Message;
+                        _retryAfter[route.Connector] = Environment.TickCount64 + retryDelay;
+                    }
                 }
-                catch (InvalidOperationException error)
+                if (pending.Count > 0)
                 {
-                    _errors[route.Connector] = error.Message;
-                    _retryAfter[route.Connector] = Environment.TickCount64 + retryDelay;
+                    try
+                    {
+                        var applied = await OnApplyModesAndLayout(pending, cancellation);
+                        if (!applied)
+                        {
+                            prepared.Clear();
+                        }
+                        else
+                        {
+                            var liveAfter = WindowsDisplay.FindVirtualDisplays();
+                            for (var i = 0; i < prepared.Count; i++)
+                            {
+                                var item = prepared[i];
+                                var updated = liveAfter.FirstOrDefault(v =>
+                                    (!string.IsNullOrWhiteSpace(item.Fresh.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId, item.Fresh.MonitorId)) ||
+                                    StringComparer.OrdinalIgnoreCase.Equals(v.Name, item.Fresh.Name));
+                                if (updated is not null)
+                                    prepared[i] = (item.Route, updated, item.SharedEdid);
+                            }
+                        }
+                    }
+                    catch (InvalidOperationException error)
+                    {
+                        foreach (var item in prepared)
+                        {
+                            _errors[item.Route.Connector] = error.Message;
+                            _retryAfter[item.Route.Connector] = Environment.TickCount64 + retryDelay;
+                        }
+                        prepared.Clear();
+                    }
+                }
+            }
+            else
+            {
+                foreach (var route in toStart)
+                {
+                    cancellation.ThrowIfCancellationRequested();
+                    try
+                    {
+                        var target = sources.Targets[route.CaptureId];
+                        if (!freshSources.Targets.TryGetValue(route.CaptureId, out var fresh) ||
+                            !StringComparer.OrdinalIgnoreCase.Equals(target.MonitorId, fresh.MonitorId))
+                            throw new InvalidOperationException(Text("Windows 虚拟屏已变化。", "The Windows virtual display changed."));
+                        var shared = displayByConnector.GetValueOrDefault(route.Connector)?.SharedEdid ?? false;
+                        WindowsDisplay.Apply(fresh, route.Profile);
+                        prepared.Add((route, fresh, shared));
+                    }
+                    catch (InvalidOperationException error)
+                    {
+                        _errors[route.Connector] = error.Message;
+                        _retryAfter[route.Connector] = Environment.TickCount64 + retryDelay;
+                    }
                 }
             }
             if (prepared.Count > 0)
@@ -345,7 +470,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 {
                     try
                     {
-                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, cancellation);
+                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, item.SharedEdid, cancellation);
                         return (item.Route.Connector, Running: (RunningOutput?)running, Error: (string?)null, Canceled: false);
                     }
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -383,10 +508,24 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 if (canceled) cancellation.ThrowIfCancellationRequested();
             }
         }
+        else if (drifted.Count > 0 && OnApplyModesAndLayout is not null)
+        {
+            var pendingDrift = drifted.Select(d => new PendingOutputApply(status.DeviceId, d.Connector, d.Route.Edid, d.SharedEdid, d.Target, d.Route.Profile)).ToArray();
+            try { await OnApplyModesAndLayout(pendingDrift, cancellation); }
+            catch (InvalidOperationException error)
+            {
+                foreach (var d in drifted) _errors[d.Connector] = error.Message;
+            }
+        }
         reservations.Trim();
+        if (toStop.Count > 0 && toStart.Count == 0 && drifted.Count == 0 && OnApplyModesAndLayout is not null)
+        {
+            try { await OnApplyModesAndLayout([], cancellation); }
+            catch (InvalidOperationException) { }
+        }
     }
 
-    async Task<RunningOutput> StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target fresh, CancellationToken cancellation)
+    async Task<RunningOutput> StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target fresh, bool sharedEdid, CancellationToken cancellation)
     {
         var root = Path.Combine(settings, "capture-outputs", route.VideoPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
         var capture = new ManagedCapture(settings);
@@ -414,7 +553,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             }
             touchedReceiver=true;
             await client.ApplyOutput(status.DisplayGeneration, route,cancellation);
-            return new RunningOutput(route, capture, fresh);
+            return new RunningOutput(route, capture, fresh, sharedEdid);
         }
         catch
         {

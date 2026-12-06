@@ -672,6 +672,28 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
   - 右侧主操作按钮自动切换为 **「重新配对」**（左栏右键菜单亦提供 **「重新配对…」**），点击后弹出预填该 IP 且光标直达 6 位配对码框的配对对话框，继续严守 TLS 公钥指纹固定安全边界（不静默信任新证书）；
   - 同 IP 使用新 6 位码完成重新配对后，自动解除旧会话的挂起自连标记、继承安全的通用偏好（`FollowWindows` / `ResumeAtSignIn` / `Experimental`，不盲目继承旧屏幕勾选与 `ResumeRequested`），并通过 `CleanupReplacedIdentity` + `CaptureService.TryRevokeDeviceAsync` 清理旧指纹/旧 `DeviceId` 遗留的映射文件、偏好与 Sunshine 证书。
 
+### 19.9 Windows 控制端统一「显示布局」管理与断线重连排布自恢复
+
+- **问题根因与底层 Win32 加固（Phase 1）**：
+  - 此前虚拟副屏断开并重连时，Windows 拓扑顺序容易被打乱，根源包括：`TryActivateConfiguredPaths` 以 `SDC_SAVE_TO_DATABASE` 与全量 `InvalidMode` 覆盖了既有活动路径、未优先按历史绑定重新激活原 `MTT1337` 虚拟显示路径、以及模式切换与坐标设置未做原子合批提交。
+  - 加固方案：
+    1. `WindowsDisplay.FindVirtualDisplays()` 与 `FindPhysicalDisplays()` 直接通过 `EnumDisplaySettingsW(ENUM_CURRENT_SETTINGS)` 读取实时内核物理像素边界，规避 WinForms `Screen.AllScreens` 缓存滞后；
+    2. `TryActivateConfiguredPaths` 与 `TryEnableVirtualDisplays` 接受 `preferredMonitorPaths`（按 `outputs-<deviceId>.json` 历史绑定优先复用原虚拟通道），保留既有活动路径的 `SourceMode`/`Target.Mode` 且移除 `SDC_SAVE_TO_DATABASE`，防止覆盖用户原生多屏数据库；
+    3. 新增 `WindowsDisplay.ApplyModesAndPositions`，以 `CDS_TEST` 预检（含 `60 → 59 Hz` 容错）、`CDS_UPDATEREGISTRY | CDS_NORESET` 全量暂存及单次原子提交同时落盘分辨率与坐标，失败自动按快照回滚；
+    4. 重连阶段在释放空闲槽位之后、`StartOutput` 之前于窄范围 `_topologyLock` 内统一计算并提交模式与布局（严禁跨网络请求或进程启动持锁）；主机处于 `Win + L` 锁屏状态时跳过布局写入并置位 `_pendingLayoutApply`，待解锁后自动补做恢复。
+- **控制端统一「显示布局」页面与方案管理（Phase 2）**：
+  - **独立侧栏入口与作用域**：左侧导航栏在「设置」上方新增 **「显示布局」** 入口（独立占满右侧工作区）。画布严格仅展示 **本机物理显示器（固定不可拖动锚点，主屏锚定 `(0, 0)`）** 与 **所有已配对接收端中当前已勾选且处于扩展连接状态的显示器**；未勾选、离线或复制主屏模式的显示器一律不出现。
+  - **纯几何拓扑引擎（`DisplayTopologyEngine`）**：
+    - `ComputePhysicalContextKey` 对本机物理屏集合（`MonitorId`、边界与主屏标记）计算稳定上下文键，支持单屏/外接坞站等多物理环境独立记录当前生效方案；
+    - 新接入/未记录扩展屏通过 `PlaceDefaultRight` 默认摆放在最右侧显示器右边，并沿 Y 轴夹紧保证至少 `min(64, min(h1, h2)/2)` 像素的公共共享边；
+    - `ResolveAndCompact` 提供确定性、幂等、无振荡的单连通紧缩算法：保留合法负坐标（主屏左/上方），并在分辨率变化或中间屏幕断开时自动消除重叠与浮空缝隙；
+    - `SnapDrag` 按画布缩放比例反算物理像素吸附阈值（`20 / canvasScale`），拖动时实时对齐边缘并渲染青色吸附辅助线。
+  - **多方案原子存储（`DisplayLayoutStore` → `%LOCALAPPDATA%\ScreenBridge\display-layouts.json`）**：
+    - 持久化方案列表、按物理上下文区分的 `active_profile_by_context` 以及「重连时自动恢复布局」开关（默认开启），并预留 `"rotation": 0` 字段供后续 Phase 3（Wyse `xrandr` + 主机协同旋转）扩展；
+    - 严禁断线时静默覆写命名方案；仅用户显式点击 **「应用布局」** 或 **「从当前 Windows 同步」** 时写入当前方案，且部分接收端离线时采用按 `(device_id/fingerprint, connector)` 非破坏性合并，完整保留离线接收端条目；
+    - 删除接收端或同 IP 身份变更重配对时同步清理对应接收端在各布局方案中的条目；提供 **另存为… / 重命名 / 删除 / 重置默认 / 识别屏幕**（基于 `SetWindowPos` 物理像素定位的混合 DPI 准确编号浮窗）。
+  - 联审共识记录留存于 `work/agy-review/20261206-display-layout-unified-consensus.md`。
+
 ## 20. 跨平台接收端全屏、远程输入与自动编解码
 
 本节记录待实现方案。Windows 主机继续主动添加、配对和连接接收端。控制协议沿用设备身份、六位码、逐输出接口和整机独占租约。现有 Debian amd64 接收端用作视频、配对和选屏兼容性基线。新版输入按本节单独协商，接收应用启动到等待页或播放页。
@@ -745,7 +767,7 @@ Win64 接收代理默认监听 TCP `47995` 的 IPv4 接口，`--loopback` 优先
 
 Win64 接收端分别报告活动显示器清单和播放状态。主机在播放受限时仍展示屏号、接口、实际分辨率及刷新率。连接按钮展示不可播放状态，原因包含播放器未就绪、活动主屏数量以及档位限制。新版主机从认证状态读取能力变化，兼容旧 Win64 时重新查询能力接口，显示拓扑或播放器条件变化后无需重新配对。
 
-现有 Win64 单屏预览播放条件为一块活动主屏、640 × 480 至 3840 × 2160 的偶数像素尺寸、24–75 Hz；发送端 `DisplayLayoutPlan.ExactProfile` 与接收端 `acceptsOutputProfile` 均兼容 Windows `EnumDisplaySettingsW` 对 59.94 Hz 显示器截断上报的 `59 Hz`（自动归一化匹配 `60 fps` 档位），`playerEvidence.observe` 同步支持 `8 / 16 / 32 / 64` 像素编解码块对齐（含 `1366 × 768` 等分辨率）。验收现场在已配对状态上报三块输出，主屏为 3840 × 2160 @ 59 Hz。不能播放时依然有三条只读显示器记录。远端 4K 物理输出或多屏播放须另做上屏验收。
+现有 Win64 单屏预览播放条件为一块活动主屏、640 × 480 至 3840 × 2160 的偶数像素尺寸、24–75 Hz；发送端 `DisplayLayoutPlan.ExactProfile` 与接收端 `acceptsOutputProfile` 均兼容 Windows `EnumDisplaySettingsW` 对 59.94 Hz 显示器截断上报的 `59 Hz`（自动归一化匹配 `60 fps` 档位），`playerEvidence.observe` 同步支持 `8 / 16 / 32 / 64` 像素编解码块对齐（含 `1366 × 768` 等分辨率）。此外，自 `v0.2.13` 起，Windows 发送端与 Win64 接收端单文件发布均显式设置 `<CetCompat>false</CetCompat>`（清除 PE 头的 `IMAGE_DLLCHARACTERISTICS_EX_CET_COMPAT` 标志），Win64 接收端补充 Windows 10/11 兼容性清单（`app.manifest`）与全局异常捕获日志（`%LOCALAPPDATA%\ScreenBridge Receiver Preview\crash.log`），避免在新装 Windows 10 或未兼容 Intel CET 影子堆栈的系统环境中启动时触发 `Unknown Hard Error`。验收现场在已配对状态上报三块输出，主屏为 3840 × 2160 @ 59 Hz。不能播放时依然有三条只读显示器记录。远端 4K 物理输出或多屏播放须另做上屏验收。
 
 ### 20.10 Android 控制预览
 

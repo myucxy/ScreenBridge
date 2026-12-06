@@ -63,10 +63,11 @@ sealed partial class MainWindow
         frame.GrowStyle=TableLayoutPanelGrowStyle.FixedSize;
         Controls.Add(frame);
 
-        var side=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(14,21,14,14), RowCount=4, ColumnCount=1, Margin=Padding.Empty };
+        var side=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(14,21,14,14), RowCount=5, ColumnCount=1, Margin=Padding.Empty };
         side.RowStyles.Add(new(SizeType.Absolute,63));
         side.RowStyles.Add(new(SizeType.Absolute,40));
         side.RowStyles.Add(new(SizeType.Percent,100));
+        side.RowStyles.Add(new(SizeType.Absolute,46));
         side.RowStyles.Add(new(SizeType.Absolute,46));
         side.ColumnStyles.Add(new(SizeType.Percent,100));
         frame.Controls.Add(side,0,0);
@@ -103,21 +104,33 @@ sealed partial class MainWindow
         _receiverNavigation.HandleCreated+=(_,_)=>WindowChrome.ApplyDarkScrollbars(_receiverNavigation);
         _receiverNavigation.SizeChanged+=(_,_)=>SizeReceiverButtons();
         _receiverNavigation.Layout+=(_,_)=>SizeReceiverButtons();
+        var displayLayout=new RoundedButton { Name="OpenDisplayLayout", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
+        _openDisplayLayoutButton=displayLayout;
+        Bind(displayLayout,"显示布局","Display layout");
+        displayLayout.Click+=(_,_)=>SwitchView(DashboardView.DisplayLayout);
+        _actionButtons.Add(displayLayout);
+        side.Controls.Add(displayLayout,0,3);
+
         var settings=new RoundedButton { Name="OpenSettings", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
         _openSettingsButton=settings;
         Bind(settings,"设置","Settings");
         settings.Click+=(_,_)=>OpenSettings();
         _actionButtons.Add(settings);
-        side.Controls.Add(settings,0,3);
+        side.Controls.Add(settings,0,4);
         _translate.Add(()=>{
             var label=UiLanguage.Text("添加接收端","Add receiver");
             add.AccessibleName=label;
             _dashboardTips.SetToolTip(add,label);
         });
 
+        var workspaceHost=new Panel { Dock=DockStyle.Fill, Margin=Padding.Empty };
+        frame.Controls.Add(workspaceHost,1,0);
         var scroll=new Panel { Dock=DockStyle.Fill, AutoScroll=true, Margin=Padding.Empty };
+        _receiverScroll=scroll;
         scroll.HandleCreated+=(_,_)=>WindowChrome.ApplyDarkScrollbars(scroll);
-        frame.Controls.Add(scroll,1,0);
+        workspaceHost.Controls.Add(scroll);
+        BuildDisplayLayoutPage();
+        workspaceHost.Controls.Add(_displayLayoutPage);
         var content=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(22,21,22,16), Margin=Padding.Empty };
         content.ColumnStyles.Add(new(SizeType.Percent,100));
         scroll.Controls.Add(content);
@@ -312,6 +325,7 @@ sealed partial class MainWindow
         {
             add.Padding=Padding.Empty;
             _firstReceiverAction.Primary=true;
+            _applyLayoutButton.Primary=true;
             side.BackColor=ScreenBridgeTheme.Sidebar;
             receiverNavHeader.BackColor=receiverNavTitle.BackColor=Color.Transparent;
             emptyTitle.BackColor=emptyHint.BackColor=Color.Transparent;
@@ -843,7 +857,7 @@ sealed partial class MainWindow
                     _receiverNavigation.Controls.Add(button);
                     _receiverButtons.Add(address,button);
                 }
-                var selected=address==_client?.Address.ToString();
+                var selected=_activeView==DashboardView.Receiver&&address==_client?.Address.ToString();
                 var active=_outputControllers[address].Requested;
                 var status=_repairReasons.ContainsKey(address)?UiLanguage.Text("需重新配对","Re-pair needed"):
                     _offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
@@ -857,11 +871,13 @@ sealed partial class MainWindow
             }
         }
         finally { _receiverNavigation.ResumeLayout(); }
+        if(_openDisplayLayoutButton is not null)_openDisplayLayoutButton.Selected=_activeView==DashboardView.DisplayLayout;
         SizeReceiverButtons();
     }
 
     async Task OpenReceiver(string address)
     {
+        SwitchView(DashboardView.Receiver);
         if(address!=_client?.Address.ToString())
         {
             if(_desiredConnection)await Pause();
@@ -988,6 +1004,7 @@ sealed partial class MainWindow
             !_userBusy&&client is not null&&(needsRepair||!receiverInUse&&(_primaryDisconnect||!ReceiverPlaybackBlocked&&!offline&&_box is not null&&(!outputMode||available>0||active&&plan is [])));
         _outputList.ReadOnly=run is not null||ReceiverPlaybackBlocked||needsRepair;
         _signIn.Enabled=_followPower.Enabled=client is not null&&!_userBusy;
+        UpdateLayoutActionStates();
     }
 
     ReceiverPreferences SaveDraft()
@@ -1263,7 +1280,7 @@ sealed partial class MainWindow
                     }
                     catch(OperationCanceledException) { }
                 }
-                CleanupReplacedIdentity(_settingsFolder,replacedFingerprint,replacedDeviceId,initial.Fingerprint,result.DeviceId);
+                CleanupReplacedIdentity(_settingsFolder,replacedFingerprint,replacedDeviceId,initial.Fingerprint,result.DeviceId,_layoutStore);
                 SyncStartup();
             }
             foreach(var oldClient in related.Where(client=>!client.Address.Equals(address)))

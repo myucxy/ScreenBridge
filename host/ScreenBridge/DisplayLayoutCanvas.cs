@@ -1,0 +1,636 @@
+using System.Drawing.Drawing2D;
+using static ScreenBridge.UiLanguage;
+
+namespace ScreenBridge;
+
+sealed record CanvasDisplayTile(
+    string Id,
+    string Badge,
+    string Title,
+    string Subtitle,
+    DisplayRect Rect,
+    bool Physical,
+    bool Primary,
+    string? DeviceName = null);
+
+sealed class DisplayLayoutCanvas : Control
+{
+    readonly List<CanvasDisplayTile> _tiles = [];
+    readonly List<SnapGuide> _guides = [];
+    string? _selectedId;
+    string? _hoveredId;
+    string? _draggingId;
+    Point _dragStartScreen;
+    DisplayRect _dragOriginRect;
+    double _scale = 0.1;
+    float _offsetX;
+    float _offsetY;
+    bool _viewportLocked;
+
+    internal event EventHandler? LayoutChanged;
+    internal event EventHandler<CanvasDisplayTile?>? SelectionChanged;
+
+    internal DisplayLayoutCanvas()
+    {
+        SetStyle(
+            ControlStyles.AllPaintingInWmPaint |
+            ControlStyles.UserPaint |
+            ControlStyles.OptimizedDoubleBuffer |
+            ControlStyles.ResizeRedraw |
+            ControlStyles.Selectable,
+            true);
+        DoubleBuffered = true;
+        BackColor = ScreenBridgeTheme.DetailFill;
+        ForeColor = ScreenBridgeTheme.Ink;
+        TabStop = true;
+    }
+
+    internal IReadOnlyList<CanvasDisplayTile> Tiles => _tiles;
+
+    internal CanvasDisplayTile? SelectedTile =>
+        _selectedId is null ? null : _tiles.FirstOrDefault(t => StringComparer.Ordinal.Equals(t.Id, _selectedId));
+
+    internal void SetTiles(IEnumerable<CanvasDisplayTile> tiles, string? preserveSelectionId = null)
+    {
+        var previousSelected = preserveSelectionId ?? _selectedId;
+        _tiles.Clear();
+        _tiles.AddRange(tiles);
+        _guides.Clear();
+        _draggingId = null;
+        _viewportLocked = false;
+        _selectedId = previousSelected is not null && _tiles.Any(t => StringComparer.Ordinal.Equals(t.Id, previousSelected))
+            ? previousSelected
+            : _tiles.FirstOrDefault(t => !t.Physical)?.Id ?? _tiles.FirstOrDefault()?.Id;
+        ComputeViewport();
+        Invalidate();
+        SelectionChanged?.Invoke(this, SelectedTile);
+    }
+
+    internal Dictionary<string, DisplayRect> ReadExtendedRects() =>
+        _tiles.Where(t => !t.Physical).ToDictionary(t => t.Id, t => t.Rect, StringComparer.Ordinal);
+
+    protected override void OnSizeChanged(EventArgs e)
+    {
+        base.OnSizeChanged(e);
+        if (!_viewportLocked) ComputeViewport();
+        Invalidate();
+    }
+
+    void ComputeViewport()
+    {
+        if (_tiles.Count == 0 || ClientSize.Width <= 20 || ClientSize.Height <= 20)
+        {
+            _scale = 0.1;
+            _offsetX = ClientSize.Width / 2f;
+            _offsetY = ClientSize.Height / 2f;
+            return;
+        }
+
+        var minX = _tiles.Min(t => t.Rect.X);
+        var minY = _tiles.Min(t => t.Rect.Y);
+        var maxX = _tiles.Max(t => t.Rect.Right);
+        var maxY = _tiles.Max(t => t.Rect.Bottom);
+
+        var worldW = Math.Max(640, maxX - minX);
+        var worldH = Math.Max(480, maxY - minY);
+
+        // Generous padding so user has room to drag tiles to left/right/top/bottom of existing monitors.
+        var padX = Math.Max(42, (int)(ClientSize.Width * 0.14));
+        var padY = Math.Max(38, (int)(ClientSize.Height * 0.16));
+        var availW = Math.Max(80, ClientSize.Width - padX * 2);
+        var availH = Math.Max(80, ClientSize.Height - padY * 2);
+
+        _scale = Math.Min((double)availW / worldW, (double)availH / worldH);
+        _scale = Math.Clamp(_scale, 0.02, 0.32);
+
+        var drawnW = (float)(worldW * _scale);
+        var drawnH = (float)(worldH * _scale);
+        _offsetX = (ClientSize.Width - drawnW) / 2f - (float)(minX * _scale);
+        _offsetY = (ClientSize.Height - drawnH) / 2f - (float)(minY * _scale);
+    }
+
+    RectangleF WorldToCanvas(DisplayRect r) => new(
+        _offsetX + (float)(r.X * _scale),
+        _offsetY + (float)(r.Y * _scale),
+        Math.Max(24f, (float)(r.Width * _scale)),
+        Math.Max(18f, (float)(r.Height * _scale)));
+
+    CanvasDisplayTile? HitTest(Point pt)
+    {
+        // Prefer extended tiles on top, then physical tiles.
+        for (var i = _tiles.Count - 1; i >= 0; i--)
+        {
+            if (_tiles[i].Physical) continue;
+            if (WorldToCanvas(_tiles[i].Rect).Contains(pt)) return _tiles[i];
+        }
+        for (var i = _tiles.Count - 1; i >= 0; i--)
+        {
+            if (!_tiles[i].Physical) continue;
+            if (WorldToCanvas(_tiles[i].Rect).Contains(pt)) return _tiles[i];
+        }
+        return null;
+    }
+
+    protected override void OnMouseDown(MouseEventArgs e)
+    {
+        base.OnMouseDown(e);
+        Focus();
+        if (e.Button != MouseButtons.Left) return;
+
+        var hit = HitTest(e.Location);
+        if (hit is null) return;
+
+        _selectedId = hit.Id;
+        SelectionChanged?.Invoke(this, hit);
+
+        if (!hit.Physical)
+        {
+            _draggingId = hit.Id;
+            _dragStartScreen = e.Location;
+            _dragOriginRect = hit.Rect;
+            _viewportLocked = true;
+            Capture = true;
+            Cursor = Cursors.SizeAll;
+        }
+        Invalidate();
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (_draggingId is not null)
+        {
+            var idx = _tiles.FindIndex(t => StringComparer.Ordinal.Equals(t.Id, _draggingId));
+            if (idx < 0) return;
+
+            var tile = _tiles[idx];
+            var dxWorld = (int)Math.Round((e.X - _dragStartScreen.X) / _scale);
+            var dyWorld = (int)Math.Round((e.Y - _dragStartScreen.Y) / _scale);
+            var rawX = _dragOriginRect.X + dxWorld;
+            var rawY = _dragOriginRect.Y + dyWorld;
+
+            var others = _tiles.Where(t => !StringComparer.Ordinal.Equals(t.Id, tile.Id)).Select(t => t.Rect).ToArray();
+            var snapped = DisplayTopologyEngine.SnapDrag(rawX, rawY, tile.Rect.Width, tile.Rect.Height, others, _scale);
+
+            _tiles[idx] = tile with { Rect = new DisplayRect(snapped.X, snapped.Y, tile.Rect.Width, tile.Rect.Height) };
+            _guides.Clear();
+            _guides.AddRange(snapped.Guides);
+            SelectionChanged?.Invoke(this, _tiles[idx]);
+            Invalidate();
+            return;
+        }
+
+        var hovered = HitTest(e.Location);
+        var nextHover = hovered?.Id;
+        if (!StringComparer.Ordinal.Equals(_hoveredId, nextHover))
+        {
+            _hoveredId = nextHover;
+            Invalidate();
+        }
+        Cursor = hovered is { Physical: false } ? Cursors.SizeAll : Cursors.Default;
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (_draggingId is null) return;
+        CommitDrag();
+    }
+
+    protected override void OnMouseCaptureChanged(EventArgs e)
+    {
+        base.OnMouseCaptureChanged(e);
+        if (_draggingId is not null && !Capture)
+            CommitDrag();
+    }
+
+    void CommitDrag()
+    {
+        var draggedId = _draggingId;
+        _draggingId = null;
+        _viewportLocked = false;
+        _guides.Clear();
+        Capture = false;
+        Cursor = Cursors.Default;
+
+        if (draggedId is not null)
+        {
+            var moved = CompactTiles(draggedId);
+            ComputeViewport();
+            Invalidate();
+            SelectionChanged?.Invoke(this, SelectedTile);
+            if (moved) LayoutChanged?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    protected override bool IsInputKey(Keys keyData) =>
+        keyData is Keys.Left or Keys.Right or Keys.Up or Keys.Down or
+            (Keys.Left | Keys.Shift) or (Keys.Right | Keys.Shift) or (Keys.Up | Keys.Shift) or (Keys.Down | Keys.Shift) ||
+        base.IsInputKey(keyData);
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (_draggingId is not null) return;
+        var selected = SelectedTile;
+        if (selected is null || selected.Physical) return;
+
+        var step = e.Shift ? 128 : 32;
+        var dx = e.KeyCode == Keys.Left ? -step : e.KeyCode == Keys.Right ? step : 0;
+        var dy = e.KeyCode == Keys.Up ? -step : e.KeyCode == Keys.Down ? step : 0;
+        if (dx == 0 && dy == 0) return;
+
+        var idx = _tiles.FindIndex(t => StringComparer.Ordinal.Equals(t.Id, selected.Id));
+        if (idx < 0) return;
+        _tiles[idx] = selected with { Rect = new DisplayRect(selected.Rect.X + dx, selected.Rect.Y + dy, selected.Rect.Width, selected.Rect.Height) };
+        CompactTiles(selected.Id);
+        ComputeViewport();
+        Invalidate();
+        SelectionChanged?.Invoke(this, SelectedTile);
+        LayoutChanged?.Invoke(this, EventArgs.Empty);
+        e.Handled = true;
+    }
+
+    bool CompactTiles(string? prioritizedId)
+    {
+        var physicals = _tiles.Where(t => t.Physical).ToArray();
+        if (physicals.Length == 0) return false;
+        var primary = (physicals.FirstOrDefault(p => p.Primary) ?? physicals[0]).Rect;
+        var fixedAnchors = physicals.Select(p => p.Rect).ToArray();
+        var extended = _tiles.Where(t => !t.Physical).ToArray();
+        if (extended.Length == 0) return false;
+
+        Dictionary<string, DisplayRect> byId;
+        var prioritizedTile = prioritizedId is not null
+            ? extended.FirstOrDefault(t => StringComparer.Ordinal.Equals(t.Id, prioritizedId))
+            : null;
+        var stationary = prioritizedTile is not null
+            ? extended.Where(t => !StringComparer.Ordinal.Equals(t.Id, prioritizedTile.Id)).ToArray()
+            : [];
+
+        // Keep stationary extended tiles fixed in place while resolving only the dragged/nudged tile around them,
+        // falling back to full compaction only if stationary tiles themselves are disconnected or overlapping.
+        if (prioritizedTile is not null && stationary.Length > 0 && AreValidlyAnchored(fixedAnchors, stationary.Select(t => t.Rect).ToArray()))
+        {
+            var obstacles = fixedAnchors.Concat(stationary.Select(t => t.Rect)).ToArray();
+            var singleResolved = DisplayTopologyEngine.ResolveAndCompact(
+                obstacles,
+                primary,
+                [new MovableDisplay(prioritizedTile.Id, prioritizedTile.Rect, HasSavedPosition: true)]);
+            byId = stationary.ToDictionary(t => t.Id, t => t.Rect, StringComparer.Ordinal);
+            byId[prioritizedTile.Id] = singleResolved[0].Rect;
+        }
+        else
+        {
+            var movables = extended.Select(t => new MovableDisplay(t.Id, t.Rect, HasSavedPosition: true)).ToArray();
+            byId = DisplayTopologyEngine.ResolveAndCompact(fixedAnchors, primary, movables)
+                .ToDictionary(r => r.Id, r => r.Rect, StringComparer.Ordinal);
+        }
+
+        var changed = false;
+        for (var i = 0; i < _tiles.Count; i++)
+        {
+            var t = _tiles[i];
+            if (t.Physical || !byId.TryGetValue(t.Id, out var nextRect)) continue;
+            if (nextRect != t.Rect)
+            {
+                _tiles[i] = t with { Rect = nextRect };
+                changed = true;
+            }
+        }
+        return changed || (prioritizedId is not null && byId.TryGetValue(prioritizedId, out var finalRect) && finalRect != _dragOriginRect);
+    }
+
+    static bool AreValidlyAnchored(IReadOnlyList<DisplayRect> fixedAnchors, IReadOnlyList<DisplayRect> stationary)
+    {
+        var connected = new List<DisplayRect>(fixedAnchors);
+        var remaining = new List<DisplayRect>(stationary);
+        for (var i = 0; i < remaining.Count; i++)
+        {
+            for (var j = i + 1; j < remaining.Count; j++)
+                if (remaining[i].Intersects(remaining[j])) return false;
+            foreach (var anchor in fixedAnchors)
+                if (remaining[i].Intersects(anchor)) return false;
+        }
+        var progressed = true;
+        while (remaining.Count > 0 && progressed)
+        {
+            progressed = false;
+            for (var i = remaining.Count - 1; i >= 0; i--)
+            {
+                if (connected.Any(c => remaining[i].TouchesSufficiently(c)))
+                {
+                    connected.Add(remaining[i]);
+                    remaining.RemoveAt(i);
+                    progressed = true;
+                }
+            }
+        }
+        return remaining.Count == 0;
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        base.OnPaint(e);
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+        var highContrast = SystemInformation.HighContrast;
+        var bg = highContrast ? SystemColors.Window : ScreenBridgeTheme.DetailFill;
+        var borderColor = highContrast ? SystemColors.WindowFrame : ScreenBridgeTheme.DetailBorder;
+
+        var outer = new RectangleF(0.5f, 0.5f, Math.Max(1, Width - 1), Math.Max(1, Height - 1));
+        using (var path = RoundedPath(outer, 10f))
+        {
+            using (var fill = new SolidBrush(bg)) g.FillPath(fill, path);
+            if (!highContrast) DrawDotGrid(g, path);
+            using var pen = new Pen(borderColor, 1f);
+            g.DrawPath(pen, path);
+        }
+
+        // Draw snap guide lines behind the dragged tile.
+        if (_guides.Count > 0)
+        {
+            using var guidePen = new Pen(highContrast ? SystemColors.Highlight : ScreenBridgeTheme.Accent, 1.5f)
+            {
+                DashStyle = DashStyle.Dash
+            };
+            foreach (var guide in _guides)
+            {
+                if (guide.Vertical)
+                {
+                    var x = _offsetX + (float)(guide.Coord * _scale);
+                    var y1 = _offsetY + (float)(guide.Start * _scale) - 14f;
+                    var y2 = _offsetY + (float)(guide.End * _scale) + 14f;
+                    g.DrawLine(guidePen, x, y1, x, y2);
+                }
+                else
+                {
+                    var y = _offsetY + (float)(guide.Coord * _scale);
+                    var x1 = _offsetX + (float)(guide.Start * _scale) - 14f;
+                    var x2 = _offsetX + (float)(guide.End * _scale) + 14f;
+                    g.DrawLine(guidePen, x1, y, x2, y);
+                }
+            }
+        }
+
+        // Draw physical tiles first, then non-dragged extended tiles, then dragged tile on top.
+        var drawOrder = _tiles
+            .OrderBy(t => StringComparer.Ordinal.Equals(t.Id, _draggingId) ? 2 : t.Physical ? 0 : 1)
+            .ToArray();
+
+        foreach (var tile in drawOrder)
+            DrawTile(g, tile, highContrast);
+
+        // Helpful subtle footer hint when no extended screens are connected yet.
+        if (_tiles.All(t => t.Physical))
+        {
+            var hint = Text(
+                "当前暂无已连接的扩展屏。请先在左侧接收端页面勾选并连接显示器。",
+                "No extended displays are connected yet. Select and connect displays on a receiver page first.");
+            var hintRect = new Rectangle(16, Math.Max(8, Height - 42), Math.Max(1, Width - 32), 34);
+            TextRenderer.DrawText(
+                g,
+                hint,
+                Font,
+                hintRect,
+                highContrast ? SystemColors.GrayText : ScreenBridgeTheme.Muted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak | TextFormatFlags.EndEllipsis);
+        }
+    }
+
+    void DrawDotGrid(Graphics g, GraphicsPath clipPath)
+    {
+        var state = g.Save();
+        g.SetClip(clipPath);
+        const int spacing = 22;
+        using var dotBrush = new SolidBrush(Color.FromArgb(44, 66, 92));
+        for (var y = spacing; y < Height; y += spacing)
+        {
+            for (var x = spacing; x < Width; x += spacing)
+                g.FillRectangle(dotBrush, x, y, 1.5f, 1.5f);
+        }
+        g.Restore(state);
+    }
+
+    void DrawTile(Graphics g, CanvasDisplayTile tile, bool highContrast)
+    {
+        var rect = WorldToCanvas(tile.Rect);
+        var isSelected = StringComparer.Ordinal.Equals(tile.Id, _selectedId);
+        var isHovered = StringComparer.Ordinal.Equals(tile.Id, _hoveredId);
+        var isDragging = StringComparer.Ordinal.Equals(tile.Id, _draggingId);
+
+        Color fillColor;
+        Color outlineColor;
+        float outlineWidth;
+        if (highContrast)
+        {
+            fillColor = isSelected ? SystemColors.Highlight : SystemColors.ButtonFace;
+            outlineColor = isSelected ? SystemColors.HighlightText : SystemColors.WindowFrame;
+            outlineWidth = isSelected ? 2f : 1f;
+        }
+        else if (tile.Physical)
+        {
+            fillColor = isSelected ? Color.FromArgb(42, 62, 88) : ScreenBridgeTheme.NeutralFill;
+            outlineColor = isSelected ? ScreenBridgeTheme.SecondaryInk : ScreenBridgeTheme.Border;
+            outlineWidth = isSelected ? 1.8f : 1.2f;
+        }
+        else
+        {
+            fillColor = isDragging ? Color.FromArgb(30, 74, 92)
+                : isHovered ? ScreenBridgeTheme.ButtonHover
+                : ScreenBridgeTheme.SelectedSurface;
+            outlineColor = isDragging || isSelected ? ScreenBridgeTheme.Accent : ScreenBridgeTheme.HeaderBorder;
+            outlineWidth = isDragging || isSelected ? 2.2f : 1.4f;
+        }
+
+        using var path = RoundedPath(rect, 8f);
+        using (var fill = new SolidBrush(fillColor)) g.FillPath(fill, path);
+        using (var pen = new Pen(outlineColor, outlineWidth))
+        {
+            if (tile.Physical && !isSelected) pen.DashStyle = DashStyle.Solid;
+            g.DrawPath(pen, path);
+        }
+
+        var inkColor = highContrast
+            ? (isSelected ? SystemColors.HighlightText : SystemColors.ControlText)
+            : ScreenBridgeTheme.Ink;
+        var mutedColor = highContrast
+            ? (isSelected ? SystemColors.HighlightText : SystemColors.GrayText)
+            : ScreenBridgeTheme.Muted;
+
+        var pad = 8;
+        var inner = Rectangle.Round(RectangleF.Inflate(rect, -pad, -pad));
+        if (inner.Width < 20 || inner.Height < 16) return;
+
+        // Top-left badge (e.g., "1" or "2") + top-right tag ("主屏 · 固定" / "扩展")
+        var badgePixelSize = Math.Clamp(rect.Height * 0.24f, 12f, 24f);
+        using var badgeFont = new Font(Font.FontFamily, badgePixelSize, FontStyle.Bold, GraphicsUnit.Pixel);
+        using var smallFont = new Font(Font.FontFamily, Math.Clamp(Font.Size - 1f, 8f, 9.5f), FontStyle.Regular);
+
+        var badgeText = tile.Badge;
+        var tagText = tile.Physical
+            ? (tile.Primary ? Text("主屏 · 固定", "Primary · Fixed") : Text("本机 · 固定", "Local · Fixed"))
+            : Text("扩展屏", "Extended");
+
+        var topRowH = Math.Min(inner.Height, (int)Math.Ceiling(badgePixelSize * 1.4f));
+        var topRow = new Rectangle(inner.Left, inner.Top, inner.Width, topRowH);
+        TextRenderer.DrawText(g, badgeText, badgeFont, topRow, tile.Physical ? inkColor : (highContrast ? inkColor : ScreenBridgeTheme.Accent),
+            TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.NoPadding);
+
+        if (inner.Width > 95)
+        {
+            TextRenderer.DrawText(g, tagText, smallFont, topRow, mutedColor,
+                TextFormatFlags.Right | TextFormatFlags.Top | TextFormatFlags.NoPadding | TextFormatFlags.EndEllipsis);
+        }
+
+        var bodyTop = topRow.Bottom + 2;
+        var bodyHeight = inner.Bottom - bodyTop;
+        if (bodyHeight >= 14)
+        {
+            var titleRect = new Rectangle(inner.Left, bodyTop, inner.Width, Math.Min(bodyHeight, 20));
+            TextRenderer.DrawText(g, tile.Title, smallFont, titleRect, inkColor,
+                TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+
+            var subTop = titleRect.Bottom + 1;
+            var subHeight = inner.Bottom - subTop;
+            if (subHeight >= 14)
+            {
+                var subRect = new Rectangle(inner.Left, subTop, inner.Width, subHeight);
+                TextRenderer.DrawText(g, tile.Subtitle, smallFont, subRect, mutedColor,
+                    TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
+            }
+        }
+    }
+
+    static GraphicsPath RoundedPath(RectangleF bounds, float radius)
+    {
+        var path = new GraphicsPath();
+        var d = Math.Min(radius * 2f, Math.Min(bounds.Width, bounds.Height));
+        if (d <= 1f) { path.AddRectangle(bounds); return path; }
+        path.AddArc(bounds.X, bounds.Y, d, d, 180, 90);
+        path.AddArc(bounds.Right - d, bounds.Y, d, d, 270, 90);
+        path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
+        path.AddArc(bounds.X, bounds.Bottom - d, d, d, 90, 90);
+        path.CloseFigure();
+        return path;
+    }
+}
+
+static class DisplayIdentifyOverlay
+{
+    static readonly List<Form> ActiveOverlays = [];
+    static System.Windows.Forms.Timer? _closeTimer;
+
+    internal static void Show(IReadOnlyList<(Rectangle Bounds, string Number, string Title, string Subtitle)> displays)
+    {
+        DismissAll();
+        if (displays.Count == 0) return;
+
+        foreach (var item in displays)
+        {
+            var w = Math.Clamp(item.Bounds.Width / 4, 240, 420);
+            var h = Math.Clamp(item.Bounds.Height / 4, 150, 240);
+            var targetRect = new Rectangle(
+                item.Bounds.X + (item.Bounds.Width - w) / 2,
+                item.Bounds.Y + (item.Bounds.Height - h) / 2,
+                w,
+                h);
+            var overlay = new IdentifyBadgeForm(item.Number, item.Title, item.Subtitle);
+            overlay.Show();
+            WindowsDisplay.MoveOverlayToPhysicalBounds(overlay.Handle, targetRect);
+            ActiveOverlays.Add(overlay);
+        }
+
+        _closeTimer = new System.Windows.Forms.Timer { Interval = 2600 };
+        _closeTimer.Tick += (_, _) => DismissAll();
+        _closeTimer.Start();
+    }
+
+    internal static void DismissAll()
+    {
+        if (_closeTimer is not null)
+        {
+            _closeTimer.Stop();
+            _closeTimer.Dispose();
+            _closeTimer = null;
+        }
+        foreach (var form in ActiveOverlays.ToArray())
+        {
+            try
+            {
+                if (!form.IsDisposed) form.Close();
+                form.Dispose();
+            }
+            catch { }
+        }
+        ActiveOverlays.Clear();
+    }
+
+    sealed class IdentifyBadgeForm : Form
+    {
+        readonly string _number;
+        readonly string _title;
+        readonly string _subtitle;
+
+        internal IdentifyBadgeForm(string number, string title, string subtitle)
+        {
+            _number = number;
+            _title = title;
+            _subtitle = subtitle;
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            StartPosition = FormStartPosition.Manual;
+            TopMost = true;
+            DoubleBuffered = true;
+            BackColor = ScreenBridgeTheme.Panel;
+            ForeColor = ScreenBridgeTheme.Ink;
+            Opacity = 0.94;
+        }
+
+        protected override bool ShowWithoutActivation => true;
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                const int wsExTopMost = 0x00000008;
+                const int wsExToolWindow = 0x00000080;
+                const int wsExNoActivate = 0x08000000;
+                cp.ExStyle |= wsExTopMost | wsExToolWindow | wsExNoActivate;
+                return cp;
+            }
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            using var bg = new SolidBrush(ScreenBridgeTheme.Panel);
+            g.FillRectangle(bg, ClientRectangle);
+            using var pen = new Pen(ScreenBridgeTheme.Accent, 3f);
+            g.DrawRectangle(pen, 2, 2, Math.Max(1, Width - 4), Math.Max(1, Height - 4));
+
+            using var numFont = new Font("Segoe UI", Math.Clamp(Height * 0.42f, 36f, 88f), FontStyle.Bold, GraphicsUnit.Pixel);
+            using var titleFont = new Font("Segoe UI", Math.Clamp(Height * 0.11f, 14f, 22f), FontStyle.Bold, GraphicsUnit.Pixel);
+            using var subFont = new Font("Segoe UI", Math.Clamp(Height * 0.085f, 12f, 17f), FontStyle.Regular, GraphicsUnit.Pixel);
+
+            var numRect = new Rectangle(12, 10, Width - 24, (int)(Height * 0.52));
+            TextRenderer.DrawText(g, _number, numFont, numRect, ScreenBridgeTheme.Accent,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+
+            var titleRect = new Rectangle(14, numRect.Bottom + 2, Width - 28, 26);
+            TextRenderer.DrawText(g, _title, titleFont, titleRect, ScreenBridgeTheme.Ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+
+            var subRect = new Rectangle(14, titleRect.Bottom + 2, Width - 28, Math.Max(18, Height - titleRect.Bottom - 12));
+            TextRenderer.DrawText(g, _subtitle, subFont, subRect, ScreenBridgeTheme.Muted,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.Top | TextFormatFlags.EndEllipsis);
+        }
+    }
+}

@@ -66,15 +66,18 @@ static class WindowsDisplay
     [DllImport("user32.dll")]static extern bool SetWindowPos(IntPtr hwnd,IntPtr insertAfter,int x,int y,int w,int h,uint flags);
     [StructLayout(LayoutKind.Sequential)]struct Rect { public int Left,Top,Right,Bottom; }
     public sealed record Target(string Name,string Id,string Caption,Rectangle Bounds,string? MonitorId);
+    internal sealed record PhysicalTarget(string Name,string Id,string Caption,Rectangle Bounds,string? MonitorId,bool Primary);
+    internal sealed record DisplayPlacement(string DeviceName,int X,int Y,Profile? Profile=null);
     static DevMode EmptyMode()=>new(){Size=(ushort)Marshal.SizeOf<DevMode>()};
-    static IEnumerable<Device> VirtualDevices()
+    static IEnumerable<Device> AllDisplayDevices()
     {
         for(uint index=0;;index++)
         {
             var device=new Device{Size=Marshal.SizeOf<Device>()};if(!EnumDisplayDevices(null,index,ref device,0))break;
-            if(IsWyseDriver(device.Id,device.Caption))yield return device;
+            yield return device;
         }
     }
+    static IEnumerable<Device> VirtualDevices() => AllDisplayDevices().Where(device=>IsWyseDriver(device.Id,device.Caption));
 
     static bool IsWyseDriver(string id, string caption) => id.Equals(@"Root\MttVDD",StringComparison.OrdinalIgnoreCase) ||
         id.StartsWith(@"Root\MttVDD\",StringComparison.OrdinalIgnoreCase) || caption.Equals("Virtual Display Driver",StringComparison.OrdinalIgnoreCase);
@@ -107,14 +110,34 @@ static class WindowsDisplay
         var candidates=new List<Target>();
         foreach(var device in VirtualDevices())
         {
-            if((device.Flags&1)==0||(device.Flags&4)!=0)continue;
-            var screen=Screen.AllScreens.SingleOrDefault(s=>s.DeviceName==device.Name&&!s.Primary);
-            if(screen!=null)candidates.Add(new(device.Name,device.Id,device.Caption,screen.Bounds,MonitorId(device.Name)));
+            if((device.Flags&1)==0||(device.Flags&4)!=0||(device.Flags&8)!=0)continue;
+            var mode=EmptyMode();
+            if(!EnumDisplaySettings(device.Name,-1,ref mode)||mode.Width==0||mode.Height==0)continue;
+            candidates.Add(new(device.Name,device.Id,device.Caption,new Rectangle(mode.X,mode.Y,(int)mode.Width,(int)mode.Height),MonitorId(device.Name)));
         }
         return candidates;
     }
 
-    public static string? PrimaryMonitorId()=>Screen.PrimaryScreen is { } screen?MonitorId(screen.DeviceName):null;
+    internal static IReadOnlyList<PhysicalTarget> FindPhysicalDisplays()
+    {
+        var list=new List<PhysicalTarget>();
+        foreach(var device in AllDisplayDevices())
+        {
+            if(IsWyseDriver(device.Id,device.Caption))continue;
+            if((device.Flags&1)==0||(device.Flags&8)!=0)continue;
+            var mode=EmptyMode();
+            if(!EnumDisplaySettings(device.Name,-1,ref mode)||mode.Width==0||mode.Height==0)continue;
+            list.Add(new(device.Name,device.Id,device.Caption,new Rectangle(mode.X,mode.Y,(int)mode.Width,(int)mode.Height),MonitorId(device.Name),(device.Flags&4)!=0));
+        }
+        return list;
+    }
+
+    public static string? PrimaryMonitorId()
+    {
+        var primary=FindPhysicalDisplays().FirstOrDefault(display=>display.Primary);
+        if(primary is not null)return primary.MonitorId;
+        return Screen.PrimaryScreen is { } screen?MonitorId(screen.DeviceName):null;
+    }
 
     static string? MonitorId(string displayName)
     {
@@ -141,7 +164,9 @@ static class WindowsDisplay
         const uint updateRegistryAndStage=0x10000001;
         return ChangeDisplaySettingsEx(live.Name,ref mode,IntPtr.Zero,updateRegistryAndStage,IntPtr.Zero)==0&&
             ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)==0 &&
-            FindVirtualDisplays().All(screen=>screen.MonitorId!=live.MonitorId);
+            FindVirtualDisplays().All(screen=>!string.IsNullOrWhiteSpace(live.MonitorId)
+                ? !StringComparer.OrdinalIgnoreCase.Equals(screen.MonitorId,live.MonitorId)
+                : !StringComparer.OrdinalIgnoreCase.Equals(screen.Name,live.Name));
     }
 
     public static bool TryEnableSecondary()
@@ -178,13 +203,23 @@ static class WindowsDisplay
         return TryExtendKnownTopology();
     }
 
-    internal static bool TryEnableVirtualDisplays(int count)
+    internal static bool TryEnableVirtualDisplays(int count,IReadOnlyList<string>? preferredMonitorPaths=null)
     {
         if (FindVirtualDisplays().Count >= count) return true;
-        if (!DriverPresent() || Screen.PrimaryScreen is not { } primary) return false;
-        if (TryActivateConfiguredPaths(count)) return true;
-        var devices = VirtualDevices().Where(device => (device.Flags & 5) == 0).ToArray();
-        var x = Screen.AllScreens.Max(screen => screen.Bounds.Right);
+        var physicals = FindPhysicalDisplays();
+        var primary = physicals.FirstOrDefault(display => display.Primary);
+        if (!DriverPresent() || primary is null) return false;
+        if (TryActivateConfiguredPaths(count, preferredMonitorPaths)) return true;
+        var preferredSet = preferredMonitorPaths is { Count: > 0 }
+            ? new HashSet<string>(preferredMonitorPaths, StringComparer.OrdinalIgnoreCase) : null;
+        var devices = VirtualDevices().Where(device => (device.Flags & 5) == 0)
+            .OrderByDescending(device => preferredSet is not null && MonitorId(device.Name) is { } mid && preferredSet.Contains(mid))
+            .ToArray();
+        var activeBounds = physicals.Select(p => p.Bounds).Concat(FindVirtualDisplays().Select(v => v.Bounds)).ToArray();
+        var rightmost = activeBounds.OrderByDescending(b => b.Right).First();
+        var x = rightmost.Right;
+        var y = primary.Bounds.Top;
+        if (y + 480 <= rightmost.Top || y >= rightmost.Bottom) y = rightmost.Top;
         var staged = new List<Device>();
         const uint tested = 2, updateRegistryAndStage = 0x10000001;
         foreach (var device in devices)
@@ -192,13 +227,17 @@ static class WindowsDisplay
             var mode = EmptyMode();
             if ((!EnumDisplaySettings(device.Name, -2, ref mode) || mode.Width == 0 || mode.Height == 0) &&
                 !EnumDisplaySettings(device.Name, 0, ref mode)) continue;
-            mode.X = x;
-            mode.Y = primary.Bounds.Top;
-            mode.Fields = 0x20 | 0x80000 | 0x100000 | 0x400000;
-            if (ChangeDisplaySettingsEx(device.Name, ref mode, IntPtr.Zero, tested, IntPtr.Zero) != 0) continue;
-            if (ChangeDisplaySettingsEx(device.Name, ref mode, IntPtr.Zero, updateRegistryAndStage, IntPtr.Zero) != 0) continue;
+            var clean = EmptyMode();
+            clean.X = x;
+            clean.Y = y;
+            clean.Width = mode.Width;
+            clean.Height = mode.Height;
+            clean.Frequency = mode.Frequency > 0 ? mode.Frequency : 60;
+            clean.Fields = 0x20 | 0x80000 | 0x100000 | 0x400000;
+            if (ChangeDisplaySettingsEx(device.Name, ref clean, IntPtr.Zero, tested, IntPtr.Zero) != 0) continue;
+            if (ChangeDisplaySettingsEx(device.Name, ref clean, IntPtr.Zero, updateRegistryAndStage, IntPtr.Zero) != 0) continue;
             staged.Add(device);
-            x += (int)mode.Width;
+            x += (int)clean.Width;
             if (staged.Count + FindVirtualDisplays().Count >= count) break;
         }
         if (staged.Count > 0 && ChangeDisplaySettingsEx(null, IntPtr.Zero, 0, 0, IntPtr.Zero) != 0)
@@ -212,51 +251,80 @@ static class WindowsDisplay
             ChangeDisplaySettingsEx(null, IntPtr.Zero, 0, 0, IntPtr.Zero);
         }
         if (FindVirtualDisplays().Count >= count) return true;
-        TryExtendKnownTopology(allowDisplaySwitch:true);
+        TryExtendKnownTopology(allowDisplaySwitch:false);
         return FindVirtualDisplays().Count >= count;
     }
 
-    static bool TryActivateConfiguredPaths(int count)
+    static bool TryActivateConfiguredPaths(int count,IReadOnlyList<string>? preferredMonitorPaths)
     {
         const uint allPaths=1, invalidMode=uint.MaxValue;
         const int insufficientBuffer=122;
         DisplayPath[] entries=[];
-        for(var attempt=0;attempt<3;attempt++)
+        IntPtr modesPtr=IntPtr.Zero;
+        uint capturedModeCount=0;
+        try
         {
-            if(GetDisplayConfigBufferSizes(allPaths,out var pathCount,out var modeCount)!=0 || pathCount==0)return false;
-            var paths=new DisplayPath[pathCount];
-            var modes=Marshal.AllocHGlobal(checked((int)Math.Max(1,modeCount)*64));
-            try
+            for(var attempt=0;attempt<3;attempt++)
             {
-                var status=QueryDisplayConfig(allPaths,ref pathCount,paths,ref modeCount,modes,0);
+                if(modesPtr!=IntPtr.Zero){Marshal.FreeHGlobal(modesPtr);modesPtr=IntPtr.Zero;}
+                if(GetDisplayConfigBufferSizes(allPaths,out var pathCount,out var modeCount)!=0 || pathCount==0)return false;
+                var paths=new DisplayPath[pathCount];
+                modesPtr=Marshal.AllocHGlobal(checked((int)Math.Max(1,modeCount)*64));
+                var status=QueryDisplayConfig(allPaths,ref pathCount,paths,ref modeCount,modesPtr,0);
                 if(status==insufficientBuffer)continue;
                 if(status!=0)return false;
                 entries=paths.Take((int)pathCount).ToArray();
+                capturedModeCount=modeCount;
                 break;
             }
-            finally {Marshal.FreeHGlobal(modes);}
+            if(entries.Length==0)return false;
+            var active=entries.Where(path=>(path.Flags&1)!=0).ToList();
+            if(active.Count==0)return false;
+            var needed=count-FindVirtualDisplays().Count;
+            if(needed<=0)return true;
+
+            var preferredOrder=new Dictionary<string,int>(StringComparer.OrdinalIgnoreCase);
+            if(preferredMonitorPaths is not null)
+                for(var i=0;i<preferredMonitorPaths.Count;i++)preferredOrder.TryAdd(preferredMonitorPaths[i],i);
+
+            var inactiveVirtuals=new List<(DisplayPath Path,int Priority)>();
+            foreach(var path in entries.Where(path=>(path.Flags&1)==0&&path.Target.Available!=0))
+            {
+                var monitor=new TargetName{Type=2,Size=(uint)Marshal.SizeOf<TargetName>(),Adapter=path.Target.Adapter,Id=path.Target.Id};
+                if(DisplayConfigGetDeviceInfo(ref monitor)!=0||!monitor.MonitorPath.StartsWith(@"\\?\DISPLAY#MTT1337#",StringComparison.OrdinalIgnoreCase))continue;
+                var priority=preferredOrder.TryGetValue(monitor.MonitorPath,out var idx)?idx:int.MaxValue;
+                inactiveVirtuals.Add((path,priority));
+            }
+
+            var assigned=0;
+            foreach(var (path,_) in inactiveVirtuals.OrderBy(item=>item.Priority))
+            {
+                if(active.Any(existing=>existing.Target.Adapter==path.Target.Adapter&&existing.Target.Id==path.Target.Id ||
+                    existing.SourceAdapterLow==path.SourceAdapterLow&&existing.SourceAdapterHigh==path.SourceAdapterHigh&&existing.SourceId==path.SourceId))continue;
+                var enabled=path;
+                enabled.Flags=1;
+                enabled.SourceMode=invalidMode;
+                enabled.Target.Mode=invalidMode;
+                active.Add(enabled);
+                if(++assigned>=needed)break;
+            }
+            if(assigned!=needed)return false;
+
+            // Preserve existing SourceMode/Target.Mode on already-active paths and omit SDC_SAVE_TO_DATABASE
+            // so activating a new virtual display never wipes the user's saved monitor layout.
+            var requested=active.ToArray();
+            const uint supplied=0x20, validate=0x40, apply=0x80, allowChanges=0x400;
+            if(SetDisplayConfig((uint)requested.Length,requested,capturedModeCount,modesPtr,supplied|validate|allowChanges)==0 &&
+                SetDisplayConfig((uint)requested.Length,requested,capturedModeCount,modesPtr,supplied|apply|allowChanges)==0 &&
+                FindVirtualDisplays().Count>=count)
+                return true;
+
+            // Fallback without existing mode array (still omitting SDC_SAVE_TO_DATABASE).
+            var fallback=active.Select(path=>{path.SourceMode=invalidMode;path.Target.Mode=invalidMode;return path;}).ToArray();
+            if(SetDisplayConfig((uint)fallback.Length,fallback,0,IntPtr.Zero,supplied|validate|allowChanges)!=0)return false;
+            return SetDisplayConfig((uint)fallback.Length,fallback,0,IntPtr.Zero,supplied|apply|allowChanges)==0 && FindVirtualDisplays().Count>=count;
         }
-        if(entries.Length==0)return false;
-        var active=entries.Where(path=>(path.Flags&1)!=0).ToList();
-        if(active.Count==0)return false;
-        var needed=count-FindVirtualDisplays().Count;
-        var assigned=0;
-        foreach(var path in entries.Where(path=>(path.Flags&1)==0&&path.Target.Available!=0))
-        {
-            if(active.Any(existing=>existing.Target.Adapter==path.Target.Adapter&&existing.Target.Id==path.Target.Id ||
-                existing.SourceAdapterLow==path.SourceAdapterLow&&existing.SourceAdapterHigh==path.SourceAdapterHigh&&existing.SourceId==path.SourceId))continue;
-            var monitor=new TargetName{Type=2,Size=(uint)Marshal.SizeOf<TargetName>(),Adapter=path.Target.Adapter,Id=path.Target.Id};
-            if(DisplayConfigGetDeviceInfo(ref monitor)!=0||!monitor.MonitorPath.StartsWith(@"\\?\DISPLAY#MTT1337#",StringComparison.OrdinalIgnoreCase))continue;
-            var enabled=path;
-            enabled.Flags=1;
-            active.Add(enabled);
-            if(++assigned>=needed)break;
-        }
-        if(assigned!=needed)return false;
-        var requested=active.Select(path=>{path.SourceMode=invalidMode;path.Target.Mode=invalidMode;return path;}).ToArray();
-        const uint supplied=0x20, validate=0x40, apply=0x80, save=0x200, allowChanges=0x400;
-        if(SetDisplayConfig((uint)requested.Length,requested,0,0,supplied|validate|allowChanges)!=0)return false;
-        return SetDisplayConfig((uint)requested.Length,requested,0,0,supplied|apply|save|allowChanges)==0 && FindVirtualDisplays().Count>=count;
+        finally { if(modesPtr!=IntPtr.Zero)Marshal.FreeHGlobal(modesPtr); }
     }
 
     static bool TryExtendKnownTopology(bool allowDisplaySwitch=false)
@@ -304,6 +372,113 @@ static class WindowsDisplay
             else throw new InvalidOperationException(UiLanguage.Text("Windows 拒绝所选显示模式。", "Windows rejected the selected display mode."));
         }
         if(ChangeDisplaySettingsEx(target.Name,ref mode,IntPtr.Zero,1,IntPtr.Zero)!=0||!Profiles.Supports(Current(target),profile))throw new InvalidOperationException(UiLanguage.Text("Windows 副屏模式读回不一致。", "The Windows virtual display did not report the requested mode."));
+    }
+
+    internal static bool ApplyModesAndPositions(IReadOnlyList<DisplayPlacement> placements,out string? error)
+    {
+        error=null;
+        if(placements.Count==0)return true;
+        const uint cdsTest=2, cdsUpdateRegistryNoReset=0x10000001;
+        const uint dmPosition=0x20, dmPelsWidth=0x80000, dmPelsHeight=0x100000, dmDisplayFrequency=0x400000;
+
+        var snapshots=new List<(string Name,DevMode Mode)>(placements.Count);
+        var pending=new List<(string Name,DevMode Mode)>(placements.Count);
+        var anyChange=false;
+
+        foreach(var item in placements)
+        {
+            var live=EmptyMode();
+            if(!EnumDisplaySettings(item.DeviceName,-1,ref live)||live.Width==0||live.Height==0)
+            {
+                error=UiLanguage.Text($"虚拟副屏 {item.DeviceName} 不可用。",$"{item.DeviceName} is no longer available.");
+                return false;
+            }
+            var snap=EmptyMode();
+            snap.X=live.X;snap.Y=live.Y;snap.Width=live.Width;snap.Height=live.Height;snap.Frequency=live.Frequency;
+            snap.Fields=dmPosition|dmPelsWidth|dmPelsHeight|dmDisplayFrequency;
+            snapshots.Add((item.DeviceName,snap));
+
+            var target=EmptyMode();
+            target.X=item.X;
+            target.Y=item.Y;
+            var needsPos=live.X!=item.X||live.Y!=item.Y;
+            var needsMode=item.Profile is { } prof&&!Profiles.Supports(new((int)live.Width,(int)live.Height,live.Frequency),prof);
+            if(needsMode&&item.Profile is { } profile)
+            {
+                target.Width=(uint)profile.Width;
+                target.Height=(uint)profile.Height;
+                target.Frequency=(uint)profile.Fps;
+                target.Fields=dmPosition|dmPelsWidth|dmPelsHeight|dmDisplayFrequency;
+                if(ChangeDisplaySettingsEx(item.DeviceName,ref target,IntPtr.Zero,cdsTest,IntPtr.Zero)!=0)
+                {
+                    if(profile.Fps==60)
+                    {
+                        target.Frequency=59;
+                        if(ChangeDisplaySettingsEx(item.DeviceName,ref target,IntPtr.Zero,cdsTest,IntPtr.Zero)!=0)
+                        {
+                            error=UiLanguage.Text("Windows 拒绝所选显示模式或布局。", "Windows rejected the requested display mode or layout.");
+                            return false;
+                        }
+                    }
+                    else
+                    {
+                        error=UiLanguage.Text("Windows 拒绝所选显示模式或布局。", "Windows rejected the requested display mode or layout.");
+                        return false;
+                    }
+                }
+            }
+            else
+            {
+                target.Width=live.Width;
+                target.Height=live.Height;
+                target.Frequency=live.Frequency;
+                target.Fields=dmPosition;
+                if(needsPos&&ChangeDisplaySettingsEx(item.DeviceName,ref target,IntPtr.Zero,cdsTest,IntPtr.Zero)!=0)
+                {
+                    error=UiLanguage.Text("Windows 拒绝所选显示器坐标。", "Windows rejected the requested display position.");
+                    return false;
+                }
+            }
+            if(needsPos||needsMode)anyChange=true;
+            pending.Add((item.DeviceName,target));
+        }
+
+        if(!anyChange)return true;
+
+        for(var i=0;i<pending.Count;i++)
+        {
+            var (name,mode)=pending[i];
+            if(ChangeDisplaySettingsEx(name,ref mode,IntPtr.Zero,cdsUpdateRegistryNoReset,IntPtr.Zero)!=0)
+            {
+                RollbackSnapshots(snapshots,i);
+                error=UiLanguage.Text("无法暂存显示器布局配置。", "Could not stage display layout changes.");
+                return false;
+            }
+        }
+        if(ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)!=0)
+        {
+            RollbackSnapshots(snapshots,snapshots.Count);
+            error=UiLanguage.Text("Windows 无法应用所选显示器布局，已自动还原。", "Windows could not apply the display layout. Previous positions were restored.");
+            return false;
+        }
+        return true;
+    }
+
+    static void RollbackSnapshots(List<(string Name,DevMode Mode)> snapshots,int count)
+    {
+        const uint cdsUpdateRegistryNoReset=0x10000001;
+        for(var i=0;i<count&&i<snapshots.Count;i++)
+        {
+            var (name,mode)=snapshots[i];
+            ChangeDisplaySettingsEx(name,ref mode,IntPtr.Zero,cdsUpdateRegistryNoReset,IntPtr.Zero);
+        }
+        ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero);
+    }
+
+    internal static void MoveOverlayToPhysicalBounds(IntPtr hwnd,Rectangle bounds)
+    {
+        const uint swpNoActivate=0x0010, swpShowWindow=0x0040;
+        SetWindowPos(hwnd,new IntPtr(-1),bounds.X,bounds.Y,bounds.Width,bounds.Height,swpNoActivate|swpShowWindow);
     }
     static readonly HashSet<string> ShellWindowClasses = new(StringComparer.OrdinalIgnoreCase) { "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "Windows.UI.Core.CoreWindow" };
     public static int Recall(Target target)
