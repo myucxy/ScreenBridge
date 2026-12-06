@@ -256,15 +256,16 @@ jobs:
 
           Automated release built from commit \`${GITHUB_SHA}\`.
 
-          ### Pairing and displays
-          - Add a receiver in Windows with its IPv4 address and six-digit code. Update both ends to use this pairing flow.
-          - A receiver can remember multiple Windows computers. Its displays belong to one active computer at a time.
-          - The receiver positions each standby screen on its own physical output. The main standby screen lists current resolutions and refresh rates, and the computer graphic displays the pairing code.
+          ### Highlights
+          - **Six-digit pairing & exclusive multi-host sessions**: Pair with IPv4 + 6-digit OPAQUE code (automatic TLS public-key pinning). A receiver can remember multiple Windows PCs while enforcing exclusive single-host display ownership.
+          - **Dual-screen standby positioning**: Each output displays its own standby panel with current resolution/refresh rates and the 6-digit code inside the monitor graphic.
+          - **Windows UI & Settings polish**: Seamless rounded backdrop inheritance over gradients, dark-styled `DarkComboBox`, clear 3-card Settings hierarchy, and legible contrast tokens.
+          - **Ed25519-signed release update detection & dual-end auto-upgrade**: Check GitHub Releases in Settings with `SHA256SUMS.txt.sig` verification, user-controlled Windows self-update (restart now or update on exit), and receiver upgrades (direct download with automatic Windows upload fallback, next-reboot auto-upgrade or immediate session hot-reload with automatic stream recovery).
 
           ### Artifacts
-          - **Windows Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 Windows x64 client with the six-digit pairing helper; Sunshine and the virtual display driver are separate)
-          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (the patched Moonlight player for independent per-display streams is separate)
-          - **Checksums**: \`SHA256SUMS.txt\`
+          - **Windows Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 Windows x64 client with six-digit pairing & Ed25519 update verifier; Sunshine and the virtual display driver are separate)
+          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (includes \`apply-update\` systemd auto-updater; the patched Moonlight player for independent per-display streams is separate)
+          - **Checksums & Signature**: \`SHA256SUMS.txt\` + \`SHA256SUMS.txt.sig\` (Ed25519)
 
           ### SHA-256
           \`\`\`

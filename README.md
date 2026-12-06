@@ -45,10 +45,10 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ### 1. 准备两端和局域网
 
-将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.1-dev2)
+将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.1)
 
-- **Windows 客户端** `ScreenBridge-0.2.1-dev2-Windows-x64.exe` 适用于 Windows 10 22H2 和 Windows 11 x64。GitHub 包内置 .NET 10 运行时、六位码配对与 Ed25519 更新验签组件，Sunshine 和虚拟显示驱动单独准备。
-- **Debian 13 接收端** `wyse-3040-receiver_0.2.1.dev5-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。Debian 包内版本 `0.2.1~dev5-1` 独立编号，和 Windows 客户端同属上面的 Release。用于逐屏串流的修补版 Moonlight 单独准备。
+- **Windows 客户端** `ScreenBridge-0.2.1-Windows-x64.exe` 适用于 Windows 10 22H2 和 Windows 11 x64。GitHub 包内置 .NET 10 运行时、六位码配对与 Ed25519 更新验签组件，Sunshine 和虚拟显示驱动单独准备。
+- **Debian 13 接收端** `wyse-3040-receiver_0.2.1-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。用于逐屏串流的修补版 Moonlight 单独准备。
 
 已有离线一体包时，使用一体包准备 Windows 串流环境，并在 Debian 安装随包提供的完整 `.deb`。公开版与离线一体包的区别见 [接收端安装说明](receiver/README.md) 和下文的「本地构建与测试」。
 
@@ -58,7 +58,7 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ```bash
 sudo apt update
-sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1.dev5-1_amd64.deb
+sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1-1_amd64.deb
 ```
 
 使用公开版做单屏联调时，以运行接收端的普通用户执行 `wyse-receiver fetch` 下载并校验官方 Moonlight。手里已有官方 AppImage 时可用 `wyse-receiver fetch --from-file ./Moonlight-6.2.0-x86_64.AppImage`。做独立逐屏扩展时，使用随本地完整 `.deb` 提供的修补版播放器。
@@ -103,7 +103,7 @@ startx /usr/bin/wyse-receiver-session -- :0
 ### 使用统一脚本（Windows 推荐）
 ```powershell
 .\scripts\Build-ScreenBridge.ps1 -Target Verify
-.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.1-dev2
+.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.1
 ```
 候选包按时间戳输出到 `work/builds/`，验收后再移入 `outputs/`。
 
@@ -126,7 +126,7 @@ startx /usr/bin/wyse-receiver-session -- :0
   dotnet work/tests/ScreenBridge.Tests.dll
   dotnet publish host/ScreenBridge/ScreenBridge.csproj -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=None -p:Version=0.2.1-dev2 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
+    -p:DebugType=None -p:Version=0.2.1 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
   ```
 - **接收端界面语言检查**（在 Wyse Xorg 会话内运行）：
   ```bash
