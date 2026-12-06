@@ -327,7 +327,7 @@ sealed partial class MainWindow
     void BuildSettings()
     {
         _settingsWindow=new Form { Name="SettingsWindow", Icon=BrandIcon, Font=Font, AutoScaleMode=AutoScaleMode.Dpi,
-            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(ScaleWidth(660),ScaleWidth(692)), MinimumSize=new Size(ScaleWidth(560),ScaleWidth(520)),
+            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(ScaleWidth(660),ScaleWidth(736)), MinimumSize=new Size(ScaleWidth(560),ScaleWidth(520)),
             ShowInTaskbar=false, MinimizeBox=false, MaximizeBox=false };
         _settingsWindow.HandleCreated+=(_,_)=>WindowChrome.Apply(_settingsWindow);
         var layout=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(18,14,18,14), ColumnCount=1, RowCount=3 };
@@ -339,17 +339,20 @@ sealed partial class MainWindow
 
         var menu=Stack(FlowDirection.LeftToRight);
         var generalTab=new RoundedButton { Name="GeneralSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,ScaleWidth(34)) };
-        var deviceTab=new RoundedButton { Name="DeviceSettingsTab", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(0,ScaleWidth(34)) };
+        var deviceTab=new RoundedButton { Name="DeviceSettingsTab", AutoSize=true, Margin=new Padding(0,0,8,0), MinimumSize=new Size(0,ScaleWidth(34)) };
+        var updateTab=new RoundedButton { Name="UpdateSettingsTab", AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(0,ScaleWidth(34)) };
+        _updateSettingsTab=updateTab;
         Bind(generalTab,"常规","General");
         Bind(deviceTab,"设备与诊断","Device and diagnostics");
-        menu.Controls.AddRange([generalTab,deviceTab]);
+        Bind(updateTab,"软件更新","Updates");
+        menu.Controls.AddRange([generalTab,deviceTab,updateTab]);
         menu.Margin=new Padding(0,0,0,14);
         layout.Controls.Add(menu,0,0);
 
         var pages=new Panel { Dock=DockStyle.Fill, Margin=Padding.Empty, AutoScroll=true };
         layout.Controls.Add(pages,0,1);
 
-        var general=new TableLayoutPanel { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(0,0,8,4), Margin=Padding.Empty };
+        var general=new TableLayoutPanel { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
         general.ColumnStyles.Add(new(SizeType.Percent,100));
         var languageCard=new RoundedCard { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(18,16,18,18), Margin=Padding.Empty, HighlightColor=ScreenBridgeTheme.PanelRaised };
         languageCard.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -372,12 +375,22 @@ sealed partial class MainWindow
         languageCard.Controls.Add(languages,0,2);
         languageCard.SizeChanged+=(_,_)=>languageDesc.MaximumSize=new Size(Math.Max(1,languageCard.ClientSize.Width-languageCard.Padding.Horizontal),0);
         general.Controls.Add(languageCard,0,0);
-        general.Controls.Add(BuildClientUpdateCard(),0,1);
-        general.Controls.Add(BuildDesktopIntegrationCard(),0,2);
+        general.Controls.Add(BuildDesktopIntegrationCard(),0,1);
 
-        _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(0,0,8,4), Margin=Padding.Empty };
+        _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
         _advanced.ColumnStyles.Add(new(SizeType.Percent,100));
         BuildAdvanced();
+
+        var updatesPage=new TableLayoutPanel { Name="UpdateSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
+        updatesPage.ColumnStyles.Add(new(SizeType.Percent,100));
+        var clientUpdateCard=BuildClientUpdateCard();
+        clientUpdateCard.Margin=new Padding(0,0,0,12);
+        var receiverUpdateCard=BuildReceiverUpdateCard();
+        receiverUpdateCard.Margin=Padding.Empty;
+        updatesPage.Controls.Add(clientUpdateCard,0,0);
+        updatesPage.Controls.Add(receiverUpdateCard,0,1);
+
+        pages.Controls.Add(updatesPage);
         pages.Controls.Add(_advanced);
         pages.Controls.Add(general);
 
@@ -395,23 +408,31 @@ sealed partial class MainWindow
         _settingsWindow.CancelButton=close;
         Bind(_settingsWindow,"屏桥设置","ScreenBridge settings");
 
-        var showDevice=false;
-        void ShowSettingsPage(bool device)
+        var activeTab=0;
+        void ShowSettingsPage(int tab)
         {
-            showDevice=device;
-            general.Visible=!device;
-            _advanced.Visible=device;
-            UpdateSettingsChoice(generalTab,!device);
-            UpdateSettingsChoice(deviceTab,device);
+            activeTab=tab;
+            general.Visible=tab==0;
+            _advanced.Visible=tab==1;
+            updatesPage.Visible=tab==2;
+            UpdateSettingsChoice(generalTab,tab==0);
+            UpdateSettingsChoice(deviceTab,tab==1);
+            UpdateSettingsChoice(updateTab,tab==2);
             pages.AutoScrollPosition=Point.Empty;
+            var activeButton=tab==0?generalTab:tab==1?deviceTab:updateTab;
+            if(_settingsWindow.Visible&&activeButton.CanFocus)activeButton.Focus();
         }
-        generalTab.Click+=(_,_)=>ShowSettingsPage(false);
-        deviceTab.Click+=(_,_)=>ShowSettingsPage(true);
-        LinkSettingsChoices(generalTab,deviceTab);
+        generalTab.Click+=(_,_)=>ShowSettingsPage(0);
+        deviceTab.Click+=(_,_)=>ShowSettingsPage(1);
+        updateTab.Click+=(_,_)=>ShowSettingsPage(2);
+        LinkSettingsChoices(generalTab,deviceTab,updateTab);
         LinkSettingsChoices(chinese,english);
+        UpdateSettingsChoice(chinese,Current=="zh-CN");
+        UpdateSettingsChoice(english,Current=="en");
         _translate.Add(()=>{
-            UpdateSettingsChoice(generalTab,!showDevice);
-            UpdateSettingsChoice(deviceTab,showDevice);
+            UpdateSettingsChoice(generalTab,activeTab==0);
+            UpdateSettingsChoice(deviceTab,activeTab==1);
+            UpdateSettingsChoice(updateTab,activeTab==2);
         });
 
         ScreenBridgeTheme.Apply(_settingsWindow,_primaryAction);
@@ -429,7 +450,7 @@ sealed partial class MainWindow
             foreach(var fieldLabel in Children(pages).OfType<Label>().Where(c=>c.Tag is "SettingsFieldLabel"))
                 fieldLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
         }
-        ShowSettingsPage(false);
+        ShowSettingsPage(0);
     }
 
     static IEnumerable<Control> Children(Control parent)
@@ -443,24 +464,36 @@ sealed partial class MainWindow
 
     static Panel SettingsDivider() => new() { Tag="SettingsDivider", Dock=DockStyle.Top, Height=1, Margin=new Padding(0,8,0,8) };
 
-    static void LinkSettingsChoices(Button first,Button second)
+    static void LinkSettingsChoices(params Button[] choices)
     {
+        if(choices.Length<2)return;
         void MakeArrowAnInput(object? sender,PreviewKeyDownEventArgs e)
         {
-            if(e.KeyData is Keys.Left or Keys.Right)e.IsInputKey=true;
+            if(e.KeyData is Keys.Left or Keys.Right or Keys.Home or Keys.End)e.IsInputKey=true;
         }
         void Choose(object? sender,KeyEventArgs e)
         {
-            if(e.KeyData is not (Keys.Left or Keys.Right))return;
-            var choice=e.KeyData==Keys.Left?first:second;
-            choice.Focus();
-            choice.PerformClick();
+            if(e.KeyData is not (Keys.Left or Keys.Right or Keys.Home or Keys.End)||sender is not Button current)return;
+            var available=choices.Where(button=>button.Visible&&button.Enabled).ToArray();
+            if(available.Length<2)return;
+            var idx=Array.IndexOf(available,current);
+            if(idx<0)return;
+            var next=e.KeyData switch
+            {
+                Keys.Home=>available[0],
+                Keys.End=>available[^1],
+                Keys.Right=>available[(idx+1)%available.Length],
+                _=>available[(idx-1+available.Length)%available.Length]
+            };
+            next.Focus();
+            next.PerformClick();
             e.SuppressKeyPress=true;
         }
-        first.PreviewKeyDown+=MakeArrowAnInput;
-        second.PreviewKeyDown+=MakeArrowAnInput;
-        first.KeyDown+=Choose;
-        second.KeyDown+=Choose;
+        foreach(var button in choices)
+        {
+            button.PreviewKeyDown+=MakeArrowAnInput;
+            button.KeyDown+=Choose;
+        }
     }
 
     void OpenSettings()
@@ -569,6 +602,8 @@ sealed partial class MainWindow
 
         displayCard.Controls.Add(SettingsDivider(),0,3);
         displayCard.Controls.Add(_hostStatus,0,4);
+        _dpi.Visible=_dpi.Text.Length!=0;
+        _dpi.TextChanged+=(_,_)=>_dpi.Visible=_dpi.Text.Length!=0;
         displayCard.Controls.Add(_dpi,0,5);
         displayCard.SizeChanged+=(_,_)=>{
             var w=Math.Max(1,displayCard.ClientSize.Width-displayCard.Padding.Horizontal);
@@ -654,8 +689,7 @@ sealed partial class MainWindow
         toolsCard.Controls.Add(dangerRow,0,3);
         _receiverSettings.Add(unpair);
 
-        _advanced.Controls.Add(BuildReceiverUpdateCard(),0,2);
-        _advanced.Controls.Add(toolsCard,0,3);
+        _advanced.Controls.Add(toolsCard,0,2);
     }
 
     void SizeReceiverButtons()

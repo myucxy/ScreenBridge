@@ -196,6 +196,8 @@ if(args is ["--dashboard-readonly",var pairingPath,var screenshotPath])
                 Require(items.OfType<ComboBox>().Single(box=>box.Name=="DisplayMode").Enabled&&
                     items.OfType<Label>().Any(label=>label.Visible&&label.Text.Contains("192.168.9.18")),"Settings must identify the current device");
                 DashboardSnapshot.Save(settings,Path.ChangeExtension(screenshotPath,"diagnostics.png"));
+                items.OfType<Button>().Single(button=>button.Name=="UpdateSettingsTab").PerformClick();
+                DashboardSnapshot.Save(settings,Path.ChangeExtension(screenshotPath,"updates.png"));
             });
             window.ClientSize=new Size(820,570);
             await Task.Delay(150);
@@ -700,7 +702,14 @@ using(var windowsPower=new WindowsPower())
         windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,4,0));
         Marshal.WriteInt32(data,20,2);
         Require(!windowsPower.Process(displayEvent)&&windowsPower.Asleep,"Dimmed display must not cancel system suspend");
-        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,0x12,0))&&!windowsPower.Asleep,"Resume did not restore the powered-on display state");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,0x12,0))&&!windowsPower.Asleep&&windowsPower.WakeSequence==1,"Resume did not restore the powered-on display state");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x7,0))&&windowsPower.Locked&&!windowsPower.Asleep,"Windows lock screen must mark session locked without marking asleep");
+        Require(!windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x7,0)),"Duplicate lock event should be idempotent");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x8,0))&&!windowsPower.Locked&&windowsPower.UnlockSequence==1,"Windows unlock must clear session locked state and increment UnlockSequence");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x2,0))&&windowsPower.Locked,"Console disconnect must mark session unavailable");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x1,0))&&!windowsPower.Locked&&windowsPower.UnlockSequence==2,"Console reconnect must restore session and increment UnlockSequence");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x4,0))&&windowsPower.Locked,"Remote disconnect must mark session unavailable");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x3,0))&&!windowsPower.Locked&&windowsPower.UnlockSequence==3,"Remote reconnect must restore session and increment UnlockSequence");
     }
     finally { Marshal.FreeHGlobal(data); }
 }

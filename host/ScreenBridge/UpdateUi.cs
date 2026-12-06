@@ -16,6 +16,7 @@ sealed partial class MainWindow
     string? _receiverUpdateProgress;
 
     RoundedButton? _openSettingsButton;
+    RoundedButton? _updateSettingsTab;
     RoundedLabel _clientVersionBadge = null!;
     Label _clientUpdateStatus = null!;
     RoundedButton _checkUpdatesBtn = null!;
@@ -460,6 +461,12 @@ sealed partial class MainWindow
             _openSettingsButton.Text = hasAny
                 ? Text("设置 · 有更新", "Settings · Update")
                 : Text("设置", "Settings");
+            if (_updateSettingsTab is not null)
+            {
+                _updateSettingsTab.Text = hasAny
+                    ? Text("软件更新 · 有新版本", "Updates · New")
+                    : Text("软件更新", "Updates");
+            }
         }
 
         // Client update card

@@ -16,6 +16,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     string? _receiver;
     long _lastResponse;
     int _growthRequested;
+    bool _refreshAfterUnlock;
 
     sealed record RunningOutput(DisplayLayoutPlan.Route Route, ManagedCapture Capture,WindowsDisplay.Target Target);
     sealed record Sources(Guid Primary, DisplayLayoutPlan.VirtualDisplay[] Virtual, Dictionary<Guid, WindowsDisplay.Target> Targets);
@@ -39,6 +40,15 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     }
     internal IReadOnlyDictionary<string, string> Errors => _errors;
     internal void ResetUnreachableGrace() { if (_requested) _lastResponse = Environment.TickCount64; }
+    internal void ResetLockRecovery(bool refreshStreams = false)
+    {
+        if (!_requested) return;
+        _lastResponse = Environment.TickCount64;
+        _nextTopologyCheck = 0;
+        _retryAfter.Clear();
+        _errors.Clear();
+        if (refreshStreams) _refreshAfterUnlock = true;
+    }
 
     internal void RevokeOfflineOutputPairings(string deviceId)
     {
@@ -205,16 +215,18 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var routes = plan.Routes.ToDictionary(route => route.Connector, StringComparer.Ordinal);
         var reported = (status.Outputs ?? []).GroupBy(output => output.Connector, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+        var refreshAfterUnlock = _refreshAfterUnlock;
+        _refreshAfterUnlock = false;
         foreach (var (connector, existing) in _running.ToArray())
         {
             cancellation.ThrowIfCancellationRequested();
-            var valid = routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
+            var valid = !refreshAfterUnlock && routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
                 existing.Capture.Running && displays.Any(display => display.Active && display.Connector == connector);
-            if (valid && reported.GetValueOrDefault(connector)?.State is null or "starting" or "rendering_unverified" or "streaming")
+            if (valid && reported.GetValueOrDefault(connector)?.State is null or "starting" or "rendering_unverified" or "streaming" &&
+                sources.Targets.TryGetValue(existing.Route.CaptureId, out var target))
             {
                 try
                 {
-                    var target = sources.Targets[existing.Route.CaptureId];
                     if (!Profiles.Supports(WindowsDisplay.Current(target),existing.Route.Profile))
                         WindowsDisplay.Apply(target,existing.Route.Profile);
                     continue;
@@ -370,6 +382,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         _requested = false;
         _nextTopologyCheck = 0;
         _growthRequested = 0;
+        _refreshAfterUnlock = false;
         foreach (var connector in _running.Keys.ToArray()) Drop(connector);
         if (_receiver is { } receiver)
         {

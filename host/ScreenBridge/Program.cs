@@ -132,7 +132,9 @@ sealed partial class MainWindow : Form
     Image? _brandImage;
     Font? _baseFont;
     Font? _titleFont;
-    bool _wasAsleep;
+    int _handledWakeSequence;
+    int _handledUnlockSequence;
+    long _unlockGraceUntil;
     bool _cleanedUp;
 
     readonly DisplayGrid _outputList=new(){Width=580,Height=156,AllowUserToAddRows=false,AllowUserToDeleteRows=false,
@@ -300,12 +302,26 @@ sealed partial class MainWindow : Form
         try
         {
             if(_cleanedUp||IsDisposed)return;
+            if(IsHandleCreated)_windowsPower.EnsureSessionNotification(Handle);
             var windowsAsleep=_windowsPower.Asleep;
-            if(_wasAsleep&&!windowsAsleep)
+            var windowsLocked=_windowsPower.Locked;
+            var wakeSequence=_windowsPower.WakeSequence;
+            var unlockSequence=_windowsPower.UnlockSequence;
+            var wokeUp=wakeSequence!=_handledWakeSequence;
+            var unlocked=unlockSequence!=_handledUnlockSequence;
+            var triggerPoll=false;
+            var unlockDelay=false;
+            if((wokeUp||unlocked)&&!windowsLocked&&!windowsAsleep)
             {
-                foreach(var controller in _outputControllers.Values)controller.ResetUnreachableGrace();
+                _handledWakeSequence=wakeSequence;
+                _handledUnlockSequence=unlockSequence;
+                if(unlocked)_unlockGraceUntil=Environment.TickCount64+4_000;
+                foreach(var controller in _outputControllers.Values)controller.ResetLockRecovery(refreshStreams:unlocked);
+                _recovery.Reset();
+                _resumeRetry.Clear();
+                triggerPoll=true;
+                unlockDelay=unlocked;
             }
-            _wasAsleep=windowsAsleep;
             var receivers=_pairedReceivers.Where(pair=>_outputControllers.TryGetValue(pair.Key,out var ctrl)&&(ctrl.Requested||
                 _desiredConnection&&pair.Value==_client)).ToArray();
             await Task.WhenAll(receivers.Select(async pair=>{
@@ -324,6 +340,12 @@ sealed partial class MainWindow : Form
                 }
                 catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException or ObjectDisposedException) { }
             }));
+            if(triggerPoll&&!_windowsPower.Locked&&!_windowsPower.Asleep&&!_cleanedUp&&IsHandleCreated&&!IsDisposed)
+                BeginInvoke(new Action(async()=>{
+                    if(unlockDelay)await Task.Delay(400);
+                    if(!_windowsPower.Locked&&!_windowsPower.Asleep&&!_busy&&!_waitingForAction&&!_cleanedUp&&!IsDisposed)
+                        await Act(Poll);
+                }));
         }
         finally { if(!_cleanedUp)try{_powerSync.Release();}catch(ObjectDisposedException){} }
     }
@@ -714,9 +736,13 @@ sealed partial class MainWindow : Form
     async Task Poll()
     {
         await ApplyWindowsPower();
+        // While Windows is on the Winlogon lock screen, keep exclusive receiver leases alive and
+        // keep virtual displays attached without reconciling against the inaccessible secure desktop.
+        if(_windowsPower.Locked)return;
         await RestoreConnections();
         foreach(var (address,controller) in _outputControllers.Where(entry=>entry.Value.Requested&&entry.Key!=_client?.Address.ToString()).ToArray())
         {
+            if(_windowsPower.Locked)return;
             var client=_pairedReceivers[address];
             var preferences=_preferences.Read(client);
             if(_windowsPower.Asleep&&preferences.FollowWindows)continue;
@@ -724,6 +750,7 @@ sealed partial class MainWindow : Form
             {
                 using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
                 var status=await ReadInventory(client,deadline.Token);
+                if(_windowsPower.Locked)return;
                 if(ReceiverLeaseLost(client,status))
                 {
                     await HandleReceiverLeaseLost(client,controller,status);
@@ -731,16 +758,18 @@ sealed partial class MainWindow : Form
                 }
                 await controller.Poll(client,status);
             }
+            catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
             catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { await HandleUnavailable(client,controller); }
         }
-        if(_client is null)return;
+        if(_client is null||_windowsPower.Locked)return;
         if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
         try { await RefreshBox(); }
         catch(InvalidOperationException error) when(error.InnerException is HttpRequestException or OperationCanceledException or BoxRequestException)
         {
-            if(!_windowsPower.Asleep)await HandleUnavailable(Client,_multi);
+            if(!_windowsPower.Asleep&&!_windowsPower.Locked)await HandleUnavailable(Client,_multi);
             throw;
         }
+        if(_windowsPower.Locked)return;
         if(_box is not null&&(_multi.Requested||_desiredConnection)&&ReceiverLeaseLost(Client,_box))
         {
             await HandleReceiverLeaseLost(Client,_multi,_box);
@@ -751,24 +780,29 @@ sealed partial class MainWindow : Form
                 ReleaseLegacyDisplay();
             }
             UpdateOutputList();
-            SetStatus(()=>Error(_box?.Usage=="busy"?"RECEIVER_IN_USE":"SESSION_EXPIRED"));
+            var resuming=_resumePending.Contains(Client.Address.ToString());
+            SetStatus(()=>resuming
+                ? UiLanguage.Text("会话已过期，正在自动重新连接…","Session expired. Reconnecting automatically…")
+                : Error(_box?.Usage=="busy"?"RECEIVER_IN_USE":"SESSION_EXPIRED"));
             return;
         }
         if(_multi.Requested&&_box is not null)
         {
-            if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
-            await _multi.Poll(Client,_box,Visible?ConfigureVirtualDisplays:null);
+            if(_windowsPower.Locked||_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+            try { await _multi.Poll(Client,_box,Visible?ConfigureVirtualDisplays:null); }
+            catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { return; }
             UpdateOutputList();UpdateDpi();
             return;
         }
         if(!_desiredConnection||_desiredProfile==null||_box==null||_desiredLayout==null)return;
-        if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+        if(_windowsPower.Locked||_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
         try
         {
             VerifyLayout(_desiredLayout,_desiredVideoPort);
         }
         catch(InvalidOperationException)
         {
+            if(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil)return;
             _desiredConnection=false;
             if(_desiredVideoPort!=0)_capture.Stop();
             await Client.Stop();
@@ -807,7 +841,7 @@ sealed partial class MainWindow : Form
 
     async Task RestoreConnections()
     {
-        if(_windowsPower.Asleep)return;
+        if(_windowsPower.Asleep||_windowsPower.Locked)return;
         foreach(var address in _resumePending.Concat(_unverifiedPlans).Distinct(StringComparer.Ordinal).ToArray())
         {
             if(_resumeRetry.GetValueOrDefault(address)>Environment.TickCount64)continue;

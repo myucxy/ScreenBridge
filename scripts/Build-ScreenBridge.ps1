@@ -3,7 +3,7 @@ param(
     [ValidateSet('Verify','Windows','Receiver','All')]
     [string]$Target = 'Verify',
     [ValidatePattern('^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
-    [string]$WindowsVersion = '0.2.2'
+    [string]$WindowsVersion = '0.2.3'
 )
 
 $ErrorActionPreference = 'Stop'

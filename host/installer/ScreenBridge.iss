@@ -1,7 +1,7 @@
 ; ScreenBridge Windows Setup Script (Inno Setup 6)
 ; Per-user installer aligned with ScreenBridge's user-scoped DPAPI credentials, Run registry key, and in-app shortcuts.
 ; Compiles via:
-;   ISCC.exe /DAppVersion=0.2.2 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
+;   ISCC.exe /DAppVersion=0.2.3 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
 
 #ifndef AppVersion
   #define AppVersion "0.2.1"

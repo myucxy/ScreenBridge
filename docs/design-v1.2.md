@@ -618,3 +618,11 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
   - 「设置 → 常规」新增「启动与快捷方式」卡片：提供与每台接收端「登录后自动连接」解耦的独立总开关「登录 Windows 时自动启动（静默进托盘）」（持久化于 `%LOCALAPPDATA%\ScreenBridge\startup.json`，与注册表 `Run` 联动，启动时自动校正指向当前程序路径），以及基于原生 Win32 COM `IShellLinkW` 的「创建/移除桌面快捷方式」「创建/移除开始菜单快捷方式」一键操作，并展示当前程序所在目录。
   - 左栏接收端列表容器 `_receiverNavigation` 取消默认外边距并按 `ClientSize.Width` 动态贴合按钮宽度，使接收端卡片左右边缘与上方「接收端 + `＋`」及下方「设置」按钮严格对齐（出现垂直滚动条时自动扣减宽度并预留间距）。
   - GitHub Release 与本地 `Build-ScreenBridge.ps1` 同时产出安装版 `Setup-x64.exe` 与绿色单文件 `Windows-x64.exe` 并一并纳入 Ed25519 签名清单；客户端内置自更新沿用 `Windows-x64.exe` 原地替换当前运行路径。
+
+### 19.6 设置三页签无滚动布局与锁屏常驻保活
+
+- **设置三页签分层**：将「屏桥设置」拆分为 **「常规」**（界面语言 + 启动与快捷方式）、**「设备与诊断」**（显示与模式 + 接收端电源 + Windows 环境与诊断/取消配对）与 **「软件更新」**（Windows 客户端更新 + 接收端更新，发现新版本时页签同步提示）三页签；窗口客户区调整为 `660 × 736`（支持 `Left`/`Right`/`Home`/`End` 键盘循环切换，页签切换同步转移焦点避免残留双焦点高亮，空 DPI 说明行自动隐藏），在 100% DPI 下三页签均实现零浅色滚动条与零裁切。
+- **Windows 锁屏常驻与解锁无缝恢复**：
+  - `WindowsPower` 注册 `WTSRegisterSessionNotification`（并在首次启动 TermService 未就绪时于后续轮询中自动补注册）监听 `WM_WTSSESSION_CHANGE`（`WTS_SESSION_LOCK` / `WTS_SESSION_UNLOCK` 及 `WTS_CONSOLE_*` / `WTS_REMOTE_*` 切换事件），同步维护单调递增边沿计数 `WakeSequence` / `UnlockSequence`，防止异步 `ApplyWindowsPower()` 状态合并吞掉快速锁屏-解锁边沿。
+  - PC 锁屏进入 `Winlogon` 安全桌面期间：`BoxClient.KeepLeaseAlive` 独立后台 4 秒心跳持续维持接收端独占租约存活，Windows 虚拟扩展屏保持挂载不卸载（防止已打开窗口被甩回主屏），`Poll()` 在每个异步边界重检锁屏态以阻断对不可访问安全桌面的错误拆流与在途竞态。
+  - 用户解锁且桌面就绪后（400 ms 桌面切换缓冲 + 4 s 解锁宽限期）：清零 `MultiDisplay` 与旧单屏 `_recovery` 退避（`ResetLockRecovery(refreshStreams: true)`），不卸载虚拟屏原地重建采集流与远端路由以杜绝 DXGI 僵死/黑屏，若深睡期间租约过期则友好提示并自动重建连接。
