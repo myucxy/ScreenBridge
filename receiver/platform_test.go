@@ -45,6 +45,18 @@ func TestPlaybackPreviewRequiresSinglePrimaryOutput(t *testing.T) {
 	if a.supportsOutputSessions() {
 		t.Fatal("multi-display playback is not verified")
 	}
+	a.status.Displays[0].Current = Mode{Width: 3840, Height: 2160, Rate: 59}
+	status := a.snapshotLocked()
+	if status.PlaybackSupported == nil || *status.PlaybackSupported || len(status.Displays) != 2 ||
+		!strings.Contains(strings.Join(status.PlaybackBlockers, ","), "PREVIEW_RESOLUTION_UNSUPPORTED") ||
+		!strings.Contains(strings.Join(status.PlaybackBlockers, ","), "PREVIEW_SINGLE_DISPLAY_REQUIRED") {
+		t.Fatalf("playback restrictions hid display inventory or omitted a cause: %+v", status)
+	}
+	a.status.Displays = a.status.Displays[:1]
+	a.status.Displays[0].Current = Mode{Width: 1920, Height: 1080, Rate: 60}
+	if status := a.snapshotLocked(); status.PlaybackSupported == nil || !*status.PlaybackSupported || len(status.PlaybackBlockers) != 0 {
+		t.Fatalf("status did not reflect a newly eligible display: %+v", status)
+	}
 }
 
 func TestPlaybackEvidenceRequiresLivePacketsAndHardware(t *testing.T) {

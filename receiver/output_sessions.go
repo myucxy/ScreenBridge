@@ -82,17 +82,33 @@ func (a *Agent) outputPlayer() string {
 }
 
 func (a *Agent) supportsOutputSessions() bool {
-	info, err := os.Stat(a.outputPlayer())
 	if a.controlOnly {
-		if a.platformPlayer == "" || err != nil || !info.Mode().IsRegular() || len(a.status.Displays) != 1 {
-			return false
-		}
-		display := a.status.Displays[0]
-		mode := display.Current
-		return display.Active && display.Primary && mode.Width >= 640 && mode.Width <= 2560 &&
-			mode.Height >= 480 && mode.Height <= 1440 && mode.Width%2 == 0 && mode.Height%2 == 0 && mode.Rate >= 24 && mode.Rate <= 75
+		return len(a.platformPlaybackBlockers(a.status.Displays)) == 0
 	}
+	info, err := os.Stat(a.outputPlayer())
 	return a.manageStandbyOutputs && err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0100 != 0
+}
+
+func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
+	var blockers []string
+	if info, err := os.Stat(a.platformPlayer); err != nil || !info.Mode().IsRegular() {
+		blockers = append(blockers, "PREVIEW_PLAYER_UNAVAILABLE")
+	}
+	if len(displays) != 1 {
+		blockers = append(blockers, "PREVIEW_SINGLE_DISPLAY_REQUIRED")
+	}
+	primary := slices.IndexFunc(displays, func(d Display) bool { return d.Active && d.Primary })
+	if primary < 0 {
+		return append(blockers, "PREVIEW_PRIMARY_DISPLAY_REQUIRED")
+	}
+	mode := displays[primary].Current
+	if mode.Width < 640 || mode.Width > 2560 || mode.Height < 480 || mode.Height > 1440 || mode.Width%2 != 0 || mode.Height%2 != 0 {
+		blockers = append(blockers, "PREVIEW_RESOLUTION_UNSUPPORTED")
+	}
+	if mode.Rate < 24 || mode.Rate > 75 {
+		blockers = append(blockers, "PREVIEW_REFRESH_UNSUPPORTED")
+	}
+	return blockers
 }
 
 func (a *Agent) outputSnapshotLocked() []outputStatus {

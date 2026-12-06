@@ -142,6 +142,55 @@ static void VisitDialog(Button entry,string name,Action<Form> visit)
     Require(opened,$"{name} did not open");
     if(failure is not null)throw new Exception($"{name} interaction failed",failure);
 }
+if(args is ["--dashboard-playback-blocked",var blockedPairing, var blockedScreenshot, ..]&&args.Length is 3 or 4)
+{
+    Application.EnableVisualStyles();
+    Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+    var data=Directory.CreateTempSubdirectory("screenbridge-blocked-");
+    File.Copy(blockedPairing,Path.Combine(data.FullName,"device.json"));
+    File.WriteAllText(Path.Combine(data.FullName,"language.txt"),"zh-CN");
+    Exception? failure=null;
+    using(var window=new MainWindow(data.FullName))
+    {
+        window.Shown+=async (_,_)=>{
+            try
+            {
+                var controls=Children(window).ToArray();
+                var grid=controls.OfType<DataGridView>().Single();
+                var connect=controls.OfType<Button>().Single(button=>button.Name=="ConnectDisplays");
+                for(var retry=0;retry<100&&(!grid.Visible||grid.Rows.Count<3);retry++)await Task.Delay(100);
+                Require(grid.Visible&&grid.Rows.Count==3&&grid.ReadOnly,"Blocked receiver should still show the three detected displays");
+                var primary=grid.Rows.Cast<DataGridViewRow>().Single(row=>row.Cells[2].Value?.ToString()?.Contains("3840 × 2160")==true);
+                Require(grid.Rows.Cast<DataGridViewRow>().Any(row=>row.Cells[2].Value?.ToString()?.Contains("1920 × 1080")==true)&&
+                    grid.Rows.Cast<DataGridViewRow>().Any(row=>row.Cells[2].Value?.ToString()?.Contains("1280 × 800")==true),"Missing secondary physical modes");
+                Require(!connect.Enabled&&connect.Text=="暂不可播放","Connection should be blocked with a visible reason");
+                Require(controls.OfType<Label>().Any(label=>label.Visible&&label.Text.Contains("当前检测到 3 块")&&label.Text.Contains("3840 × 2160")),"Missing explanation for playback restrictions");
+                DashboardSnapshot.Save(window,blockedScreenshot);
+                grid.CurrentCell=primary.Cells[4];
+                grid.Focus();
+                var enter=Message.Create(grid.Handle,0x0100,(nint)Keys.Enter,0);
+                var details=controls.OfType<Label>().Single(label=>label.Name=="DisplayDetails");
+                Require(grid.PreProcessMessage(ref enter)&&details.Visible&&details.Text.Contains("3840 × 2160"),"A blocked display should still open read-only details");
+                Console.WriteLine("Passed Win64 receiver dashboard: three listed outputs, 4K mode, playback disabled and specific diagnostic text.");
+                if(args.Length==4)
+                {
+                    File.WriteAllText(args[3],"single-screen");
+                    for(var retry=0;retry<100&&(grid.ReadOnly||grid.Rows.Count!=1);retry++)await Task.Delay(100);
+                    Require(grid.Visible&&!grid.ReadOnly&&grid.Rows.Count==1&&grid.Rows[0].Cells[2].Value?.ToString()?.Contains("1920 × 1080")==true&&
+                        connect.Text!="暂不可播放","A compatible single display should clear the playback block without pairing again");
+                    Console.WriteLine("Passed Win64 receiver dashboard: single-display mode restored editing and cleared the playback block without re-pairing.");
+                }
+            }
+            catch(Exception error) {failure=error;}
+            finally {window.Close();}
+        };
+        Application.Run(window);
+    }
+    data.Delete(recursive:true);
+    if(failure is not null)throw failure;
+    return;
+}
+
 if(args is ["--dashboard-readonly",var pairingPath,var screenshotPath])
 {
     Application.EnableVisualStyles();

@@ -66,23 +66,25 @@ type Display struct {
 	SharedEDID bool   `json:"shared_edid,omitempty"`
 }
 type Status struct {
-	DeviceID    string         `json:"device_id"`
-	Generation  uint64         `json:"display_generation"`
-	State       string         `json:"state"`
-	Display     Display        `json:"display"`
-	Displays    []Display      `json:"displays"`
-	Profile     *Profile       `json:"stream_profile,omitempty"`
-	LastError   string         `json:"last_error,omitempty"`
-	Host        string         `json:"host,omitempty"`
-	Paired      bool           `json:"paired"`
-	RequestID   string         `json:"request_id,omitempty"`
-	Layout      string         `json:"layout,omitempty"`
-	PowerState  string         `json:"power_state,omitempty"`
-	IdleSeconds *int           `json:"idle_seconds,omitempty"`
-	SleepAt     int64          `json:"sleep_at,omitempty"`
-	Outputs     []outputStatus `json:"outputs,omitempty"`
-	HostDisplay string         `json:"host_display,omitempty"`
-	Usage       string         `json:"usage,omitempty"`
+	DeviceID          string         `json:"device_id"`
+	Generation        uint64         `json:"display_generation"`
+	State             string         `json:"state"`
+	Display           Display        `json:"display"`
+	Displays          []Display      `json:"displays"`
+	Profile           *Profile       `json:"stream_profile,omitempty"`
+	LastError         string         `json:"last_error,omitempty"`
+	Host              string         `json:"host,omitempty"`
+	Paired            bool           `json:"paired"`
+	RequestID         string         `json:"request_id,omitempty"`
+	Layout            string         `json:"layout,omitempty"`
+	PowerState        string         `json:"power_state,omitempty"`
+	IdleSeconds       *int           `json:"idle_seconds,omitempty"`
+	SleepAt           int64          `json:"sleep_at,omitempty"`
+	Outputs           []outputStatus `json:"outputs,omitempty"`
+	HostDisplay       string         `json:"host_display,omitempty"`
+	Usage             string         `json:"usage,omitempty"`
+	PlaybackSupported *bool          `json:"playback_supported,omitempty"`
+	PlaybackBlockers  []string       `json:"playback_blockers,omitempty"`
 }
 type Saved struct {
 	DeviceID      string          `json:"device_id"`
@@ -371,6 +373,11 @@ func (a *Agent) snapshotLocked() Status {
 		s.HostDisplay = "off"
 	}
 	s.Outputs = a.outputSnapshotLocked()
+	if a.controlOnly {
+		s.PlaybackBlockers = a.platformPlaybackBlockers(s.Displays)
+		playback := len(s.PlaybackBlockers) == 0
+		s.PlaybackSupported = &playback
+	}
 	if s.Layout == "outputs" {
 		for _, state := range []string{"rendering_unverified", "starting", "video_pairing"} {
 			if slices.ContainsFunc(s.Outputs, func(output outputStatus) bool { return output.State == state }) {
@@ -454,8 +461,7 @@ func (a *Agent) publishLocked() {
 		Pairing      bool              `json:"pairing"`
 		StagedUpdate *StagedUpdateInfo `json:"staged_update,omitempty"`
 		Updating     bool              `json:"updating,omitempty"`
-		Playback     bool              `json:"playback_supported,omitempty"`
-	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating, a.controlOnly && a.supportsOutputSessions()}
+	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating}
 	local.PIN = a.pairing.Code(time.Now())
 	b, _ := json.Marshal(local)
 	if string(b) == a.lastLocal {

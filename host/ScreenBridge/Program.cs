@@ -170,6 +170,7 @@ sealed partial class MainWindow : Form
     readonly bool _launchHidden;
     bool _renderingOutputs;
     bool _outputCapability;
+    bool ReceiverPlaybackBlocked => _box?.PlaybackSupported == false;
 
     Label? _legacyProfileLabel;
     readonly SetupPayload _setup;
@@ -405,8 +406,8 @@ sealed partial class MainWindow : Form
         var displayList=_box?.Displays?.Where(display=>display.Modes is {Length:>0}).OrderBy(display=>display.Number==0?int.MaxValue:display.Number)
             .ThenBy(display=>display.Connector,StringComparer.Ordinal).ToArray()??[];
         var outputMode=_client is not null&&SelectedLayout=="extend"&&_outputCapability;
-        _outputList.Visible=outputMode&&displayList.Length>0;
-        if(_legacyProfileLabel is not null)_legacyProfileLabel.Visible=_profiles.Visible=_box is not null&&!outputMode;
+        _outputList.Visible=(outputMode||ReceiverPlaybackBlocked)&&displayList.Length>0;
+        if(_legacyProfileLabel is not null)_legacyProfileLabel.Visible=_profiles.Visible=_box is not null&&!outputMode&&!ReceiverPlaybackBlocked;
         _signIn.Visible=_followPower.Visible=outputMode;
         if(_client is null){UpdateDashboard();return;}
         _renderingOutputs=true;
@@ -447,7 +448,8 @@ sealed partial class MainWindow : Form
                 row.Cells[1].ToolTipText=display.SharedEdid?Text("此 EDID 由多台显示器共用，按接收端接口区分。", "Multiple displays share this EDID. The receiver uses the port to distinguish them."):actual;
                 row.Cells[3].Value=_offlineReceivers.Contains(Client.Address.ToString())?Text("上次记录","Last seen"):
                     display.LinkBad?Text("显示链路恢复中", "Recovering display link"):
-                    error??(_box?.HostDisplay=="off"&&remote?.StreamProfile is not null?Text("随 Windows 待机","Windows display off"):
+                    error??(ReceiverPlaybackBlocked?Text("暂不可播放", "Playback unavailable"):
+                    _box?.HostDisplay=="off"&&remote?.StreamProfile is not null?Text("随 Windows 待机","Windows display off"):
                     remote?.State is { } state and not "paused"?State(state):Text("待连接", "Ready"));
                 row.Cells[3].ToolTipText=row.Cells[3].Value?.ToString()??"";
                 if(!SystemInformation.HighContrast)
@@ -678,9 +680,25 @@ sealed partial class MainWindow : Form
         var address=client.Address.ToString();
         try
         {
-            var info=_receiverInfo.GetValueOrDefault(address)??await client.Info(cancellation);
+            var info=_receiverInfo.GetValueOrDefault(address);
+            var cached=info is not null;
+            info??=await client.Info(cancellation);
             var status=await client.Status(cancellation);
             if(!status.Paired||!StringComparer.Ordinal.Equals(status.DeviceId,info.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
+            if(info.Platform=="windows")
+            {
+                if(status.PlaybackSupported is { } supported)
+                    info=info with { PlaybackSupported=supported, OutputStreaming=supported, AlternateStreaming=supported, ExactOutputModes=supported };
+                else
+                {
+                    if(cached)
+                    {
+                        info=await client.Info(cancellation);
+                        if(!StringComparer.Ordinal.Equals(status.DeviceId,info.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
+                    }
+                    status=status with {PlaybackSupported=info.PlaybackSupported};
+                }
+            }
             try
             {
                 if(!_preferences.AdoptLegacy(client))
@@ -876,7 +894,7 @@ sealed partial class MainWindow : Form
                 if(!_resumePending.Contains(address)||!preferences.ResumeRequested){_resumePending.Remove(address);continue;}
                 if(preferences.Eligible(status).Length==0)continue;
                 var capability=_receiverInfo[address];
-                if(!capability.OutputStreaming){_resumePending.Remove(address);continue;}
+                if(status.PlaybackSupported==false||!capability.OutputStreaming){_resumePending.Remove(address);continue;}
                 await WithReceiverLease(client,capability,deadline.Token,
                     ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false));
                 _resumePending.Remove(address);
@@ -959,8 +977,9 @@ sealed partial class MainWindow : Form
         var client=Client;
         SetStatus(()=>Text("正在检查接收端和显示器…","Checking the receiver and its displays…"));
         var initial=await ReadInventory(client,cancellation);
-        var info=_receiverInfo[client.Address.ToString()];
         if(initial.Usage=="busy")throw new BoxRequestException("RECEIVER_IN_USE");
+        if(initial.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(initial));
+        var info=_receiverInfo[client.Address.ToString()];
         await WithReceiverLease(client,info,cancellation,()=>ConnectPrepared(client,initial,info,cancellation,useDraft));
     }
 

@@ -13,14 +13,15 @@ public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mo
     Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false);
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
     string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
-    string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null);
+    string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null,
+    bool? PlaybackSupported=null, string[]? PlaybackBlockers=null);
 public sealed record StagedUpdateInfo(string Version, string Asset, string Sha256, string StagedAt, string Source, string? JobId = null);
 public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
 public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);
 public sealed record UpdateApplyResponse(bool Ok, string JobId, string Version);
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
-    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null);
+    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
 public sealed record VideoPairing(string VideoPin);
 

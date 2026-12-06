@@ -124,14 +124,14 @@ sealed partial class MainWindow
         header.ColumnStyles.Add(new(SizeType.AutoSize));
         header.Controls.Add(_receiverTitle,0,0);
         _receiverTitle.Font=_titleFont;
-        var receiverMeta=Stack(FlowDirection.LeftToRight);
         _receiverSummary.Margin=new Padding(0,3,0,0);
-        receiverMeta.Controls.AddRange([_receiverStatus,_receiverSummary]);
-        header.Controls.Add(receiverMeta,0,1);
+        header.Controls.Add(_receiverStatus,0,1);
+        header.Controls.Add(_receiverSummary,0,2);
+        header.SizeChanged+=(_,_)=>_receiverSummary.MaximumSize=new Size(Math.Max(1,header.ClientSize.Width-header.Padding.Horizontal-_refreshAction.Width-_refreshAction.Margin.Horizontal),0);
         WireAction(_refreshAction,"刷新","Refresh",RefreshBox);
         _refreshAction.AutoSize=true;
         header.Controls.Add(_refreshAction,1,0);
-        header.SetRowSpan(_refreshAction,2);
+        header.SetRowSpan(_refreshAction,3);
         _refreshAction.Anchor=AnchorStyles.Right;
         content.Controls.Add(header);
         var emptyState=new RoundedCard { Name="ReceiverEmptyState", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(22,24,22,24), Margin=Padding.Empty };
@@ -305,7 +305,7 @@ sealed partial class MainWindow
             _outputList.ColumnHeadersDefaultCellStyle.ForeColor=ScreenBridgeTheme.Muted;
             _outputList.Columns[2].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
             _receiverNavigation.BackColor=side.BackColor;
-            foreach(var control in new Control[]{_signIn,_followPower,_planState,_planSummary,_planHint,_receiverTitle,_receiverSummary,receiverMeta,planHeader,planHeader.GetControlFromPosition(0,0)!})
+            foreach(var control in new Control[]{_signIn,_followPower,_planState,_planSummary,_planHint,_receiverTitle,_receiverSummary,planHeader,planHeader.GetControlFromPosition(0,0)!})
                 control.BackColor=Color.Transparent;
             _planScreens.ForeColor=ScreenBridgeTheme.TagInk;
             brandText.Controls[0].BackColor=brandText.Controls[1].BackColor=side.BackColor;
@@ -822,6 +822,28 @@ sealed partial class MainWindow
         await RefreshBox();
     }
 
+    static string PlaybackExplanation(BoxStatus? status)
+    {
+        if(status is null)return Text("正在读取显示器…","Reading displays…");
+        var active=status.Displays?.Where(display=>display.Active).ToArray()??[];
+        var mode=active.FirstOrDefault(display=>display.Primary)?.Current;
+        var blockers=status.PlaybackBlockers??[];
+        bool Blocked(string code,bool inferred=false)=>blockers.Contains(code,StringComparer.Ordinal)||blockers.Length==0&&inferred;
+        var reasons=new List<string>();
+        if(Blocked("PREVIEW_SINGLE_DISPLAY_REQUIRED",active.Length!=1))
+            reasons.Add(Text($"预览版需要一块活动主屏，当前检测到 {active.Length} 块。",$"The preview needs one active primary display. Detected: {active.Length}."));
+        if(Blocked("PREVIEW_PRIMARY_DISPLAY_REQUIRED",mode is null&&active.Length>0))
+            reasons.Add(Text("未检测到活动主屏。","No active primary display was detected."));
+        if(Blocked("PREVIEW_RESOLUTION_UNSUPPORTED",mode is { } size&&(size.Width is <640 or >2560||size.Height is <480 or >1440||(size.Width&1)!=0||(size.Height&1)!=0)))
+            reasons.Add(Text($"主屏为 {mode?.Width} × {mode?.Height}，要求 640 × 480 至 2560 × 1440，宽高均为偶数。",
+                $"The primary display is {mode?.Width} × {mode?.Height}. Use even dimensions from 640 × 480 to 2560 × 1440."));
+        if(Blocked("PREVIEW_REFRESH_UNSUPPORTED",mode is { Rate: <24 or >75 }))
+            reasons.Add(Text("预览版支持 24–75 Hz。","The preview supports 24–75 Hz."));
+        if(Blocked("PREVIEW_PLAYER_UNAVAILABLE")||reasons.Count==0)
+            reasons.Add(Text("请确认接收端播放器已就绪，并以播放模式运行。","Check that the receiver player is ready and playback mode is enabled."));
+        return string.Join(" ",reasons);
+    }
+
     void UpdateDashboard()
     {
         var client=_client;
@@ -844,6 +866,7 @@ sealed partial class MainWindow
         _receiverSummary.Text=address is null?UiLanguage.Text("从左侧添加接收端。","Add a receiver from the sidebar."):
             offline?UiLanguage.Text("显示上次读取的屏幕信息","Showing last known displays"):
             receiverInUse?UiLanguage.Text("另一台电脑正在使用此接收端。","Another computer is using this receiver."):
+            ReceiverPlaybackBlocked?PlaybackExplanation(_box):
             _box is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
             UiLanguage.Text($"已接入 {count} 块显示器",$"Displays attached: {count}");
         _refreshAction.Visible=client is not null;
@@ -888,6 +911,7 @@ sealed partial class MainWindow
         _disconnectAction.Enabled=!_userBusy;
         _primaryAction.Text=run is not null?(run.IsCancellationRequested?UiLanguage.Text("正在取消…","Cancelling…"):UiLanguage.Text("取消连接","Cancel connection")):
             receiverInUse?UiLanguage.Text("接收端使用中","Receiver in use"):
+            ReceiverPlaybackBlocked&&!active?Text("暂不可播放", "Playback unavailable"):
             adjust?(draft is not null?UiLanguage.Text("保存并应用","Save and apply"):UiLanguage.Text("应用方案","Apply plan")):
             draft is not null&&available>0?UiLanguage.Text("保存并连接","Save and connect"):
             retry?UiLanguage.Text("重试失败显示器","Retry failed displays"):
@@ -895,8 +919,8 @@ sealed partial class MainWindow
             available>0?UiLanguage.Text($"连接 {available} 块显示器",available==1?"Connect 1 display":$"Connect {available} displays"):
             UiLanguage.Text("连接","Connect");
         _primaryAction.Enabled=run is not null?!run.IsCancellationRequested:
-            !_userBusy&&!receiverInUse&&client is not null&&(_primaryDisconnect||!offline&&_box is not null&&(!outputMode||available>0||active&&plan is []));
-        _outputList.ReadOnly=run is not null;
+            !_userBusy&&!receiverInUse&&client is not null&&(_primaryDisconnect||!ReceiverPlaybackBlocked&&!offline&&_box is not null&&(!outputMode||available>0||active&&plan is []));
+        _outputList.ReadOnly=run is not null||ReceiverPlaybackBlocked;
         _signIn.Enabled=_followPower.Enabled=client is not null&&!_userBusy;
     }
 
@@ -949,7 +973,7 @@ sealed partial class MainWindow
         var current=_expandedDisplay?.Resolve(_box?.Displays??[]);
         if(current is not null)_lastExpandedDisplay=current;
         var display=_expandedDisplay is null?null:current??_lastExpandedDisplay;
-        var detailsVisible=display is not null&&_client is not null&&SelectedLayout=="extend"&&_outputCapability;
+        var detailsVisible=display is not null&&_client is not null&&(ReceiverPlaybackBlocked||SelectedLayout=="extend"&&_outputCapability);
         _displayDetails.Visible=detailsVisible;
         if(!detailsVisible||display is null)return;
         var output=current is null?null:_box?.Outputs?.FirstOrDefault(item=>item.Connector==display.Connector);

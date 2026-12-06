@@ -13,6 +13,9 @@ sealed class StandbyWindow : Form
     static readonly Color Muted = Color.FromArgb(164, 185, 211);
     static readonly Color Accent = Color.FromArgb(118, 234, 212);
     static readonly Color Ink = Color.FromArgb(238, 245, 255);
+    const Keys WindowShortcutModifiers = Keys.Control | Keys.Alt | Keys.Shift;
+    const Keys MinimizeShortcut = WindowShortcutModifiers | Keys.M;
+    const Keys ExitShortcut = WindowShortcutModifiers | Keys.Q;
     readonly ReceiverAgent agent;
     readonly bool lan;
     readonly string languagePath;
@@ -289,11 +292,19 @@ sealed class StandbyWindow : Form
         if (pageCount > 1)
             TextAt($"{page + 1} / {pageCount}", 950, 401, 66, 28, 14, Muted, align: StringAlignment.Far);
 
-        Box(0, 624, 1040, 1, ColorTranslator.FromHtml("#27425d"));
+        void ShortcutAt(string action, Keys shortcut, float x)
+        {
+            TextAt(action, x, 600, 168, 36, 24, Ink);
+            TextAt($"Ctrl + Alt + Shift + {shortcut & Keys.KeyCode}", x + 180, 600, 320, 36, 24, Muted, mono: true);
+        }
+        ShortcutAt(T("最小化", "Minimize"), MinimizeShortcut, 0);
+        ShortcutAt(T("退出接收端", "Exit receiver"), ExitShortcut, 532);
+
+        Box(0, 642, 1040, 1, ColorTranslator.FromHtml("#27425d"));
         var status = playerError is not null ? T("播放器校验或准备失败", "Player setup failed verification") : playable
             ? T("单屏播放预览 · H.264 硬解", "Single-display preview · H.264 hardware decoding") : T("配对预览 · 播放不可用", "Pairing preview · Playback unavailable");
-        TextAt(status, 0, 645, 800, 30, 17, Muted);
-        TextAt("Windows x64", 815, 645, 225, 30, 17, Muted, align: StringAlignment.Far);
+        TextAt(status, 0, 659, 800, 30, 17, Muted);
+        TextAt("Windows x64", 815, 659, 225, 30, 17, Muted, align: StringAlignment.Far);
     }
 
     void SetFullscreen(bool enabled)
@@ -314,12 +325,11 @@ sealed class StandbyWindow : Form
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
-        const Keys modifiers = Keys.Control | Keys.Alt | Keys.Shift;
         switch (keyData)
         {
-            case modifiers | Keys.F: SetFullscreen(!fullscreen); return true;
-            case modifiers | Keys.M: WindowState = FormWindowState.Minimized; return true;
-            case modifiers | Keys.Q: Close(); return true;
+            case WindowShortcutModifiers | Keys.F: SetFullscreen(!fullscreen); return true;
+            case MinimizeShortcut: WindowState = FormWindowState.Minimized; return true;
+            case ExitShortcut: Close(); return true;
             default: return base.ProcessCmdKey(ref message, keyData);
         }
     }
