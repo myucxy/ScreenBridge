@@ -14,6 +14,20 @@
 - **电源联动 & 登录后自动恢复**：支持「跟随 Windows 熄屏和唤醒」（Xorg DPMS 待机/唤醒）与「登录 Windows 后自动恢复连接」；首次配对前保持亮屏，配对后默认闲置 2 分钟进入待机，连接时自动唤醒。
 - **六位码配对与整机独占**：Windows 输入接收端 IPv4 和等待页显示的六位码，程序在后台校验接收端 TLS 公钥。一个接收端可记住多台电脑，同一时间供一台电脑使用。圆角三栏界面和独立设置窗口支持简体中文与 English，等待页显示各屏实际输出模式。
 
+## 界面截图
+
+### Windows 主页面
+
+左栏添加和切换接收端，中间勾选要扩展的屏幕，右栏保存方案和发起连接。
+
+![Windows 主页面，显示两块可选屏幕、实际输出和默认方案](docs/screenshots/windows-dashboard.png)
+
+### 接收端主等待页
+
+左下显示接收端 IPv4，右上电脑图标显示六位配对码，右下列出各屏的实际分辨率和刷新率。截图里的 IPv4 和配对码为示例。首次添加时请使用接收端当前显示的值。
+
+![接收端主等待页，右上电脑图标显示六位配对码，右下列出两块屏幕的实际输出](docs/screenshots/receiver-standby.png)
+
 ## 架构概览
 
 ```text
@@ -29,23 +43,46 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ## 快速开始
 
-### 1. 获取安装包
-从 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases) 获取两端安装包。新配对流程需同时升级 Windows 和 Debian。
+### 1. 准备两端和局域网
+
+将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对需要两端都支持新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.1-dev1)
 
 - **Windows 客户端** `ScreenBridge-0.2.1-dev1-Windows-x64.exe` 适用于 Windows 10 22H2 和 Windows 11 x64。GitHub 包内置 .NET 10 运行时和六位码配对组件，Sunshine 和虚拟显示驱动单独准备。
-- **Debian 13 接收端** `wyse-3040-receiver_0.2.1.dev4-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。用于逐屏串流的修补版 Moonlight 单独准备。
+- **Debian 13 接收端** `wyse-3040-receiver_0.2.1.dev4-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。Debian 包内版本 `0.2.1~dev4-1` 独立编号，和 Windows 客户端同属上面的 Release。用于逐屏串流的修补版 Moonlight 单独准备。
+
+已有离线一体包时，使用一体包准备 Windows 串流环境，并在 Debian 安装随包提供的完整 `.deb`。公开版与离线一体包的区别见 [接收端安装说明](receiver/README.md) 和下文的「本地构建与测试」。
 
 ### 2. 安装接收端（Debian 13 amd64）
+
+在 Debian 上进入下载目录，以有 `sudo` 权限的用户安装公开版：
+
 ```bash
 sudo apt update
 sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1.dev4-1_amd64.deb
 ```
-最小安装可在终端通过 `startx /usr/bin/wyse-receiver-session -- :0` 启动全屏等待页；已装旧版定制 ISO 的 Wyse 3040 直接执行上述 `apt install` 升级即可保留原有配对和语言设置。详细说明见 [receiver/README.md](receiver/README.md)。
+
+使用公开版做单屏联调时，以运行接收端的普通用户执行 `wyse-receiver fetch` 下载并校验官方 Moonlight。手里已有官方 AppImage 时可用 `wyse-receiver fetch --from-file ./Moonlight-6.2.0-x86_64.AppImage`。做独立逐屏扩展时，使用随本地完整 `.deb` 提供的修补版播放器。
+
+已使用定制镜像时，接收端会随图形会话显示全屏等待页。升级后重新进入该会话，原有配对和语言设置可继续使用。在还没有启动 Xorg 的最小 Debian 安装上，用普通用户登录本机 tty，运行以下命令启动等待页。已有图形登录器时，可选择「屏桥接收端（Xorg）」或 `ScreenBridge Receiver (Xorg)` 会话。 [接收端安装说明](receiver/README.md)
+
+```bash
+startx /usr/bin/wyse-receiver-session -- :0
+```
 
 ### 3. 在 Windows 端配对并连接
-1. 运行 `ScreenBridge`，点击侧栏添加接收端，输入接收端等待页显示的 IPv4 地址和右侧电脑图标中的六位配对码。
-2. 勾选需要扩展的物理显示器，点击「连接所选」即可自动分配虚拟屏、完成视频配对并开始串流。
-3. 语言切换在「设置 → 常规」，驱动准备、专用网络放行、复制模式、窗口召回与闲置熄屏在「设置 → 设备与诊断」。
+
+1. **准备串流环境。** 打开 Windows 客户端。使用离线一体包时，在「设置 → 设备与诊断」选择「一键准备 Windows」，需要安装驱动时按提示授权。使用公开版时，先准备 Sunshine 和虚拟显示驱动。
+2. **添加接收端。** 点击左栏「＋」或首次使用时的「添加接收端」。输入等待页显示的 IPv4 和右侧电脑图标中的当前六位码，点击「配对」。成功后可在 Windows 主页面看到接收端和屏幕列表。
+3. **选屏并连接。** 按屏号、接口和「实际输出」勾选显示器。「保存并连接」会保存方案并启动连接。暂时只想保存时点「保存为默认」，之后点击「连接 N 块显示器」即可使用已保存的方案。
+4. **调整和断开。** 点击显示器行内的「详情」核对原生模式、实际输出和串流模式。在 Windows「设置 → 系统 → 显示」排列扩展屏及调整缩放。显示器正在使用时，变更勾选后点「保存并应用」。点击「断开」回收本次虚拟屏，默认方案会保留。
+
+### 常用设置与连接提示
+
+- **自动连接** 先打开该接收端的「登录 Windows 后自动连接」，再完成一次手动连接。主动断开会清除该次恢复意图。
+- **电源与显示方式** 「跟随 Windows 熄屏和唤醒」在默认方案区。语言在「设置 → 常规」，复制主屏、Windows 准备、窗口召回和闲置熄屏在「设置 → 设备与诊断」。
+- **配对码过期或接收端使用中** 配对码约每两分钟轮换，成功配对后也会更新，请读取等待页上的新码。接收端可配对多台电脑，扩展时由一台电脑独占。按钮显示「接收端使用中」时暂不可用，等正在使用的电脑断开后再连接。
+- **Sunshine 视频配对** 使用公开版和单独安装的 Sunshine 时，如提示需要视频配对，可从「设置 → 设备与诊断 → 视频配对」发起，按 Windows 提示在 Sunshine 的 PIN 页面输入视频配对码。
+- **接收端读不到或画面起不来** 先核对同一局域网、接收端 IPv4 和两端版本，再查看 Windows「设备与诊断 → 串流日志」。可在接收端以普通用户运行 `wyse-receiver diagnose` 核对显示模式和硬件解码。
 
 ## 目录结构
 
@@ -54,7 +91,7 @@ sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1.dev4-1_amd64.
 | `host/ScreenBridge/`、`host/ScreenBridge.Tests/` | Windows 客户端（.NET 10 WinForms）及自动化测试源码、`display-probe.cpp` |
 | `receiver/` | Debian 接收端 Go 控制服务、Python/Tk 全屏等待页、诊断工具及 `.deb` 打包脚本 |
 | `moonlight-patch/`、`sunshine-patch/` | 锁定上游版本的窗口坐标固定与采集保护补丁 |
-| `docs/` | 详细设计文档（`design-v1.2.md`）、交互原型与优化变更记录 |
+| `docs/` | 主页面截图、详细设计文档（`design-v1.2.md`）、交互原型与优化变更记录 |
 | `scripts/` | 本地统一测试与打包脚本（`Build-ScreenBridge.ps1`） |
 | `.github/workflows/` | GitHub Actions CI 验证、自动打 Tag 与自动发布 Release 工作流 |
 | `VERSION` | 当前发布版本号（推送 `main` 时由工作流自动检测并创建 `v<VERSION>` Tag 与 Release） |
