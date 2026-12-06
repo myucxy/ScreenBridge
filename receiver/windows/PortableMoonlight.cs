@@ -7,6 +7,7 @@ static class PortableMoonlight
 {
     internal const string Version = "6.2.0";
     internal const string ArchiveSHA256 = "6F91D268B41ED5CA8066D9D7578DC403B8DB190991FF48F00B1700465F8F7EBF";
+    internal static bool IsBundled => typeof(PortableMoonlight).Assembly.GetManifestResourceInfo("ScreenBridge.Receiver.Moonlight") is not null;
 
     internal static string Prepare(string root, string? localArchive)
     {

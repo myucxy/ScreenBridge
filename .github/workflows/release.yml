@@ -330,32 +330,20 @@ jobs:
           VERSION: ${{ needs.resolve-and-tag.outputs.version }}
         run: |
           set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ && "$TAG" == "v$VERSION" ]]
+          shopt -s nullglob
+          debs=(dist/wyse-3040-receiver_*_amd64.deb)
+          [[ "${#debs[@]}" == 1 ]]
+          debian_asset="${debs[0]##*/}"
+          [[ "$debian_asset" =~ ^wyse-3040-receiver_[0-9A-Za-z.+~-]+_amd64\.deb$ ]]
+          test -s dist/SHA256SUMS.txt.sig
           NOTES_FILE="$(mktemp)"
-          cat > "$NOTES_FILE" <<EOF
-          ## ScreenBridge ${TAG}
-
-          Automated release built from commit \`${GITHUB_SHA}\`.
-
-          ### Highlights
-          - **Six-digit pairing & exclusive multi-host sessions**: Pair with IPv4 + 6-digit OPAQUE code (automatic TLS public-key pinning). A receiver can remember multiple Windows PCs while enforcing exclusive single-host display ownership.
-          - **Dual-screen standby positioning**: Each output displays its own standby panel with current resolution/refresh rates and the 6-digit code inside the monitor graphic.
-          - **Windows UI & Settings polish**: Three tabs, dark controls, and per-monitor DPI scaling.
-          - **Ed25519-signed release update detection & dual-end auto-upgrade**: Check GitHub Releases in Settings with \`SHA256SUMS.txt.sig\` verification. Updates use the Windows host executable or Debian receiver package.
-
-          ### Artifacts
-          - **Windows Installer (Recommended)**: \`ScreenBridge-${VERSION}-Setup-x64.exe\` (standard Windows setup wizard with selectable install directory, automatic previous-install path detection on upgrade, desktop/Start Menu shortcuts, optional sign-in auto-start, and Apps & Features uninstaller)
-          - **Windows Portable Sender**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 single-file sender with Sunshine and the virtual display driver bundled)
-          - **Windows Receiver Preview**: \`ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe\` (separate receiver application with Moonlight Qt 6.2.0; loopback by default; use \`--lan --playback\` to test a single active Windows display; remote input and Android are future work)
-          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (includes \`apply-update\` and the patched Moonlight player on builds with the checked-in player payload)
-          - **Checksums & Signature**: \`SHA256SUMS.txt\` + \`SHA256SUMS.txt.sig\` (Ed25519)
-
-          Windows receiver player: [Moonlight Qt 6.2.0 portable archive and upstream release](https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0), [corresponding source](https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0), [GPL-3.0](https://github.com/moonlight-stream/moonlight-qt/blob/v6.2.0/LICENSE).
-
-          ### SHA-256
-          \`\`\`
-          $(cat dist/SHA256SUMS.txt)
-          \`\`\`
-          EOF
+          sed -e "s/@TAG@/${TAG}/g" -e "s/@VERSION@/${VERSION}/g" -e "s/@COMMIT@/${GITHUB_SHA}/g" \
+            -e "s/@DEBIAN_ASSET@/${debian_asset}/g" \
+            docs/release-notes.md > "$NOTES_FILE"
+          printf '\n### SHA-256\n\n```text\n' >> "$NOTES_FILE"
+          cat dist/SHA256SUMS.txt >> "$NOTES_FILE"
+          printf '\n```\n' >> "$NOTES_FILE"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists; refusing to clobber existing release." >&2
@@ -366,10 +354,9 @@ jobs:
           if [[ "${VERSION}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          ASSETS=(dist/*.exe dist/*.deb dist/SHA256SUMS.txt)
-          if [[ -f dist/SHA256SUMS.txt.sig ]]; then
-            ASSETS+=(dist/SHA256SUMS.txt.sig)
-          fi
+          ASSETS=("dist/ScreenBridge-${VERSION}-Setup-x64.exe" "dist/ScreenBridge-${VERSION}-Windows-x64.exe"
+            "dist/ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe" "${debs[0]}"
+            dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig)
           gh release create "${TAG}" "${ASSETS[@]}" \
             --title "ScreenBridge ${TAG}" \
             --notes-file "$NOTES_FILE" \
