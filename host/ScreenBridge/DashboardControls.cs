@@ -4,15 +4,18 @@ namespace ScreenBridge;
 
 sealed class DisplayGrid : DataGridView
 {
-    internal event Action<OutputSelection>? DetailsRequested;
+    internal event Action<object>? DetailsRequested;
 
     protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
     {
         base.OnCellPainting(e);
-        if(e.Handled||SystemInformation.HighContrast||e.RowIndex<0||e.ColumnIndex is not (3 or 4)||
+        var statusCol=ColumnCount-2;
+        var actionCol=ColumnCount-1;
+        if(e.Handled||SystemInformation.HighContrast||e.RowIndex<0||statusCol<0||(e.ColumnIndex!=statusCol&&e.ColumnIndex!=actionCol)||
             e.Graphics is not { } graphics||e.CellStyle is not { } style||e.FormattedValue is not string text||text.Length==0)return;
 
-        var horizontal=LogicalToDeviceUnits(8);
+        var action=e.ColumnIndex==actionCol;
+        var horizontal=action?LogicalToDeviceUnits(4):LogicalToDeviceUnits(8);
         var font=style.Font??Font;
         var textInset=LogicalToDeviceUnits(4);
         var measuredSize=TextRenderer.MeasureText(graphics,text,font);
@@ -20,13 +23,13 @@ sealed class DisplayGrid : DataGridView
         var height=Math.Max(LogicalToDeviceUnits(25),measuredSize.Height+LogicalToDeviceUnits(6));
         var width=Math.Min(e.CellBounds.Width-2*horizontal,measured+2*textInset);
         if(width<=2*textInset||e.CellBounds.Height<height)return;
-        var action=e.ColumnIndex==4;
         var wraps=!action&&measured>width-2*textInset&&e.CellBounds.Height>=LogicalToDeviceUnits(44);
         if(wraps)height=Math.Min(e.CellBounds.Height-LogicalToDeviceUnits(6),Math.Max(LogicalToDeviceUnits(40),measuredSize.Height*2+LogicalToDeviceUnits(6)));
         var left=action?e.CellBounds.Left+(e.CellBounds.Width-width)/2:e.CellBounds.Left+horizontal;
         var badge=new Rectangle(left,e.CellBounds.Top+(e.CellBounds.Height-height)/2,width,height);
         var ink=style.ForeColor;
         var fill=action?ScreenBridgeTheme.ButtonSurface:
+            ink==ScreenBridgeTheme.Warning?ScreenBridgeTheme.DangerSurface:
             ink==ScreenBridgeTheme.Accent?ScreenBridgeTheme.LiveFill:ScreenBridgeTheme.NeutralFill;
         var focus=Focused&&ShowFocusCues&&CurrentCellAddress==new Point(e.ColumnIndex,e.RowIndex);
         e.Paint(e.ClipBounds,DataGridViewPaintParts.Background|DataGridViewPaintParts.Border|DataGridViewPaintParts.SelectionBackground);
@@ -41,7 +44,7 @@ sealed class DisplayGrid : DataGridView
 
     internal void FitRows()
     {
-        var count=Math.Min(6,Rows.Count);
+        var count=Math.Min(8,Rows.Count);
         var height=ColumnHeadersHeight;
         for(var row=0;row<count;row++)height+=Rows[row].Height;
         Height=Math.Max(height,LogicalToDeviceUnits(36));
@@ -56,7 +59,7 @@ sealed class DisplayGrid : DataGridView
         {
             Columns[0].MinimumWidth=LogicalToDeviceUnits(30);
             Columns[0].Width=LogicalToDeviceUnits(34);
-            Columns[4].MinimumWidth=LogicalToDeviceUnits(68);
+            Columns[Columns.Count-1].MinimumWidth=LogicalToDeviceUnits(90);
         }
         FitRows();
     }
@@ -100,9 +103,9 @@ sealed class DisplayGrid : DataGridView
 
     protected override bool ProcessCmdKey(ref Message message,Keys keyData)
     {
-        if(keyData==Keys.Enter&&CurrentCell is {ColumnIndex:4,OwningRow.Tag:OutputSelection choice})
+        if(keyData==Keys.Enter&&CurrentCell is {ColumnIndex:var col,OwningRow.Tag:not null}&&col==ColumnCount-1)
         {
-            DetailsRequested?.Invoke(choice);
+            DetailsRequested?.Invoke(CurrentCell.OwningRow.Tag);
             return true;
         }
         return base.ProcessCmdKey(ref message,keyData);

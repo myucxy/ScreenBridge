@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Diagnostics;
+using System.Threading.Channels;
 
 namespace ScreenBridge.Receiver;
 
@@ -88,7 +89,11 @@ static class Program
 sealed class ReceiverAgent : IDisposable
 {
     readonly Process process;
+    readonly Channel<string> touch = Channel.CreateBounded<string>(new BoundedChannelOptions(32) { SingleReader = true, SingleWriter = true });
+    readonly CancellationTokenSource stopping = new();
+    readonly Task touchWriter;
     internal string StatusPath { get; }
+    internal string DownloadDirectory { get; } = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
     internal bool Running => !process.HasExited;
 
     internal ReceiverAgent(string root, bool lan, string? player, bool windowed)
@@ -120,7 +125,25 @@ sealed class ReceiverAgent : IDisposable
         start.Environment["WYSE_CONTROL_LISTEN"] = lan ? "0.0.0.0:47995" : "127.0.0.1:47995";
         start.Environment["SCREENBRIDGE_RECEIVER_PLAYER"] = player ?? "";
         start.Environment["SCREENBRIDGE_RECEIVER_WINDOW_MODE"] = windowed ? "windowed" : "fullscreen";
+        start.Environment["SCREENBRIDGE_RECEIVER_DOWNLOAD_DIR"] = DownloadDirectory;
         process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the receiver control agent.");
+        touchWriter = WriteTouch();
+    }
+
+    internal bool QueueCommand(string frame) => !process.HasExited && touch.Writer.TryWrite(frame);
+
+    async Task WriteTouch()
+    {
+        try
+        {
+            await foreach (string frame in touch.Reader.ReadAllAsync(stopping.Token).ConfigureAwait(false))
+            {
+                await process.StandardInput.WriteLineAsync(frame.AsMemory(), stopping.Token).ConfigureAwait(false);
+                await process.StandardInput.FlushAsync(stopping.Token).ConfigureAwait(false);
+            }
+        }
+        catch (Exception error) when (error is IOException or OperationCanceledException or InvalidOperationException) { }
+        finally { touch.Writer.TryComplete(); }
     }
 
     static bool Matches(string path, string hash)
@@ -132,7 +155,9 @@ sealed class ReceiverAgent : IDisposable
 
     public void Dispose()
     {
-        process.StandardInput.Close();
+        stopping.Cancel();
+        try { process.StandardInput.Close(); }
+        catch (Exception error) when (error is IOException or InvalidOperationException) { }
         if (!process.WaitForExit(4500))
         {
             try { process.Kill(); }
@@ -140,6 +165,8 @@ sealed class ReceiverAgent : IDisposable
             catch (System.ComponentModel.Win32Exception) when (process.HasExited) { }
             process.WaitForExit(1000);
         }
+        touchWriter.GetAwaiter().GetResult();
+        stopping.Dispose();
         process.Dispose();
     }
 }

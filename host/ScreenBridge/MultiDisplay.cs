@@ -44,6 +44,23 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
 
     internal bool Requested => _requested;
 
+    internal (string Connector,int Port,WindowsDisplay.Target Target)? TouchOutput()
+    {
+        if (!_requested || _running.Count != 1) return null;
+        var output = _running.Values.Single();
+        if (!output.Capture.Running || string.IsNullOrWhiteSpace(output.Target.MonitorId)) return null;
+        var live = WindowsDisplay.FindVirtualDisplays();
+        var targets = live.Where(item =>
+            StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,output.Target.MonitorId) &&
+            StringComparer.OrdinalIgnoreCase.Equals(item.Name,output.Target.Name)).ToArray();
+        if (targets.Length != 1) return null;
+        var target = targets[0];
+        if (target.Bounds.Width < 2 || target.Bounds.Height < 2 ||
+            live.Any(screen => screen != target && screen.Bounds.IntersectsWith(target.Bounds)) ||
+            WindowsDisplay.FindPhysicalDisplays().Any(screen => screen.Bounds.IntersectsWith(target.Bounds))) return null;
+        return (output.Route.Connector,output.Route.VideoPort,target);
+    }
+
     internal IReadOnlyList<ActiveOutputInfo> ActiveOutputs()
     {
         if (_receiver is not { } deviceId || _running.Count == 0) return [];

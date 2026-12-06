@@ -223,7 +223,7 @@ sealed partial class MainWindow : Form
         }
         _tray.DoubleClick+=(_,_)=>Open();_trayMenu=new ContextMenuStrip();var open=_trayMenu.Items.Add("",null,(_,_)=>Open());
         var trayConnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(!_userBusy)await Act(ConnectFromTray,userAction:true);});
-        var trayDisconnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(_connectCancellation is { } run)run.Cancel();else if(!_userBusy)await Act(Pause,userAction:true);});
+        var trayDisconnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(_connectCancellation is { } run)run.Cancel();else if(!_userBusy)await Act(DisconnectAllAsync,userAction:true);});
         var prepare=_trayMenu.Items.Add("",null,async (_,_)=>{Open();await Act(()=>PrepareWindows(SelectedLayout,installDriver:true),userAction:true);});
         var exit=_trayMenu.Items.Add("",null,(_,_)=>{_tray.Visible=false;Application.Exit();});_tray.ContextMenuStrip=_trayMenu;
         _translate.Add(()=>{Text=_tray.Text=UiLanguage.Text("屏桥 · ScreenBridge","ScreenBridge");open.Text=UiLanguage.Text("打开","Open");trayConnect.Text=UiLanguage.Text("连接默认方案","Connect default plan");trayDisconnect.Text=UiLanguage.Text("断开","Disconnect");prepare.Text=UiLanguage.Text("一键准备 Windows","Prepare Windows");exit.Text=UiLanguage.Text("退出","Exit");UpdatePowerOptions();});
@@ -233,10 +233,10 @@ sealed partial class MainWindow : Form
             if(_launchHidden)Hide();
             SyncStartup();
             _readiness=await HostComponents.CheckAsync(ReceiverAddress(),VideoPort==0?47989:VideoPort);UpdateHostStatus();
-            if(_client is not null)await RefreshBox();
+            if(_pairedReceivers.Count>0)await RefreshAllReceiversAsync();
             ScheduleStartupUpdateCheck();
         });
-        _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&(_client!=null||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
+        _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&(_pairedReceivers.Count>0||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
         if(!SystemInformation.HighContrast)
         {
             _actionStatus.ForeColor=ScreenBridgeTheme.Warning;
@@ -403,80 +403,101 @@ sealed partial class MainWindow : Form
         LaunchAtSignIn.Configure(enabled,executable);
     }
 
-    OutputSelection[] ReadCheckedDisplays(ReceiverPreferences preferences)
-    {
-        var rows=_outputList.Rows.Cast<DataGridViewRow>().Where(row=>row.Tag is OutputSelection).ToArray();
-        var seen=_box?.Displays??[];
-        return (preferences.Selected??[]).Where(selection=>selection.Resolve(seen) is null)
-            .Concat(rows.Where(row=>row.Cells[0].Value is true).Select(row=>(OutputSelection)row.Tag!)).ToArray();
-    }
-
     void UpdateOutputList()
     {
-        var displayList=_box?.Displays?.Where(display=>display.Modes is {Length:>0}).OrderBy(display=>display.Number==0?int.MaxValue:display.Number)
-            .ThenBy(display=>display.Connector,StringComparer.Ordinal).ToArray()??[];
-        var outputMode=_client is not null&&SelectedLayout=="extend"&&_outputCapability;
-        _outputList.Visible=(outputMode||ReceiverPlaybackBlocked)&&displayList.Length>0;
-        if(_legacyProfileLabel is not null)_legacyProfileLabel.Visible=_profiles.Visible=_box is not null&&!outputMode&&!ReceiverPlaybackBlocked;
-        _signIn.Visible=_followPower.Visible=outputMode;
-        if(_client is null){UpdateDashboard();return;}
+        var legacySingle=IsSingleLegacyOrMirrorMode();
+        var prefCache=SnapshotPreferences();
+        var allRows=CollectUnifiedRows(addressFilter:null,prefCache);
+        var scopedRows=_receiverFilter is null
+            ? allRows
+            : allRows.Where(r=>StringComparer.Ordinal.Equals(r.Address,_receiverFilter)).ToList();
+        var countAll=scopedRows.Count;
+        var countConnected=scopedRows.Count(r=>r.Running);
+        var countAvailable=scopedRows.Count(r=>r.Online&&!r.NeedsRepair&&!r.Busy&&!r.PlaybackBlocked&&r.Display is not null);
+        var countAttention=scopedRows.Count(r=>!r.Online||r.NeedsRepair||r.Busy||r.PlaybackBlocked||r.ErrorText is not null);
+
+        var filtered=_displayFilter switch
+        {
+            DisplayFilterMode.Connected=>scopedRows.Where(r=>r.Running).ToList(),
+            DisplayFilterMode.Available=>scopedRows.Where(r=>r.Online&&!r.NeedsRepair&&!r.Busy&&!r.PlaybackBlocked&&r.Display is not null).ToList(),
+            DisplayFilterMode.Attention=>scopedRows.Where(r=>!r.Online||r.NeedsRepair||r.Busy||r.PlaybackBlocked||r.ErrorText is not null).ToList(),
+            _=>scopedRows
+        };
+
+        if(_displayFilterBar is not null)
+        {
+            var showUnifiedTools=!legacySingle&&_pairedReceivers.Count>0;
+            _displayFilterBar.Visible=showUnifiedTools;
+            _selectAvailableButton.Visible=showUnifiedTools;
+            _clearSelectionButton.Visible=showUnifiedTools;
+            _filterAllChip.Text=Text($"全部 ({countAll})",$"All ({countAll})");
+            _filterConnectedChip.Text=Text($"已连接 ({countConnected})",$"Connected ({countConnected})");
+            _filterAvailableChip.Text=Text($"在线可用 ({countAvailable})",$"Available ({countAvailable})");
+            _filterAttentionChip.Text=Text($"异常/离线 ({countAttention})",$"Issues ({countAttention})");
+            _filterAllChip.Selected=_displayFilter==DisplayFilterMode.All;
+            _filterConnectedChip.Selected=_displayFilter==DisplayFilterMode.Connected;
+            _filterAvailableChip.Selected=_displayFilter==DisplayFilterMode.Available;
+            _filterAttentionChip.Selected=_displayFilter==DisplayFilterMode.Attention;
+        }
+
+        _outputList.Visible=!legacySingle&&filtered.Count>0;
+        _unifiedTableHint.Visible=!legacySingle&&_pairedReceivers.Count>0;
+        if(_legacyProfileLabel is not null)_legacyProfileLabel.Visible=_profiles.Visible=legacySingle&&_box is not null;
+        _signIn.Visible=_followPower.Visible=!legacySingle&&_pairedReceivers.Count>0;
+
+        if(_pairedReceivers.Count==0){UpdateDashboard(allRows,prefCache);return;}
         _renderingOutputs=true;
         try
         {
-            var pref=_preferences.Read(_client);
-            var proposed=_drafts.GetValueOrDefault(_client.Fingerprint)??pref.Selected??[];
-            var chosen=_box is null?[]:(pref with {Selected=proposed}).Eligible(_box);
-            _signIn.Checked=pref.ResumeAtSignIn;
-            _followPower.Checked=pref.FollowWindows;
-            _experimental.Checked=pref.Experimental;
-            var keys=displayList.Select(OutputSelection.From).ToArray();
-            if(!_outputList.Rows.Cast<DataGridViewRow>().Select(row=>row.Tag as OutputSelection).SequenceEqual(keys))
+            // Unified toggle state reflects checked receivers (or all paired receivers if none checked).
+            var prefTargets=_pairedReceivers.Values.Where(c=>{
+                var p=SafeReadPreferences(c,prefCache);
+                var s=_drafts.GetValueOrDefault(c.Fingerprint)??p.Selected??[];
+                return s.Length>0;
+            }).ToArray();
+            if(prefTargets.Length==0)prefTargets=_pairedReceivers.Values.ToArray();
+            _signIn.Checked=prefTargets.Length>0&&prefTargets.All(c=>SafeReadPreferences(c,prefCache).ResumeAtSignIn);
+            _followPower.Checked=prefTargets.Length>0&&prefTargets.All(c=>SafeReadPreferences(c,prefCache).FollowWindows);
+            if(_client is not null)_experimental.Checked=SafeReadPreferences(_client,prefCache).Experimental;
+
+            var rowKeys=filtered.Select(r=>r.RowKey).ToArray();
+            var existingKeys=_outputList.Rows.Cast<DataGridViewRow>()
+                .Select(r=>(r.Tag as UnifiedRowTag)?.RowKey)
+                .ToArray();
+            if(!existingKeys.SequenceEqual(rowKeys))
             {
                 _outputList.Rows.Clear();
-                foreach(var key in keys)_outputList.Rows[_outputList.Rows.Add()].Tag=key;
+                foreach(var _ in filtered)_outputList.Rows.Add();
             }
-            for(var index=0;index<displayList.Length;index++)
+
+            for(var index=0;index<filtered.Count;index++)
             {
-                var display=displayList[index];
+                var item=filtered[index];
                 var row=_outputList.Rows[index];
-                var remote=_box?.Outputs?.FirstOrDefault(output=>output.Connector==display.Connector);
-                var error=_multi.Errors.GetValueOrDefault(display.Connector)??(remote?.LastError is { } code?Error(code):null);
-                var mode=remote?.StreamProfile is { } profile?new Mode(profile.Width,profile.Height,profile.Fps):display.Preferred??display.Current;
-                row.Cells[0].Value=chosen.Contains(display);
-                row.Cells[1].Value=display.Number>0?$"{display.Number} · {display.Connector}":display.Connector;
-                var physical=display.Current;
-                var native=display.Native??display.Preferred??physical;
-                var compatible=display.Active&&native is {Width:>0,Height:>0}&&(physical.Width!=native.Width||physical.Height!=native.Height);
-                row.Cells[2].Value=display.Active&&physical.Width>0?$"{physical.Width} × {physical.Height}\n{physical.Rate:0.##} Hz"+
-                    (compatible?Text(" · 兼容模式"," · Compatibility mode"):""):"—";
-                var dpi=Profiles.RecommendDpi(display,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0));
-                var stream=remote?.StreamProfile is null?"":Text($"串流 {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz",$"Stream {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz");
-                var scaling=dpi is null?"":Text($"推荐 Windows 缩放 {dpi}%",$"Recommended Windows scaling: {dpi}%");
-                var actual=native.Width>0&&native.Height>0?Text($"显示器原生 {native.Width} × {native.Height} @ {native.Rate:0.##} Hz",$"Panel native: {native.Width} × {native.Height} @ {native.Rate:0.##} Hz"):
-                    Text("未读取原生分辨率","Native resolution unavailable");
-                row.Cells[2].ToolTipText=string.Join("\n",new[]{actual,stream,scaling}.Where(text=>text.Length>0));
-                row.Cells[1].ToolTipText=display.SharedEdid?Text("此 EDID 由多台显示器共用，按接收端接口区分。", "Multiple displays share this EDID. The receiver uses the port to distinguish them."):actual;
-                var castOnDisplay=_box?.ExternalCast is { } cast && cast.State=="active" && cast.Connector==display.Connector ? cast : null;
-                var currentAddr=Client.Address.ToString();
-                row.Cells[3].Value=_offlineReceivers.Contains(currentAddr)||_repairReasons.ContainsKey(currentAddr)?Text("上次记录","Last seen"):
-                    display.LinkBad?Text("显示链路恢复中", "Recovering display link"):
-                    castOnDisplay is not null?(castOnDisplay.Protocol=="airplay"?Text("AirPlay 投屏中","AirPlay casting"):Text("DLNA 投屏中","DLNA casting")):
-                    error??(ReceiverPlaybackBlocked?Text("暂不可播放", "Playback unavailable"):
-                    _box?.HostDisplay=="off"&&remote?.StreamProfile is not null?Text("随 Windows 待机","Windows display off"):
-                    remote?.State is { } state and not "paused"?State(state):Text("待连接", "Ready"));
-                row.Cells[3].ToolTipText=row.Cells[3].Value?.ToString()??"";
+                row.Tag=new UnifiedRowTag(item.Address,item.Fingerprint,item.Selection,item.RowKey,item.Checkable,item.ActionKind);
+                row.Cells[0].Value=item.Checked;
+                row.Cells[0].ReadOnly=!item.Checkable;
+                row.Cells[1].Value=$"{item.Address}\n{item.PlatformTag}";
+                row.Cells[1].ToolTipText=$"{item.Address} ({item.PlatformTag})";
+                row.Cells[2].Value=item.DisplayLabel;
+                row.Cells[2].ToolTipText=item.DisplayTooltip;
+                row.Cells[3].Value=item.OutputText;
+                row.Cells[3].ToolTipText=item.OutputTooltip;
+                row.Cells[4].Value=item.StatusText;
+                row.Cells[4].ToolTipText=item.StatusText;
+                row.Cells[5].Value=item.ActionText;
                 if(!SystemInformation.HighContrast)
                 {
-                    row.DefaultCellStyle.BackColor=row.Cells[0].Value is true?Color.FromArgb(20,40,58):Color.FromArgb(16,30,50);
+                    row.DefaultCellStyle.BackColor=item.Checked&&item.Online?Color.FromArgb(20,40,58):Color.FromArgb(16,30,50);
                     row.DefaultCellStyle.SelectionBackColor=Color.FromArgb(30,51,72);
-                    row.Cells[3].Style.ForeColor=display.LinkBad||(error is not null&&castOnDisplay is null)?ScreenBridgeTheme.Warning:
-                        castOnDisplay is not null||remote?.State=="streaming"?ScreenBridgeTheme.Accent:ScreenBridgeTheme.Muted;
+                    row.DefaultCellStyle.ForeColor=item.Checkable||item.Running?ScreenBridgeTheme.Ink:ScreenBridgeTheme.Muted;
+                    row.Cells[4].Style.ForeColor=item.StatusColor;
                 }
             }
         }
         finally{_renderingOutputs=false;}
         _outputList.FitRows();
-        UpdateDashboard();
+        UpdateDashboard(allRows,prefCache);
     }
 
     static Task OpenPage(string uri)
@@ -851,7 +872,7 @@ sealed partial class MainWindow : Form
                 error is BoxRequestException?error.Message:
                 Text("接收端暂时无法连接，请检查网络后刷新。","Receiver is unavailable. Check the network and refresh."),error);
         }
-        _outputCapability=_receiverInfo[client.Address.ToString()].OutputStreaming;
+        _outputCapability=_receiverInfo.TryGetValue(client.Address.ToString(),out var refreshedInfo)&&refreshedInfo.OutputStreaming;
         _screen=WindowsDisplay.Find();UpdateProfiles();UpdateOutputList();UpdateHostStatus();
         UpdatePowerOptions();
         var box=_box;var screen=_screen;
@@ -926,7 +947,29 @@ sealed partial class MainWindow : Form
             catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
             catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { await HandleUnavailable(client,controller); }
         }
-        if(_client is null||_windowsPower.Locked)return;
+        // Keep non-active paired receivers fresh in the unified display list (with backoff for offline/repair devices).
+        var idleReceivers=_pairedReceivers.Where(pair=>!_outputControllers[pair.Key].Requested&&pair.Key!=_client?.Address.ToString()).ToArray();
+        if(idleReceivers.Length>0&&!_windowsPower.Locked)
+        {
+            var probeNow=Environment.TickCount64;
+            await Task.WhenAll(idleReceivers.Select(async pair=>{
+                var (addr,idleClient)=pair;
+                var backoff=_offlineReceivers.Contains(addr)||_repairReasons.ContainsKey(addr)?8_000:4_000;
+                if(probeNow-_lastReceiverProbe.GetValueOrDefault(addr)<backoff)return;
+                _lastReceiverProbe[addr]=probeNow;
+                try
+                {
+                    using var idleDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await ReadInventory(idleClient,idleDeadline.Token);
+                }
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { }
+            }));
+        }
+        if(_client is null||_windowsPower.Locked)
+        {
+            if(!_windowsPower.Locked)UpdateOutputList();
+            return;
+        }
         if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
         try { await RefreshBox(); }
         catch(InvalidOperationException error) when(error.InnerException is HttpRequestException or OperationCanceledException or BoxRequestException)
@@ -1180,14 +1223,14 @@ sealed partial class MainWindow : Form
                     if(_multi.Requested&&prefs.Selected is [])
                     {
                         await Pause();
-                        if(draft is not null)SaveDraft();
+                        if(draft is not null)SaveAllDrafts();
                         return;
                     }
                     throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
                 }
                 await ConnectOutputs(client,initial,prefs,capability.ExactOutputModes,allowElevation:true,cancellation);
                 _desiredConnection=false;
-                if(draft is not null)SaveDraft();
+                if(draft is not null)SaveAllDrafts();
                 ChangePreferences(p=>p with {ResumeRequested=true},updateStartup:true);
                 _resumePending.Remove(client.Address.ToString());
                 SetStatus(()=>Text("正在等待接收端画面。","Waiting for the receiver picture."));

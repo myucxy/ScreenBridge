@@ -49,14 +49,14 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ### 1. 准备两端和局域网
 
-将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.13)
+将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.14)
 
-- **Windows 安装向导（推荐）** `ScreenBridge-0.2.13-Setup-x64.exe` 内置 Sunshine 采集组件和签名版 MttVDD 虚拟显示驱动，支持自选安装目录、快捷方式和可选的登录启动。
-- **Windows 绿色便携版** `ScreenBridge-0.2.13-Windows-x64.exe` 内置 .NET 10、Sunshine 和虚拟显示驱动，也用于应用内签名更新。
-- **Win64 接收端预览** `ScreenBridge-Receiver-0.2.13-Windows-x64-Preview.exe` 内置 Moonlight Qt 6.2.0，可直接启动配对。单屏播放处于预览阶段，两台实体 Windows 电脑之间的视频上屏仍待验收。
-- **Debian 13 接收端** `wyse-3040-receiver_0.2.13-1_amd64.deb` 内置独立逐屏串流所需的修补版 Moonlight，搭配 Debian 的 `i965-va-driver-shaders` 使用；并支持 Wyse 端 AirPlay 与安卓/小米 DLNA 多屏空闲优先投屏。
+- **Windows 安装向导（推荐）** `ScreenBridge-0.2.14-Setup-x64.exe` 内置 Sunshine 采集组件和签名版 MttVDD 虚拟显示驱动，支持自选安装目录、快捷方式和可选的登录启动。
+- **Windows 绿色便携版** `ScreenBridge-0.2.14-Windows-x64.exe` 内置 .NET 10、Sunshine 和虚拟显示驱动，也用于应用内签名更新。
+- **Win64 接收端预览** `ScreenBridge-Receiver-0.2.14-Windows-x64-Preview.exe` 内置 Moonlight Qt 6.2.0，可直接启动配对。单屏播放处于预览阶段，两台实体 Windows 电脑之间的视频上屏仍待验收。
+- **Debian 13 接收端** `wyse-3040-receiver_0.2.14-1_amd64.deb` 内置独立逐屏串流所需的修补版 Moonlight，搭配 Debian 的 `i965-va-driver-shaders` 使用；并支持 Wyse 端 AirPlay 与安卓/小米 DLNA 多屏空闲优先投屏。
 - **发布文件校验** `SHA256SUMS.txt` 列出文件哈希，`SHA256SUMS.txt.sig` 是清单的 Ed25519 分离签名。
-- **Android 接收端** `ScreenBridge-Receiver-0.2.13-Android-arm64.apk` 适用于 Android 9+ ARM64，支持局域网六位码配对、单屏 H.264 播放预览和横竖屏锁定。从调试签名的早期预览升级时需重新安装并配对。 [Android 接收端说明](receiver/android/README.md)
+- **Android 接收端** `ScreenBridge-Receiver-0.2.14-Android-arm64.apk` 适用于 Android 9+ ARM64，支持局域网六位码配对、单屏 H.264 播放预览和横竖屏锁定。从调试签名的早期预览升级时需重新安装并配对。 [Android 接收端说明](receiver/android/README.md)
 
 已有离线一体包时，使用一体包准备 Windows 串流环境，并在 Debian 安装随包提供的完整 `.deb`。 [接收端安装说明](receiver/README.md)
 
@@ -66,7 +66,7 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ```bash
 sudo apt update
-sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.13-1_amd64.deb
+sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.14-1_amd64.deb
 ```
 
 使用自行构建且未打包播放器的版本时，以运行接收端的普通用户执行 `wyse-receiver fetch` 下载并校验官方 Moonlight，供单屏联调。手里已有官方 AppImage 时可用 `wyse-receiver fetch --from-file ./Moonlight-6.2.0-x86_64.AppImage`。
@@ -111,7 +111,7 @@ startx /usr/bin/wyse-receiver-session -- :0
 ### 使用统一脚本（Windows 推荐）
 ```powershell
 .\scripts\Build-ScreenBridge.ps1 -Target Verify
-.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.13
+.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.14
 ```
 候选包按时间戳输出到 `work/builds/`，验收后再移入 `outputs/`。
 

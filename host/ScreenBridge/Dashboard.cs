@@ -57,17 +57,18 @@ sealed partial class MainWindow
         Font=_baseFont;
 
         var frame=new TableLayoutPanel { Dock=DockStyle.Fill, RowCount=1, ColumnCount=2, Margin=Padding.Empty };
-        frame.ColumnStyles.Add(new(SizeType.Absolute,210));
+        frame.ColumnStyles.Add(new(SizeType.Absolute,200));
         frame.ColumnStyles.Add(new(SizeType.Percent,100));
         frame.RowStyles.Add(new(SizeType.Percent,100));
         frame.GrowStyle=TableLayoutPanelGrowStyle.FixedSize;
         Controls.Add(frame);
 
-        var side=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(14,21,14,14), RowCount=5, ColumnCount=1, Margin=Padding.Empty };
-        side.RowStyles.Add(new(SizeType.Absolute,63));
-        side.RowStyles.Add(new(SizeType.Absolute,40));
+        var side=new TableLayoutPanel { Dock=DockStyle.Fill, Padding=new Padding(14,18,14,14), RowCount=6, ColumnCount=1, Margin=Padding.Empty };
+        side.RowStyles.Add(new(SizeType.Absolute,60));
+        side.RowStyles.Add(new(SizeType.Absolute,42));
+        side.RowStyles.Add(new(SizeType.Absolute,42));
+        side.RowStyles.Add(new(SizeType.Absolute,38));
         side.RowStyles.Add(new(SizeType.Percent,100));
-        side.RowStyles.Add(new(SizeType.Absolute,46));
         side.RowStyles.Add(new(SizeType.Absolute,46));
         side.ColumnStyles.Add(new(SizeType.Percent,100));
         frame.Controls.Add(side,0,0);
@@ -82,11 +83,30 @@ sealed partial class MainWindow
         brandText.Controls.Add(subtitle);
         brand.Controls.Add(brandText);
         side.Controls.Add(brand,0,0);
-        var receiverNavHeader=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=2, RowCount=1, Margin=new Padding(0,0,0,7) };
+
+        var allDisplays=new RoundedButton { Name="OpenAllDisplays", Dock=DockStyle.Fill, Margin=new Padding(0,0,0,6), TextAlign=ContentAlignment.MiddleLeft };
+        _openAllDisplaysButton=allDisplays;
+        Bind(allDisplays,"全部显示器","All displays");
+        allDisplays.Click+=(_,_)=>{
+            _receiverFilter=null;
+            SwitchView(DashboardView.Receiver);
+            UpdateOutputList();
+        };
+        _actionButtons.Add(allDisplays);
+        side.Controls.Add(allDisplays,0,1);
+
+        var displayLayout=new RoundedButton { Name="OpenDisplayLayout", Dock=DockStyle.Fill, Margin=new Padding(0,0,0,6), TextAlign=ContentAlignment.MiddleLeft };
+        _openDisplayLayoutButton=displayLayout;
+        Bind(displayLayout,"显示布局","Display layout");
+        displayLayout.Click+=(_,_)=>SwitchView(DashboardView.DisplayLayout);
+        _actionButtons.Add(displayLayout);
+        side.Controls.Add(displayLayout,0,2);
+
+        var receiverNavHeader=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=2, RowCount=1, Margin=new Padding(0,6,0,5) };
         receiverNavHeader.ColumnStyles.Add(new(SizeType.Percent,100));
         receiverNavHeader.ColumnStyles.Add(new(SizeType.Absolute,34));
         receiverNavHeader.RowStyles.Add(new(SizeType.Percent,100));
-        var receiverNavTitle=SectionTitle("接收端","Receivers");
+        var receiverNavTitle=SectionTitle("已添加接收端","Receivers");
         receiverNavTitle.Anchor=AnchorStyles.Left;
         receiverNavTitle.Margin=new Padding(0);
         receiverNavHeader.Controls.Add(receiverNavTitle,0,0);
@@ -96,27 +116,21 @@ sealed partial class MainWindow
         add.Dock=DockStyle.Fill;
         add.Margin=Padding.Empty;
         receiverNavHeader.Controls.Add(add,1,0);
-        side.Controls.Add(receiverNavHeader,0,1);
-        side.Controls.Add(_receiverNavigation,0,2);
+        side.Controls.Add(receiverNavHeader,0,3);
+        side.Controls.Add(_receiverNavigation,0,4);
         _receiverNavigation.HorizontalScroll.Maximum=0;
         _receiverNavigation.HorizontalScroll.Enabled=false;
         _receiverNavigation.HorizontalScroll.Visible=false;
         _receiverNavigation.HandleCreated+=(_,_)=>WindowChrome.ApplyDarkScrollbars(_receiverNavigation);
         _receiverNavigation.SizeChanged+=(_,_)=>SizeReceiverButtons();
         _receiverNavigation.Layout+=(_,_)=>SizeReceiverButtons();
-        var displayLayout=new RoundedButton { Name="OpenDisplayLayout", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
-        _openDisplayLayoutButton=displayLayout;
-        Bind(displayLayout,"显示布局","Display layout");
-        displayLayout.Click+=(_,_)=>SwitchView(DashboardView.DisplayLayout);
-        _actionButtons.Add(displayLayout);
-        side.Controls.Add(displayLayout,0,3);
 
         var settings=new RoundedButton { Name="OpenSettings", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
         _openSettingsButton=settings;
         Bind(settings,"设置","Settings");
         settings.Click+=(_,_)=>OpenSettings();
         _actionButtons.Add(settings);
-        side.Controls.Add(settings,0,4);
+        side.Controls.Add(settings,0,5);
         _translate.Add(()=>{
             var label=UiLanguage.Text("添加接收端","Add receiver");
             add.AccessibleName=label;
@@ -145,15 +159,27 @@ sealed partial class MainWindow
         header.Controls.Add(_receiverSummary,0,2);
         var headerActions=Stack(FlowDirection.LeftToRight);
         headerActions.Anchor=AnchorStyles.Right;
-        WireAction(_refreshAction,"刷新","Refresh",RefreshBox);
+        Bind(_showAllDisplaysButton,"查看全部","Show all");
+        _showAllDisplaysButton.Margin=new Padding(0,0,8,0);
+        _showAllDisplaysButton.Click+=(_,_)=>{
+            _receiverFilter=null;
+            UpdateOutputList();
+        };
+        _actionButtons.Add(_showAllDisplaysButton);
+        WireAction(_refreshAction,"刷新全部","Refresh all",()=>_receiverFilter is { } addr ? RefreshSingleReceiverAsync(addr,CancellationToken.None) : RefreshAllReceiversAsync(CancellationToken.None));
         _refreshAction.AutoSize=true;
         _refreshAction.Margin=new Padding(0,0,8,0);
+        WireAction(_headerAddReceiverButton,"+ 添加设备","+ Add receiver",ShowAddReceiver);
+        _headerAddReceiverButton.Margin=Padding.Empty;
         Bind(_removeReceiverAction,"移除","Remove");
         _removeReceiverAction.AutoSize=true;
         _removeReceiverAction.Margin=Padding.Empty;
-        _removeReceiverAction.Click+=async (_,_)=>{ if(_client is { } c) await PromptRemoveReceiver(c.Address.ToString()); };
+        _removeReceiverAction.Click+=async (_,_)=>{
+            var target=_receiverFilter??_client?.Address.ToString();
+            if(target is not null) await PromptRemoveReceiver(target);
+        };
         _actionButtons.Add(_removeReceiverAction);
-        headerActions.Controls.AddRange([_refreshAction,_removeReceiverAction]);
+        headerActions.Controls.AddRange([_showAllDisplaysButton,_refreshAction,_headerAddReceiverButton,_removeReceiverAction]);
         header.Controls.Add(headerActions,1,0);
         header.SetRowSpan(headerActions,3);
         void UpdateHeaderSummaryWidth()=>_receiverSummary.MaximumSize=new Size(Math.Max(1,header.ClientSize.Width-header.Padding.Horizontal-headerActions.Width-headerActions.Margin.Horizontal-header.LogicalToDeviceUnits(12)),0);
@@ -180,7 +206,7 @@ sealed partial class MainWindow
 
         var columns=new TableLayoutPanel { Dock=DockStyle.Top, AutoSize=true, ColumnCount=2, Margin=Padding.Empty };
         columns.ColumnStyles.Add(new(SizeType.Percent,100));
-        columns.ColumnStyles.Add(new(SizeType.Absolute,265));
+        columns.ColumnStyles.Add(new(SizeType.Absolute,278));
         content.Controls.Add(columns);
         _translate.Add(()=>emptyHint.MaximumSize=new Size(Math.Max(ScaleWidth(180),emptyState.ClientSize.Width-emptyState.Padding.Horizontal),0));
         emptyState.SizeChanged+=(_,_)=>emptyHint.MaximumSize=new Size(Math.Max(ScaleWidth(180),emptyState.ClientSize.Width-emptyState.Padding.Horizontal),0);
@@ -189,7 +215,18 @@ sealed partial class MainWindow
         var displays=new RoundedCard { AutoSize=true, Dock=DockStyle.Top, ColumnCount=1, Padding=new Padding(14,13,14,13), Margin=new Padding(0,0,15,0) };
         displays.ColumnStyles.Add(new(SizeType.Percent,100));
         columns.Controls.Add(displays,0,0);
-        displays.Controls.Add(SectionTitle("显示器","Displays"));
+        var displaysHeader=new TableLayoutPanel { AutoSize=true, Dock=DockStyle.Top, ColumnCount=2, Margin=new Padding(0,0,0,6) };
+        displaysHeader.ColumnStyles.Add(new(SizeType.Percent,100));
+        displaysHeader.ColumnStyles.Add(new(SizeType.AutoSize));
+        var displaysTitle=SectionTitle("跨接收端显示器列表","All receiver displays");
+        displaysTitle.Anchor=AnchorStyles.Left;
+        displaysTitle.Margin=new Padding(0,4,8,0);
+        displaysHeader.Controls.Add(displaysTitle,0,0);
+        var batchActions=Stack(FlowDirection.LeftToRight);
+        batchActions.Anchor=AnchorStyles.Right;
+        displaysHeader.Controls.Add(batchActions,1,0);
+        displays.Controls.Add(displaysHeader);
+        BuildUnifiedFilterBar(displays,batchActions);
         displays.Controls.Add(_emptyDisplays);
         displays.Controls.Add(_outputList);
         _outputList.Dock=DockStyle.Top;
@@ -203,38 +240,33 @@ sealed partial class MainWindow
         _outputList.ColumnHeadersBorderStyle=DataGridViewHeaderBorderStyle.Single;
         _outputList.ColumnHeadersHeightChanged+=(_,_)=>_outputList.FitRows();
         _outputList.Columns.Add(new DataGridViewCheckBoxColumn { AutoSizeMode=DataGridViewAutoSizeColumnMode.None, Width=34, MinimumWidth=30 });
-        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=18, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
-        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=30, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
-        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=38, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
-        _outputList.Columns.Add(new DataGridViewButtonColumn { FillWeight=14, MinimumWidth=58, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true, FlatStyle=FlatStyle.Flat, UseColumnTextForButtonValue=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=23, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=17, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=21, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewTextBoxColumn { FillWeight=21, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true });
+        _outputList.Columns.Add(new DataGridViewButtonColumn { FillWeight=18, MinimumWidth=90, SortMode=DataGridViewColumnSortMode.NotSortable, ReadOnly=true, FlatStyle=FlatStyle.Flat, UseColumnTextForButtonValue=false });
         _translate.Add(()=>{
-            string[] titles=["",UiLanguage.Text("显示器","Display"),UiLanguage.Text("实际输出","Current output"),UiLanguage.Text("状态","Status"),""];
+            string[] titles=["",UiLanguage.Text("接收端","Receiver"),UiLanguage.Text("显示器","Display"),UiLanguage.Text("实际输出","Current output"),UiLanguage.Text("状态","Status"),""];
             for(var i=0;i<titles.Length;i++)_outputList.Columns[i].HeaderText=titles[i];
-            ((DataGridViewButtonColumn)_outputList.Columns[4]).Text=UiLanguage.Text("详情","Details");
         });
         _outputList.CurrentCellDirtyStateChanged+=(_,_)=>{ if(_outputList.IsCurrentCellDirty)_outputList.CommitEdit(DataGridViewDataErrorContexts.Commit); };
         _outputList.CellValueChanged+=(_,args)=>{
-            if(_renderingOutputs||args.RowIndex<0||args.ColumnIndex!=0||_client is null)return;
-            var key=_client.Fingerprint;
-            ReceiverPreferences saved;
-            try { saved=_preferences.Read(_client); }
-            catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException)
-            {
-                _actionStatus.Text=UiLanguage.Text("无法读取默认方案。原配置已保留。","Could not read the default plan. The original file is retained.");
-                return;
-            }
-            var draft=ReadCheckedDisplays(_drafts.TryGetValue(key,out var previous)?saved with {Selected=previous}:saved);
-            if(saved.Selected is not null&&draft.ToHashSet().SetEquals(saved.Selected))_drafts.Remove(key);
-            else _drafts[key]=draft;
-            UpdateOutputList();
+            if(_renderingOutputs||args.RowIndex<0||args.ColumnIndex!=0)return;
+            OnUnifiedGridCheckboxChanged(args.RowIndex);
         };
-        _outputList.CellContentClick+=(_,args)=>{
-            if(args.RowIndex>=0&&args.ColumnIndex==4&&_outputList.Rows[args.RowIndex].Tag is OutputSelection choice)
-                ToggleDisplayDetails(choice);
+        _outputList.CellContentClick+=async (_,args)=>{
+            if(args.RowIndex>=0&&args.ColumnIndex==5)
+                await HandleUnifiedRowAction(_outputList.Rows[args.RowIndex].Tag);
         };
-        _outputList.DetailsRequested+=ToggleDisplayDetails;
+        _outputList.DetailsRequested+=async tag=>await HandleUnifiedRowAction(tag);
         displays.Controls.Add(_displayDetails);
-        displays.SizeChanged+=(_,_)=>_displayDetails.MaximumSize=new Size(Math.Max(1,displays.ClientSize.Width-displays.Padding.Horizontal-_displayDetails.Margin.Horizontal),0);
+        Bind(_unifiedTableHint,"提示：点击左侧任意接收端可快速筛选该设备；勾选离线设备会保留在默认方案中，连接时自动跳过。","Tip: Click any receiver in the sidebar to filter it. Checked offline displays stay in your plan and are skipped on connect.");
+        displays.Controls.Add(_unifiedTableHint);
+        displays.SizeChanged+=(_,_)=>{
+            var w=Math.Max(1,displays.ClientSize.Width-displays.Padding.Horizontal);
+            _displayDetails.MaximumSize=new Size(Math.Max(1,w-_displayDetails.Margin.Horizontal),0);
+            _unifiedTableHint.MaximumSize=new Size(w,0);
+        };
         displays.Controls.Add(_legacyProfileLabel=new Label { AutoSize=true });
         Bind(_legacyProfileLabel,"串流档位","Streaming profile");
         _profiles.Dock=DockStyle.Top;
@@ -247,7 +279,7 @@ sealed partial class MainWindow
         var planHeader=new TableLayoutPanel { AutoSize=true, Dock=DockStyle.Top, ColumnCount=2, Margin=Padding.Empty };
         planHeader.ColumnStyles.Add(new(SizeType.Percent,100));
         planHeader.ColumnStyles.Add(new(SizeType.AutoSize));
-        planHeader.Controls.Add(SectionTitle("默认方案","Default plan"),0,0);
+        planHeader.Controls.Add(SectionTitle("统一连接方案","Connection plan"),0,0);
         _planState.Anchor=AnchorStyles.Right;
         _planState.Margin=new Padding(0,0,0,6);
         planHeader.Controls.Add(_planState,1,0);
@@ -259,17 +291,24 @@ sealed partial class MainWindow
             var label=planLabels[index];
             plan.Controls.Add(label,0,index+1);
         }
-        Bind(_signIn,"登录 Windows 后自动连接","Connect at Windows sign-in");
+        Bind(_signIn,"登录 Windows 后自动连接已选","Connect selected at sign-in");
         Bind(_followPower,"跟随 Windows 熄屏和唤醒","Follow Windows display power");
-        _signIn.CheckedChanged+=(_,_)=>{if(!_renderingOutputs){ChangePreferences(p=>p with {ResumeAtSignIn=_signIn.Checked},updateStartup:true);UpdateDashboard();}};
-        _followPower.CheckedChanged+=(_,_)=>{if(!_renderingOutputs)ChangePreferences(p=>p with {FollowWindows=_followPower.Checked});};
-        var planActions=new Control[]{_signIn,_followPower,_primaryAction,_savePlan,_disconnectAction};
+        _signIn.CheckedChanged+=(_,_)=>{if(!_renderingOutputs)ApplyUnifiedPreferenceToggle(p=>p with {ResumeAtSignIn=_signIn.Checked},updateStartup:true);};
+        _followPower.CheckedChanged+=(_,_)=>{if(!_renderingOutputs)ApplyUnifiedPreferenceToggle(p=>p with {FollowWindows=_followPower.Checked},updateStartup:false);};
+        _planLayoutDivider=new Panel { Dock=DockStyle.Top, Height=1, Margin=new Padding(0,10,0,4) };
+        Bind(_jumpToLayoutButton,"排列已连屏幕布局  →","Arrange display layout  →");
+        _jumpToLayoutButton.Click+=(_,_)=>SwitchView(DashboardView.DisplayLayout);
+        _actionButtons.Add(_jumpToLayoutButton);
+        var planActions=new Control[]{_signIn,_followPower,_primaryAction,_savePlan,_disconnectAction,_planLayoutDivider,_jumpToLayoutButton};
         for(var index=0;index<planActions.Length;index++)
         {
             var control=planActions[index];
             control.Dock=DockStyle.Top;
-            control.Margin=new Padding(0,6,0,0);
-            control.MinimumSize=new Size(0,control is Button?38:37);
+            if(control!=_planLayoutDivider)
+            {
+                control.Margin=new Padding(0,6,0,0);
+                control.MinimumSize=new Size(0,control is Button?38:37);
+            }
             plan.Controls.Add(control,0,index+4);
         }
         plan.SizeChanged+=(_,_)=>{
@@ -280,8 +319,8 @@ sealed partial class MainWindow
             if(_connectCancellation is { } run){run.Cancel();UpdateDashboard();return;}
             await Act(DashboardConnect,userAction:true);
         };
-        WireAction(_savePlan,"保存为默认","Save as default",()=>{SaveDraft();return Task.CompletedTask;});
-        WireAction(_disconnectAction,"断开","Disconnect",Pause);
+        WireAction(_savePlan,"仅保存为默认方案","Save as default",()=>{SaveAllDrafts();return Task.CompletedTask;});
+        WireAction(_disconnectAction,"全部断开","Disconnect all",DisconnectAllAsync);
 
         _status.AutoSize=true;
         content.Controls.Add(_actionStatus);
@@ -292,6 +331,26 @@ sealed partial class MainWindow
             _status.MaximumSize=new Size(maxW,0);
         };
         BuildSettings();
+        void ApplyDashboardDpiMetrics()
+        {
+            frame.ColumnStyles[0].Width=ScaleWidth(200);
+            side.RowStyles[0].Height=ScaleWidth(60);
+            side.RowStyles[1].Height=ScaleWidth(42);
+            side.RowStyles[2].Height=ScaleWidth(42);
+            side.RowStyles[3].Height=ScaleWidth(38);
+            side.RowStyles[5].Height=ScaleWidth(46);
+            if(columns.ColumnStyles.Count>1)columns.ColumnStyles[1].Width=ScaleWidth(278);
+            var chipMinH=ScaleWidth(28);
+            var chipPad=new Padding(ScaleWidth(9),ScaleWidth(3),ScaleWidth(9),ScaleWidth(3));
+            foreach(var chip in new Control[]{_filterAllChip,_filterConnectedChip,_filterAvailableChip,_filterAttentionChip,_selectAvailableButton,_clearSelectionButton})
+            {
+                chip.Padding=chipPad;
+                chip.MinimumSize=new Size(0,chipMinH);
+            }
+            foreach(var control in planActions)
+                if(control!=_planLayoutDivider)
+                    control.MinimumSize=new Size(0,ScaleWidth(control is Button?38:34));
+        }
         void ResponsiveLayout()
         {
             var narrow=scroll.ClientSize.Width<ScaleWidth(820);
@@ -310,6 +369,7 @@ sealed partial class MainWindow
             WindowChrome.Apply(this);
             WindowChrome.ApplyDarkScrollbars(scroll);
             WindowChrome.ApplyDarkScrollbars(_receiverNavigation);
+            ApplyDashboardDpiMetrics();
             SizeReceiverButtons();
             ResponsiveLayout();
             WindowChrome.ClampToWorkingArea(this,this,new Size(1120,640),new Size(760,500),clampLocation:false);
@@ -317,6 +377,7 @@ sealed partial class MainWindow
         ResizeEnd+=(_,_)=>WindowChrome.ClampToWorkingArea(this,this,new Size(1120,640),new Size(760,500));
         Shown+=(_,_)=>{
             WindowChrome.ClampToWorkingArea(this,this,new Size(1120,640),new Size(760,500));
+            ApplyDashboardDpiMetrics();
             ResponsiveLayout();
             SizeReceiverButtons();
         };
@@ -336,14 +397,19 @@ sealed partial class MainWindow
             brandText.BackColor=brand.BackColor=side.BackColor;
             _outputList.ColumnHeadersDefaultCellStyle.BackColor=ScreenBridgeTheme.Panel;
             _outputList.ColumnHeadersDefaultCellStyle.ForeColor=ScreenBridgeTheme.Muted;
-            _outputList.Columns[2].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
+            _outputList.Columns[1].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
+            _outputList.Columns[3].DefaultCellStyle.WrapMode=DataGridViewTriState.True;
             _receiverNavigation.BackColor=side.BackColor;
             foreach(var control in new Control[]{_signIn,_followPower,_planState,_planSummary,_planHint,_receiverTitle,_receiverSummary,planHeader,planHeader.GetControlFromPosition(0,0)!})
                 control.BackColor=Color.Transparent;
             _planScreens.ForeColor=ScreenBridgeTheme.TagInk;
+            _planLayoutDivider.BackColor=ScreenBridgeTheme.SubtleDivider;
+            _jumpToLayoutButton.Selected=true;
             brandText.Controls[0].BackColor=brandText.Controls[1].BackColor=side.BackColor;
-            displays.GetControlFromPosition(0,0)!.BackColor=Color.Transparent;
+            displaysHeader.BackColor=displaysTitle.BackColor=batchActions.BackColor=Color.Transparent;
             _emptyDisplays.BackColor=Color.Transparent;
+            _unifiedTableHint.BackColor=Color.Transparent;
+            _unifiedTableHint.ForeColor=ScreenBridgeTheme.Muted;
             _displayDetails.ForeColor=ScreenBridgeTheme.Muted;
         }
         AutoScaleDimensions=new SizeF(96f,96f);
@@ -351,6 +417,7 @@ sealed partial class MainWindow
         ResumeLayout(false);
         PerformLayout();
         _outputList.ApplyDpiMetrics();
+        ApplyDashboardDpiMetrics();
         ResponsiveLayout();
     }
 
@@ -436,6 +503,7 @@ sealed partial class MainWindow
         _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
         _advanced.ColumnStyles.Add(new(SizeType.Percent,100));
         BuildAdvanced();
+        _advanced.Controls.Add(BuildReceiverTouchAccess());
 
         var updatesPage=new TableLayoutPanel { Name="UpdateSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
         updatesPage.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -835,18 +903,35 @@ sealed partial class MainWindow
                     ScreenBridgeTheme.Apply(menu);
                     var selectItem=new ToolStripMenuItem();
                     selectItem.Click+=async (_,_)=>{if(!_userBusy)await Act(()=>OpenReceiver(targetAddress),userAction:true);};
+                    var showAllItem=new ToolStripMenuItem();
+                    showAllItem.Click+=(_,_)=>{
+                        if(!_userBusy)
+                        {
+                            _receiverFilter=null;
+                            SwitchView(DashboardView.Receiver);
+                            UpdateOutputList();
+                        }
+                    };
+                    var disconnectItem=new ToolStripMenuItem();
+                    disconnectItem.Click+=async (_,_)=>{if(!_userBusy&&_connectCancellation is null)await Act(()=>DisconnectSingleReceiverAndRefreshAsync(targetAddress),userAction:true);};
                     var repairItem=new ToolStripMenuItem();
                     repairItem.Click+=async (_,_)=>{if(!_userBusy&&_connectCancellation is null)await Act(()=>ShowAddReceiver(targetAddress),userAction:true);};
                     var removeItem=new ToolStripMenuItem { Tag="Danger" };
                     removeItem.Click+=async (_,_)=>await PromptRemoveReceiver(targetAddress);
                     menu.Items.Add(selectItem);
+                    menu.Items.Add(showAllItem);
+                    menu.Items.Add(disconnectItem);
                     menu.Items.Add(repairItem);
                     menu.Items.Add(new ToolStripSeparator());
                     menu.Items.Add(removeItem);
                     menu.Opening+=(_,_)=>{
                         var busy=_userBusy||_connectCancellation is not null;
-                        selectItem.Text=UiLanguage.Text("切换到此接收端","Open receiver");
-                        selectItem.Enabled=!busy&&targetAddress!=_client?.Address.ToString();
+                        selectItem.Text=UiLanguage.Text("筛选此接收端","Filter to this receiver");
+                        selectItem.Enabled=!busy&&_receiverFilter!=targetAddress;
+                        showAllItem.Text=UiLanguage.Text("查看全部显示器","Show all displays");
+                        showAllItem.Enabled=!busy&&_receiverFilter is not null;
+                        disconnectItem.Text=UiLanguage.Text("断开此设备","Disconnect this receiver");
+                        disconnectItem.Enabled=!busy&&(_outputControllers.GetValueOrDefault(targetAddress)?.Requested==true||_resumePending.Contains(targetAddress)||(_desiredConnection&&_client?.Address.ToString()==targetAddress));
                         repairItem.Text=UiLanguage.Text("重新配对…","Re-pair…");
                         repairItem.Enabled=!busy;
                         removeItem.Text=UiLanguage.Text("删除接收端…","Remove receiver…");
@@ -857,20 +942,27 @@ sealed partial class MainWindow
                     _receiverNavigation.Controls.Add(button);
                     _receiverButtons.Add(address,button);
                 }
-                var selected=_activeView==DashboardView.Receiver&&address==_client?.Address.ToString();
-                var active=_outputControllers[address].Requested;
+                var selected=_activeView==DashboardView.Receiver&&_receiverFilter==address;
+                var ctrl=_outputControllers[address];
+                var active=ctrl.Requested||(_desiredConnection&&_client?.Address.ToString()==address);
+                var platform=PlatformTagFor(address);
+                var inv=_inventories.GetValueOrDefault(address);
+                var dispCount=inv?.Displays?.Count(d=>d.Modes is {Length:>0})??0;
+                var runningCount=ctrl.ActiveOutputs().Count;
                 var status=_repairReasons.ContainsKey(address)?UiLanguage.Text("需重新配对","Re-pair needed"):
                     _offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
-                    _inventories.GetValueOrDefault(address)?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
-                    active?UiLanguage.Text("扩展桌面","Extending"):_inventories.ContainsKey(address)?UiLanguage.Text("在线","Online"):
+                    inv?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
+                    active?(dispCount>0?UiLanguage.Text($"扩展中 {Math.Max(1,runningCount)}/{dispCount}",$"Extending {Math.Max(1,runningCount)}/{dispCount}"):UiLanguage.Text("扩展桌面","Extending")):
+                    inv is not null?(dispCount>0?UiLanguage.Text($"在线 {dispCount}/{dispCount}",$"Online {dispCount}/{dispCount}"):UiLanguage.Text("在线","Online")):
                     UiLanguage.Text("已配对","Paired");
-                button.Text=$"{address}\n{status}";
-                button.AccessibleName=$"{address}, {status}";
+                button.Text=$"{address}\n{platform} · {status}";
+                button.AccessibleName=$"{address}, {platform}, {status}";
                 button.Enabled=!_userBusy;
                 button.Selected=selected;
             }
         }
         finally { _receiverNavigation.ResumeLayout(); }
+        if(_openAllDisplaysButton is not null)_openAllDisplaysButton.Selected=_activeView==DashboardView.Receiver&&_receiverFilter is null;
         if(_openDisplayLayoutButton is not null)_openDisplayLayoutButton.Selected=_activeView==DashboardView.DisplayLayout;
         SizeReceiverButtons();
     }
@@ -878,12 +970,17 @@ sealed partial class MainWindow
     async Task OpenReceiver(string address)
     {
         SwitchView(DashboardView.Receiver);
-        if(address!=_client?.Address.ToString())
+        if(_receiverFilter==address)
         {
-            if(_desiredConnection)await Pause();
-            SelectReceiver(address);
+            _receiverFilter=null;
+            UpdateOutputList();
+            return;
         }
-        await RefreshBox();
+        _receiverFilter=address;
+        if(address!=_client?.Address.ToString())
+            SelectReceiver(address);
+        UpdateOutputList();
+        await RefreshSingleReceiverAsync(address,CancellationToken.None);
     }
 
     static string PlaybackExplanation(BoxStatus? status)
@@ -917,119 +1014,210 @@ sealed partial class MainWindow
         return string.Join(" ",reasons);
     }
 
-    void UpdateDashboard()
+    void UpdateDashboard(List<UnifiedDisplayRow>? precomputedAllRows=null,Dictionary<string,ReceiverPreferences>? prefCache=null)
     {
+        if(_receiverFilter is not null&&!_pairedReceivers.ContainsKey(_receiverFilter))
+            _receiverFilter=null;
+        prefCache??=SnapshotPreferences();
         var client=_client;
         var address=client?.Address.ToString();
         _receiverEmptyState.Visible=_pairedReceivers.Count==0;
         _displayWorkspace.Visible=_pairedReceivers.Count>0;
         UpdateSettingsReceiver(address);
-        var repairReason=address is not null?_repairReasons.GetValueOrDefault(address):null;
-        var needsRepair=repairReason is not null;
-        var offline=!needsRepair&&address is not null&&_offlineReceivers.Contains(address);
-        var receiverInUse=!offline&&!needsRepair&&_box?.Usage=="busy";
-        var count=_box?.Displays?.Count(output=>output.Modes is {Length:>0})??0;
-        _receiverTitle.Text=address??UiLanguage.Text("局域网扩展屏","LAN displays");
-        _receiverStatus.Visible=address is not null&&(_box is not null||offline||needsRepair);
-        _receiverStatus.Text=needsRepair?UiLanguage.Text("需重新配对","Re-pair needed"):
-            offline?UiLanguage.Text("离线","Offline"):
-            receiverInUse?UiLanguage.Text("使用中","In use"):UiLanguage.Text("在线","Online");
-        if(!SystemInformation.HighContrast)
+
+        var allRows=precomputedAllRows??CollectUnifiedRows(addressFilter:null,prefCache);
+        var totalDisplays=allRows.Count(r=>r.Display is not null);
+        var onlineReceivers=_pairedReceivers.Keys.Count(a=>!_offlineReceivers.Contains(a)&&!_repairReasons.ContainsKey(a)&&_inventories.ContainsKey(a));
+        var availableDisplays=allRows.Count(r=>r.Online&&!r.NeedsRepair&&!r.Busy&&!r.PlaybackBlocked&&r.Display is not null);
+
+        if(_openAllDisplaysButton is not null)
         {
-            _receiverStatus.ForeColor=needsRepair?ScreenBridgeTheme.Warning:offline?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
-            _receiverStatus.FillColor=needsRepair?ScreenBridgeTheme.DangerSurface:offline?ScreenBridgeTheme.NeutralFill:ScreenBridgeTheme.LiveFill;
+            var badgeCount=totalDisplays>0?totalDisplays:allRows.Count;
+            _openAllDisplaysButton.Text=badgeCount>0
+                ? UiLanguage.Text($"全部显示器 ({badgeCount})",$"All displays ({badgeCount})")
+                : UiLanguage.Text("全部显示器","All displays");
         }
-        _receiverSummary.Text=address is null?UiLanguage.Text("从左侧添加接收端。","Add a receiver from the sidebar."):
-            repairReason=="IDENTITY_CHANGED"?UiLanguage.Text("检测到此 IP 的接收端已重装或身份已变化，请重新输入 6 位配对码。","The receiver at this IP appears reinstalled or its identity changed. Enter its new 6-digit pairing code."):
-            needsRepair?UiLanguage.Text("接收端已清除本机配对授权，请重新输入 6 位配对码。","This computer's pairing was revoked on the receiver. Enter its new 6-digit pairing code."):
-            offline?UiLanguage.Text("显示上次读取的屏幕信息","Showing last known displays"):
-            receiverInUse?UiLanguage.Text("另一台电脑正在使用此接收端。","Another computer is using this receiver."):
-            ReceiverPlaybackBlocked?PlaybackExplanation(_box):
-            _box is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
-            UiLanguage.Text($"已接入 {count} 块显示器",$"Displays attached: {count}");
-        _refreshAction.Visible=client is not null;
-        _removeReceiverAction.Visible=client is not null;
-        _removeReceiverAction.Enabled=client is not null&&!_userBusy&&_connectCancellation is null;
-        _emptyDisplays.Text=client is null?UiLanguage.Text("配对后可以勾选要扩展的显示器。","Pair a receiver to select displays."):
-            needsRepair?UiLanguage.Text("重新配对后将自动读取此接收端的显示器。","Displays will load automatically after re-pairing."):
-            offline?UiLanguage.Text("没有已读取的显示器信息。","No previous display information is available."):
-            _box is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
-            UiLanguage.Text("当前没有可用的显示器。","No displays are available.");
+
+        if(IsAllDisplaysMode)
+        {
+            _receiverTitle.Text=_pairedReceivers.Count==0
+                ? UiLanguage.Text("局域网扩展屏","LAN displays")
+                : UiLanguage.Text("全部显示器","All displays");
+            _receiverStatus.Visible=_pairedReceivers.Count>0;
+            _receiverStatus.Text=UiLanguage.Text(
+                $"{_pairedReceivers.Count} 台接收端 · {onlineReceivers} 台在线 · {availableDisplays} 块可用屏",
+                $"{_pairedReceivers.Count} receivers · {onlineReceivers} online · {availableDisplays} available");
+            if(!SystemInformation.HighContrast)
+            {
+                _receiverStatus.ForeColor=onlineReceivers>0?ScreenBridgeTheme.LiveInk:ScreenBridgeTheme.Muted;
+                _receiverStatus.FillColor=onlineReceivers>0?ScreenBridgeTheme.LiveFill:ScreenBridgeTheme.NeutralFill;
+            }
+            _receiverSummary.Text=_pairedReceivers.Count==0
+                ? UiLanguage.Text("从左侧添加接收端。","Add a receiver from the sidebar.")
+                : UiLanguage.Text("所有已配对接收端的显示器集中平铺展示，可直接跨设备多选后一键并发连接。","Displays from all paired receivers are listed together for one-click cross-receiver connection.");
+            _showAllDisplaysButton.Visible=false;
+            _refreshAction.Visible=_pairedReceivers.Count>0;
+            _refreshAction.Text=UiLanguage.Text("刷新全部","Refresh all");
+            _headerAddReceiverButton.Visible=_pairedReceivers.Count>0;
+            _removeReceiverAction.Visible=false;
+        }
+        else
+        {
+            var focusAddr=_receiverFilter!;
+            var focusStatus=_inventories.GetValueOrDefault(focusAddr);
+            var repairReason=_repairReasons.GetValueOrDefault(focusAddr);
+            var needsRepair=repairReason is not null;
+            var offline=!needsRepair&&_offlineReceivers.Contains(focusAddr);
+            var receiverInUse=!offline&&!needsRepair&&focusStatus?.Usage=="busy";
+            var blocked=!offline&&!needsRepair&&focusStatus?.PlaybackSupported==false;
+            var count=focusStatus?.Displays?.Count(output=>output.Modes is {Length:>0})??0;
+            _receiverTitle.Text=focusAddr;
+            _receiverStatus.Visible=focusStatus is not null||offline||needsRepair;
+            _receiverStatus.Text=needsRepair?UiLanguage.Text("需重新配对","Re-pair needed"):
+                offline?UiLanguage.Text("离线","Offline"):
+                receiverInUse?UiLanguage.Text("使用中","In use"):
+                $"{PlatformTagFor(focusAddr)} · {UiLanguage.Text("在线","Online")}";
+            if(!SystemInformation.HighContrast)
+            {
+                _receiverStatus.ForeColor=needsRepair?ScreenBridgeTheme.Warning:offline?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
+                _receiverStatus.FillColor=needsRepair?ScreenBridgeTheme.DangerSurface:offline?ScreenBridgeTheme.NeutralFill:ScreenBridgeTheme.LiveFill;
+            }
+            _receiverSummary.Text=repairReason=="IDENTITY_CHANGED"?UiLanguage.Text("检测到此 IP 的接收端已重装或身份已变化，请重新输入 6 位配对码。","The receiver at this IP appears reinstalled or its identity changed. Enter its new 6-digit pairing code."):
+                needsRepair?UiLanguage.Text("接收端已清除本机配对授权，请重新输入 6 位配对码。","This computer's pairing was revoked on the receiver. Enter its new 6-digit pairing code."):
+                offline?UiLanguage.Text("显示上次读取的屏幕信息","Showing last known displays"):
+                receiverInUse?UiLanguage.Text("另一台电脑正在使用此接收端。","Another computer is using this receiver."):
+                blocked?PlaybackExplanation(focusStatus):
+                focusStatus is null?UiLanguage.Text("正在读取显示器…","Reading displays…"):
+                UiLanguage.Text($"已接入 {count} 块显示器",$"Displays attached: {count}");
+            _showAllDisplaysButton.Visible=true;
+            _refreshAction.Visible=true;
+            _refreshAction.Text=UiLanguage.Text("刷新","Refresh");
+            _headerAddReceiverButton.Visible=false;
+            _removeReceiverAction.Visible=true;
+            _removeReceiverAction.Enabled=!_userBusy&&_connectCancellation is null;
+        }
+
+        _emptyDisplays.Text=_pairedReceivers.Count==0
+            ? UiLanguage.Text("配对后可以勾选要扩展的显示器。","Pair a receiver to select displays.")
+            : UiLanguage.Text("当前筛选条件下没有可显示的屏幕。","No displays match the current filter.");
         _emptyDisplays.Visible=!_outputList.Visible;
         UpdateReceiverPicker();
         UpdateDisplayDetails();
-        var saved=client is null?new ReceiverPreferences():_preferences.Read(client);
-        var draft=client is null?null:_drafts.GetValueOrDefault(client.Fingerprint);
-        var plan=draft??saved.Selected;
-        var active=_multi.Requested||_desiredConnection&&_desiredLayout==SelectedLayout;
-        var autoWaiting=address is not null&&_resumePending.Contains(address);
-        var applying=_multi.Requested&&plan is not null&&!_multi.HasSelection(plan);
-        var run=_connectCancellation;
-        var outputMode=client is not null&&SelectedLayout=="extend"&&_outputCapability;
-        var available=outputMode&&_box is { } box?(saved with { Selected=plan??[] }).Eligible(box).Length:0;
-        var adjust=applying||draft is not null&&active;
-        var retry=active&&_multi.Errors.Count>0;
-        _primaryDisconnect=!needsRepair&&active&&!adjust&&!retry;
-        _planState.Text=!outputMode?"":draft is not null?UiLanguage.Text("有未保存更改","Unsaved changes"):
-            saved.Selected is not null?UiLanguage.Text("已保存","Saved"):UiLanguage.Text("未保存","Not saved");
-        if(!SystemInformation.HighContrast)_planState.ForeColor=draft is null?ScreenBridgeTheme.Muted:ScreenBridgeTheme.Warning;
-        _planSummary.Text=outputMode?UiLanguage.Text($"已选 {plan?.Length??0} 块显示器",$"Selected displays: {plan?.Length??0}"):"";
-        var displays=_box?.Displays??[];
-        var chosen=(plan??[]).Select(selection=>{
-            var output=selection.Resolve(displays);
-            if(output is null)return $"{selection.Connector} · {UiLanguage.Text("未接入","Unavailable")}";
-            return output.Number>0?UiLanguage.Text($"显示器 {output.Number} · {output.Connector}",$"Display {output.Number} · {output.Connector}"):output.Connector;
-        });
-        _planScreens.Text=string.Join("   ",chosen);
-        _planScreens.Visible=outputMode&&_planScreens.Text.Length>0;
-        _planHint.Text=outputMode&&plan is {Length:>0}&&available<plan.Length?UiLanguage.Text("保留暂时未接入的显示器。","Unavailable displays are kept in the plan."):
-            outputMode&&saved.ResumeAtSignIn&&!saved.ResumeRequested?UiLanguage.Text("手动连接一次后启用登录自动连接。","Connect once to enable sign-in reconnection."):"";
-        _planHint.Visible=_planHint.Text.Length>0;
-        _planSummary.Visible=_planState.Visible=outputMode;
-        _savePlan.Visible=outputMode&&draft is not null&&run is null;
-        _savePlan.Enabled=!_userBusy;
-        _disconnectAction.Visible=autoWaiting||active&&(adjust||retry||run is not null);
-        _disconnectAction.Enabled=!_userBusy;
-        _primaryAction.Text=run is not null?(run.IsCancellationRequested?UiLanguage.Text("正在取消…","Cancelling…"):UiLanguage.Text("取消连接","Cancel connection")):
-            needsRepair?UiLanguage.Text("重新配对","Re-pair"):
-            receiverInUse?UiLanguage.Text("接收端使用中","Receiver in use"):
-            ReceiverPlaybackBlocked&&!active?Text("暂不可播放", "Playback unavailable"):
-            adjust?(draft is not null?UiLanguage.Text("保存并应用","Save and apply"):UiLanguage.Text("应用方案","Apply plan")):
-            draft is not null&&available>0?UiLanguage.Text("保存并连接","Save and connect"):
-            retry?UiLanguage.Text("重试失败显示器","Retry failed displays"):
-            active?UiLanguage.Text("断开","Disconnect"):
-            available>0?UiLanguage.Text($"连接 {available} 块显示器",available==1?"Connect 1 display":$"Connect {available} displays"):
-            UiLanguage.Text("连接","Connect");
-        _primaryAction.Enabled=run is not null?!run.IsCancellationRequested:
-            !_userBusy&&client is not null&&(needsRepair||!receiverInUse&&(_primaryDisconnect||!ReceiverPlaybackBlocked&&!offline&&_box is not null&&(!outputMode||available>0||active&&plan is [])));
-        _outputList.ReadOnly=run is not null||ReceiverPlaybackBlocked||needsRepair;
-        _signIn.Enabled=_followPower.Enabled=client is not null&&!_userBusy;
-        UpdateLayoutActionStates();
-    }
 
-    ReceiverPreferences SaveDraft()
-    {
-        var client=Client;
-        var preferences=_preferences.Read(client);
-        if(!_drafts.TryGetValue(client.Fingerprint,out var selected))return preferences;
-        preferences=preferences with {Selected=selected};
-        _preferences.Save(client,preferences);
-        _drafts.Remove(client.Fingerprint);
-        SetStatus(()=>UiLanguage.Text("已保存默认方案。","Default plan saved."));
-        UpdateDashboard();
-        return preferences;
+        var run=_connectCancellation;
+        var legacySingle=IsSingleLegacyOrMirrorMode();
+        var anyDraft=_drafts.Count>0;
+        var anyActive=AnyReceiverActive();
+        var anyWaiting=AnyReceiverAutoWaiting();
+        var anyError=AnyReceiverHasErrors();
+
+        // Aggregate checked displays across ALL paired receivers.
+        var totalChecked=0;
+        var onlineChecked=0;
+        var offlineChecked=0;
+        var onlineTargetReceivers=0;
+        var summaryLines=new List<string>();
+        var anyResumePendingManual=false;
+
+        foreach(var addr in _pairedReceivers.Keys.Order(StringComparer.Ordinal))
+        {
+            var c=_pairedReceivers[addr];
+            var pref=SafeReadPreferences(c,prefCache);
+            var sel=_drafts.GetValueOrDefault(c.Fingerprint)??pref.Selected??[];
+            if(sel.Length==0)continue;
+            if(pref.ResumeAtSignIn&&!pref.ResumeRequested)anyResumePendingManual=true;
+            var status=_inventories.GetValueOrDefault(addr);
+            var info=_receiverInfo.GetValueOrDefault(addr);
+            var ctrl=_outputControllers[addr];
+            var isRepair=_repairReasons.ContainsKey(addr);
+            var isOffline=isRepair||_offlineReceivers.Contains(addr)||status is null;
+            var isBlocked=!isOffline&&(status!.Usage=="busy"||status.PlaybackSupported==false||info?.OutputStreaming==false);
+
+            if(isOffline||isBlocked)
+            {
+                totalChecked+=sel.Length;
+                offlineChecked+=sel.Length;
+                var names=string.Join(", ",sel.Select(s=>s.Connector));
+                var note=isRepair?UiLanguage.Text("需重配对","re-pair"):isOffline?UiLanguage.Text("离线跳过","offline"):UiLanguage.Text("不可连","unavailable");
+                summaryLines.Add($"{addr} · {names} ({note})");
+            }
+            else
+            {
+                var eligible=(pref with {Selected=sel}).Eligible(status!);
+                totalChecked+=sel.Length;
+                onlineChecked+=eligible.Length;
+                if(eligible.Length>0)onlineTargetReceivers++;
+                var names=string.Join(", ",eligible.Length>0?eligible.Select(d=>d.Connector):sel.Select(s=>s.Connector));
+                var tag=ctrl.Requested&&ctrl.HasSelection(sel)&&ctrl.Errors.Count==0
+                    ? UiLanguage.Text("已连接","connected")
+                    : UiLanguage.Text("待应用","pending");
+                summaryLines.Add($"{addr} · {names} ({tag})");
+            }
+        }
+
+        var needsApply=!legacySingle&&(anyDraft||AnyReceiverNeedsSelectionApply(prefCache));
+        var focusNeedsRepair=_receiverFilter is { } fa&&_repairReasons.ContainsKey(fa);
+        _primaryDisconnect=!focusNeedsRepair&&!legacySingle&&anyActive&&!needsApply&&!anyError;
+        if(legacySingle)
+            _primaryDisconnect=!focusNeedsRepair&&(_desiredConnection&&_desiredLayout==SelectedLayout);
+
+        _planState.Text=legacySingle?"":
+            anyDraft?UiLanguage.Text("有未保存更改","Unsaved changes"):
+            totalChecked>0?UiLanguage.Text("已保存","Saved"):UiLanguage.Text("未选择","None selected");
+        if(!SystemInformation.HighContrast)_planState.ForeColor=anyDraft?ScreenBridgeTheme.Warning:ScreenBridgeTheme.Muted;
+
+        _planSummary.Text=legacySingle?"":
+            UiLanguage.Text($"已选 {totalChecked} 块显示器 · {onlineChecked} 块在线可连",$"Selected {totalChecked} · {onlineChecked} online");
+        _planScreens.Text=string.Join("\n",summaryLines);
+        _planScreens.Visible=!legacySingle&&summaryLines.Count>0;
+
+        _planHint.Text=legacySingle?"":
+            onlineTargetReceivers>0?UiLanguage.Text($"涉及 {onlineTargetReceivers} 台在线接收端 · 将统一分配 {onlineChecked} 块虚拟屏",$"{onlineTargetReceivers} online receiver(s) · {onlineChecked} virtual display(s)"):
+            offlineChecked>0?UiLanguage.Text("当前所选接收端离线，上线后自动保留。","Selected receivers are offline; saved selections are kept."):
+            anyResumePendingManual?UiLanguage.Text("手动连接一次后启用登录自动连接。","Connect once to enable sign-in reconnection."):"";
+        _planHint.Visible=_planHint.Text.Length>0;
+        _planSummary.Visible=_planState.Visible=!legacySingle;
+        _savePlan.Visible=!legacySingle&&anyDraft&&run is null;
+        _savePlan.Enabled=!_userBusy;
+
+        var activeDisplayCount=_outputControllers.Values.Sum(c=>c.ActiveOutputs().Count)+(_desiredConnection?1:0);
+        _disconnectAction.Text=activeDisplayCount>0
+            ? UiLanguage.Text($"全部断开 ({activeDisplayCount} 块活动中)",$"Disconnect all ({activeDisplayCount} active)")
+            : UiLanguage.Text("全部断开","Disconnect all");
+        _disconnectAction.Visible=anyWaiting||(anyActive&&(needsApply||anyError||run is not null));
+        _disconnectAction.Enabled=!_userBusy;
+
+        var errorCount=_unifiedConnectErrors.Count+_outputControllers.Values.Sum(c=>c.Requested?c.Errors.Count:0);
+        _primaryAction.Text=run is not null?(run.IsCancellationRequested?UiLanguage.Text("正在取消…","Cancelling…"):UiLanguage.Text("取消连接","Cancel connection")):
+            focusNeedsRepair?UiLanguage.Text("重新配对","Re-pair"):
+            legacySingle?(_primaryDisconnect?UiLanguage.Text("断开","Disconnect"):UiLanguage.Text("连接","Connect")):
+            needsApply?(onlineChecked>0?UiLanguage.Text($"保存并应用 ({onlineChecked} 块在线)",$"Save and apply ({onlineChecked} online)"):UiLanguage.Text("保存并应用","Save and apply")):
+            anyError&&anyActive?UiLanguage.Text($"重试失败显示器 ({errorCount})",$"Retry failed ({errorCount})"):
+            _primaryDisconnect?UiLanguage.Text("全部断开","Disconnect all"):
+            onlineChecked>0?UiLanguage.Text($"连接已选 ({onlineChecked} 块)",onlineChecked==1?"Connect 1 display":$"Connect {onlineChecked} displays"):
+            UiLanguage.Text("连接","Connect");
+
+        _primaryAction.Enabled=run is not null?!run.IsCancellationRequested:
+            !_userBusy&&_pairedReceivers.Count>0&&(focusNeedsRepair||legacySingle||_primaryDisconnect||onlineChecked>0||(anyActive&&needsApply));
+        _outputList.ReadOnly=run is not null;
+        _signIn.Enabled=_followPower.Enabled=_pairedReceivers.Count>0&&!_userBusy;
+        _jumpToLayoutButton.Enabled=!_userBusy;
+        _selectAvailableButton.Enabled=!_userBusy&&run is null&&availableDisplays>0;
+        _clearSelectionButton.Enabled=!_userBusy&&run is null&&totalChecked>0;
+        UpdateLayoutActionStates();
     }
 
     async Task DashboardConnect()
     {
-        if(_client is { } current&&_repairReasons.ContainsKey(current.Address.ToString()))
+        if(_receiverFilter is { } focusAddr&&_repairReasons.ContainsKey(focusAddr))
         {
-            await ShowAddReceiver(current.Address.ToString());
+            await ShowAddReceiver(focusAddr);
             return;
         }
         if(_primaryDisconnect)
         {
-            await Pause();
+            if(IsSingleLegacyOrMirrorMode())await Pause();
+            else await DisconnectAllAsync();
             return;
         }
         await RunConnect(useDraft:true);
@@ -1043,7 +1231,8 @@ sealed partial class MainWindow
         try
         {
             UpdateDashboard();
-            await Connect(run.Token,useDraft);
+            if(useDraft) await ApplyUnifiedPlanAsync(run.Token);
+            else await ApplyUnifiedPlanAsync(run.Token);
         }
         catch(OperationCanceledException) when(run.IsCancellationRequested)
         {
@@ -1058,22 +1247,27 @@ sealed partial class MainWindow
 
     void UpdateDisplayDetails()
     {
-        var current=_expandedDisplay?.Resolve(_box?.Displays??[]);
+        var targetAddr=_expandedRowAddress??_receiverFilter??_client?.Address.ToString();
+        var targetStatus=targetAddr is not null?_inventories.GetValueOrDefault(targetAddr):_box;
+        var targetCtrl=targetAddr is not null&&_outputControllers.TryGetValue(targetAddr,out var c)?c:_multi;
+        var current=_expandedDisplay?.Resolve(targetStatus?.Displays??[]);
         if(current is not null)_lastExpandedDisplay=current;
         var display=_expandedDisplay is null?null:current??_lastExpandedDisplay;
-        var detailsVisible=display is not null&&_client is not null&&(ReceiverPlaybackBlocked||SelectedLayout=="extend"&&_outputCapability);
+        var detailsVisible=display is not null&&targetAddr is not null&&_pairedReceivers.ContainsKey(targetAddr);
         _displayDetails.Visible=detailsVisible;
         if(!detailsVisible||display is null)return;
-        var output=current is null?null:_box?.Outputs?.FirstOrDefault(item=>item.Connector==display.Connector);
+        var output=current is null?null:targetStatus?.Outputs?.FirstOrDefault(item=>item.Connector==display.Connector);
         var native=display.Native??display.Preferred;
         string Describe(Mode? mode)=>mode is {Width:>0,Height:>0}?$"{mode.Width} × {mode.Height} · {mode.Rate:0.##} Hz":UiLanguage.Text("未读取","Unavailable");
         var profile=output?.StreamProfile;
         var dpi=profile is not null?Profiles.RecommendDpi(display,profile):null;
-        var text=$"{UiLanguage.Text("显示器","Display")} {display.Number} · {display.Connector}\n\n"+
+        var text=$"{targetAddr}  ·  {UiLanguage.Text("显示器","Display")} {display.Number} · {display.Connector}\n\n"+
             $"{UiLanguage.Text("EDID 原生分辨率","EDID native resolution")}    {Describe(native)}\n"+
             $"{UiLanguage.Text("实际输出","Current output")}    {Describe(display.Active?display.Current:null)}\n"+
-            $"{UiLanguage.Text("Windows 虚拟屏","Windows virtual display")}    {Describe(_multi.ReadWindowsMode(display.Connector))}\n"+
+            $"{UiLanguage.Text("Windows 虚拟屏","Windows virtual display")}    {Describe(targetCtrl.ReadWindowsMode(display.Connector))}\n"+
             $"{UiLanguage.Text("串流模式","Stream mode")}    {Describe(profile is null?null:new Mode(profile.Width,profile.Height,profile.Fps))}";
+        if(targetStatus?.PlaybackSupported==false)
+            text+="\n\n"+PlaybackExplanation(targetStatus);
         if(display.Active&&native is not null&&(display.Current.Width!=native.Width||display.Current.Height!=native.Height))
             text+="\n\n"+UiLanguage.Text("接收端正在使用兼容输出尺寸。扩展连接跟随实际输出。","The receiver is using a compatibility mode. Extended streaming follows its current output size.");
         if(dpi is not null)text+="\n\n"+UiLanguage.Text($"推荐 Windows 缩放 {dpi}%。",$"Recommended Windows scaling: {dpi}%.");
@@ -1175,7 +1369,9 @@ sealed partial class MainWindow
         dialog.ResumeLayout(false);
         dialog.PerformLayout();
         if(dialog.ShowDialog(this)!=DialogResult.OK||registered is null)return Task.CompletedTask;
-        return OpenReceiver(registered);
+        SwitchView(DashboardView.Receiver);
+        if(registered!=_client?.Address.ToString())SelectReceiver(registered);
+        return RefreshAllReceiversAsync(CancellationToken.None);
     }
 
     async Task<string> PairReceiver(IPAddress address,string pin,CancellationToken cancellation)
@@ -1315,6 +1511,10 @@ sealed partial class MainWindow
         _unverifiedPlans.Remove(address);
         _resumeRetry.Remove(address);
         _powerSent.Remove(address);
+        _unifiedConnectErrors.Remove(address);
+        _lastReceiverProbe.Remove(address);
+        if(_receiverFilter==address)_receiverFilter=null;
+        if(_expandedRowAddress==address){_expandedRowAddress=null;_expandedDisplay=null;}
         if(_outputControllers.Remove(address,out var controller))controller.Dispose();
         if(_pairedReceivers.Remove(address,out var client))
         {

@@ -23,7 +23,7 @@ public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate
 public sealed record UpdateApplyResponse(bool Ok, string JobId, string Version);
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
-    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null);
+    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
 public sealed record VideoPairing(string VideoPin);
 
@@ -182,6 +182,11 @@ public sealed class BoxClient : IDisposable
     internal Task<Dictionary<string,bool>> CancelStagedReceiverUpdate(CancellationToken cancellation=default)=>
         Send<Dictionary<string,bool>>(HttpMethod.Delete,"/v3/update/stage",cancellation:cancellation);
     internal bool HasLease { get { lock(_leaseLock)return _lease is not null; } }
+
+    internal string? TouchLeaseId { get { lock(_leaseLock)return _lease?.Id; } }
+
+    internal Task<ReceiverTouchBatch> PollTouch(string connector,int videoPort,string leaseId,CancellationToken cancellation) =>
+        Send<ReceiverTouchBatch>(HttpMethod.Post,"/v3/touch/poll",new {connector,video_port=videoPort},cancellation,leaseId,TimeSpan.FromMilliseconds(900));
 
     internal async Task AcquireLease(CancellationToken cancellation)
     {

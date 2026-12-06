@@ -6,42 +6,48 @@
 
 ### 本版变更与验证范围
 
-- **新增 Windows 控制端统一「显示布局」页面与断线重连排布自恢复。**
-  - **底层防乱序加固**：优先按历史 `outputs-<deviceId>.json` 绑定重激活原 `MTT1337` 虚拟显示路径，保留既有活动路径模式且移除 `SDC_SAVE_TO_DATABASE`；通过 `ApplyModesAndPositions` 原子合批提交分辨率与坐标（失败自动回滚），并在 `Win + L` 锁屏期间延后布局写入、解锁后自动补做恢复。
-  - **统一交互式布局画布**：侧栏新增「显示布局」入口，仅统一呈现本机物理屏（固定不可拖动锚点）与当前所有接收端中已勾选且已连接的扩展屏；支持拖动实时边缘吸附对齐、单连通无振荡紧缩、新扩展屏默认放最右侧（保证 ≥64 px 公共边）、多方案保存/切换/重命名/删除、从当前 Windows 显式同步、重置默认及混合 DPI 精准「识别屏幕」编号浮窗。
-- **修复新装 Windows 系统打开 Win64 接收端（及发送端）报「系统警告：Unknown Hard Error」的问题。**
-  - 为 `.NET 10` 单文件发布的 `ScreenBridge.Receiver` 与 `ScreenBridge` 显式关闭 Intel CET 影子堆栈标记（`<CetCompat>false</CetCompat>`），消除在 Windows 10 旧版本或未兼容 CET 的系统/安全驱动环境中启动阶段触发 CoreCLR 原生 FailFast 导致 `Unknown Hard Error` 的根因。
-  - 为 Win64 接收端补充 Windows 10/11 兼容性清单（`app.manifest`）及全局异常捕获与启动崩溃日志（`%LOCALAPPDATA%\ScreenBridge Receiver Preview\crash.log`）。
+- **Windows 控制端全新「全部显示器」跨接收端平铺视图与统一连接。**
+  - **跨接收端平铺多选**：主窗口默认进入侧栏顶部「全部显示器」，6 列集中展示所有已配对接收端的显示器（勾选、接收端 IP/平台、屏号/接口、实际输出、状态、详情/刷新/重新配对），支持「全选可用 / 清空勾选」与状态筛选芯片（全部 / 已连接 / 在线可用 / 异常/离线）。
+  - **侧栏原地筛选与统一方案同步**：点击侧栏任意接收端原地筛选该设备（顶栏提供查看全部 / 刷新 / 移除），再点恢复全部；右侧「统一连接方案」集中汇总跨设备勾选与虚拟屏总数，「登录自动连接已选」与「跟随 Windows 熄屏和唤醒」统一同步所有已选接收端，一键连接统一预分配虚拟屏与精确分辨率并按单台故障隔离连接，底部提供「排列已连屏幕布局 →」快捷入口。
+- **精细调优「显示布局」默认窗口与窄窗口排版。**
+  - 新增自适应换行工具栏 `WrappingFlowPanel`、放宽方案下拉框、窄窗口底部操作区响应式折行及 Per-Monitor DPI 动态重算，消除 `1120 × 640` 默认窗口下的顶部空白与错位问题。
+- **修复 Win64 接收端高 DPI 缩放下 6 位配对码底部被裁切的问题。**
+  - 等待页切换为 `AutoScaleMode.None` 并以像素级自适应自绘控件 `PairingCodeView`（`GraphicsUnit.Pixel` + 实测防溢出缩放）渲染 6 位配对码，解决 125%–200% 缩放下随机码下半部被遮挡导致的误读与配对失败。
+- **新增 Windows / Android 接收端版本更新提示与原生触控回传预览。**
+  - 两端接收代理后台自动核验 GitHub 最新正式版的 Ed25519 签名清单，并在等待页提供一键下载（SHA-256 校验）入口；Windows 发送端「设置 → 设备与诊断」新增「允许当前接收端触控」授权开关，经已配对 TLS 通道接收 Android / Win64 归一化多点触控并原生注入目标虚拟扩展屏；Win64 默认无边框全屏并在检测到画面解码后自动切换至播放窗口。
 - **验证范围。**
-  - 已通过全量 Go 单元测试、Windows 控制端单元测试（含拓扑引擎紧缩/吸附/EDID 匹配/方案存储与 UI 视图切换测试）、`agy` CLI 独立代码审查，以及发布产物 PE 头 `EX_DLLCHARACTERISTICS = 0x0 (CET_COMPAT = False)` 校验；真机新装 Windows 10/11 接收端上屏与多屏长期断连重连稳定性按惯例在升级后实测确认。
+  - 已通过全量 Go 单元测试（含接收端更新清单校验与触控回传测试）、Windows 控制端全量单元测试（含统一视图、布局页默认/窄窗口防重叠、语言切换）、Win64 接收端编译，以及 `agy` CLI 独立交叉代码审查；真机跨设备多屏连接、Android / Win64 触控上屏与高 DPI 等待页表现按惯例在升级后实测确认。
 
 ### 下载
 
 - **Windows 发送端安装版（推荐）** `ScreenBridge-@VERSION@-Setup-x64.exe`：内置 `{app}\deps\`（Sunshine + 签名版 MttVDD 虚拟显示驱动），首次安装自动部署驱动、采集服务与局域网防火墙，支持自定义路径、快捷方式与开机自启。
 - **Windows 绿色发送端** `ScreenBridge-@VERSION@-Windows-x64.exe`：单文件离线一体包，内置 .NET 运行时、Sunshine 与虚拟显示驱动（亦用于应用内一键自更新）。
-- **Win64 绿色接收端预览** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，关闭 `.NET 10` CET 影子堆栈标记以兼容新装 Windows 10/11，支持最高 3840 × 2160 偶数分辨率与 24–75 Hz（含 Windows 59 Hz）单活动主屏预览播放。
-- **Android ARM64 接收端** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`：适用于 Android 9 及以上版本，内置 Moonlight Android v12.2，支持横竖屏锁定。
+- **Win64 绿色接收端预览** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，修复高 DPI 6 位配对码裁切并新增等待页版本更新下载、无边框全屏切换与触控回传预览，关闭 `.NET 10` CET 影子堆栈标记以兼容新装 Windows 10/11。
+- **Android ARM64 接收端** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`：适用于 Android 9 及以上版本，内置 Moonlight Android v12.2，支持横竖屏锁定、应用内签名版本更新下载与原生多点触控回传。
 - **Debian 13 amd64 接收端** `@DEBIAN_ASSET@`：包含接收服务、等待页、更新组件、独立逐屏串流所用的修补版 Moonlight，以及 AirPlay / 安卓 DLNA 多屏空闲优先投屏支持。
 
 ## English
 
 ### Changes and verification scope
 
-- **Unified Windows host "Display layout" page & automatic display topology restoration on reconnect.**
-  - **Low-level Win32 anti-scramble hardening**: Prioritizes reactivating previously bound `MTT1337` virtual monitor paths, preserves active path modes while omitting `SDC_SAVE_TO_DATABASE`, commits resolutions and coordinates atomically via `ApplyModesAndPositions` with snapshot rollback on failure, and defers layout writes during `Win + L` lock screens until unlock.
-  - **Interactive layout canvas & profile management**: Adds a dedicated "Display layout" sidebar page showing only local physical displays (fixed anchors) and currently checked, connected extended displays across all paired receivers. Supports scale-aware edge snapping, deterministic gap/overlap compaction, default right-side placement for new displays (≥64 px shared edge), named profiles (save as / rename / delete / switch), explicit "Sync from Windows", reset to default, and mixed-DPI-accurate Identify overlays.
-- **Fixed "System Warning: Unknown Hard Error" on clean Windows systems when launching the Win64 receiver (and sender).**
-  - Disabled `.NET 10` Intel CET Shadow Stack opt-in (`<CetCompat>false</CetCompat>`) on both `ScreenBridge.Receiver` and `ScreenBridge` single-file executables, preventing pre-`Main` CoreCLR native FailFast crashes on older Windows 10 builds or environments with CET-incompatible system/security DLLs.
-  - Added a Windows 10/11 compatibility manifest (`app.manifest`) plus global exception handling and startup crash logging (`%LOCALAPPDATA%\ScreenBridge Receiver Preview\crash.log`) to the Win64 receiver.
+- **Unified Windows host "All displays" flat multi-receiver view & batch connection.**
+  - **Cross-receiver flat selection**: Opens directly into "All displays" in the sidebar, showing displays from every paired receiver in one 6-column table (checkbox, receiver IP/platform, display/connector, current output, status, and Details/Refresh/Re-pair actions), with "Select available / Clear selection" and status filter chips (All / Connected / Available / Issues).
+  - **In-place sidebar filtering & unified plan sync**: Clicking any receiver in the sidebar filters the table in place (with Show all / Refresh / Remove header actions); the right-hand "Connection plan" summarizes all selected displays across receivers, syncs sign-in auto-connect and Windows display-power toggles uniformly across all selected receivers, pre-allocates virtual displays and exact modes in a single pass with per-receiver fault isolation, and links directly to "Arrange display layout →".
+- **Fine-tuned "Display layout" responsive layout for default and narrow windows.**
+  - Added `WrappingFlowPanel` for accurate wrapped toolbar measurement, widened the profile dropdown, stacked footer actions below 640 px, and dynamically rescaled dashboard metrics on Per-Monitor DPI changes, fixing overlap and blank-space clipping at `1120 × 640` and `760 × 500`.
+- **Fixed Win64 receiver 6-digit pairing code clipping on High-DPI displays.**
+  - Switched the standby window to `AutoScaleMode.None` and replaced the GDI `Label` with an owner-drawn GDI+ `PairingCodeView` (`GraphicsUnit.Pixel` with auto-fit measurement), preventing bottom rows of the 6-digit PIN from being clipped at 125%–200% Windows scaling.
+- **Added Windows & Android receiver release update prompts and native touch return preview.**
+  - Both receiver agents periodically verify signed GitHub releases via Ed25519 and offer on-demand SHA-256-verified downloads from the standby screen. Windows host Settings -> Device and diagnostics adds an explicit per-receiver touch authorization switch that injects normalized multi-touch from Android and Win64 receivers into the verified virtual display over the paired TLS channel. Win64 now connects in borderless fullscreen by default and reveals the playback window once decoding starts.
 - **Verification scope.**
-  - Verified with full Go unit tests, Windows host & layout topology/store/UI unit tests, independent `agy` CLI code reviews, and PE header inspection confirming `EX_DLLCHARACTERISTICS = 0x0 (CET_COMPAT = False)`. Real-device fresh Windows 10/11 playback and multi-display reconnect soak tests follow post-upgrade.
+  - Verified with full Go unit tests (including signed release verification and touch return tests), full Windows host unit tests (unified view, DisplayLayoutPage default/narrow non-overlap checks, localization), Win64 receiver release build, and independent `agy` CLI code reviews. Live multi-receiver streaming, Android/Win64 touch return, and High-DPI standby rendering follow post-upgrade.
 
 ### Downloads
 
 - **Windows sender installer (recommended)** `ScreenBridge-@VERSION@-Setup-x64.exe`: Bundles `{app}\deps\` (Sunshine + signed MttVDD virtual display driver), automatically prepares the driver, capture service, and LAN firewall on first install, and supports custom install directory, shortcuts, and sign-in autostart.
 - **Portable Windows sender** `ScreenBridge-@VERSION@-Windows-x64.exe`: Self-contained all-in-one executable bundling .NET runtime, Sunshine, and virtual display driver (also used by in-app self-update).
-- **Portable Win64 receiver preview** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 with `.NET 10` CET opt-out for clean Windows 10/11 compatibility, supporting single active primary monitor preview playback up to 3840 × 2160 (even dimensions, 24–75 Hz including Windows 59 Hz).
-- **Android ARM64 receiver** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`: Requires Android 9 or later, includes Moonlight Android v12.2, and supports landscape/portrait lock.
+- **Portable Win64 receiver preview** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 with High-DPI 6-digit PIN rendering fix, in-app signed update download, borderless fullscreen playback reveal, touch return preview, and `.NET 10` CET opt-out for clean Windows 10/11 compatibility.
+- **Android ARM64 receiver** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`: Requires Android 9 or later, includes Moonlight Android v12.2, and supports landscape/portrait lock, verified in-app APK update downloads, and native multi-touch return.
 - **Debian 13 amd64 receiver** `@DEBIAN_ASSET@`: Includes the receiver service, standby screen, updater, patched Moonlight player for independent per-display streaming, and AirPlay / Android DLNA idle-first casting support.
 
 ## 校验与上游源码 · Verification and upstream source

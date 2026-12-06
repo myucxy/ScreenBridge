@@ -1,0 +1,228 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"time"
+
+	"wyse-receiver/internal/controlcore"
+)
+
+const touchGrantLifetime = 2 * time.Second
+const touchFrameLifetime = 350 * time.Millisecond
+const maxTouchContacts = 10
+
+type touchContact struct {
+	ID int `json:"id"`
+	X  int `json:"x"`
+	Y  int `json:"y"`
+}
+
+type touchFrame struct {
+	Epoch string `json:"epoch"`
+	touchSnapshot
+}
+
+type touchSnapshot struct {
+	Contacts []touchContact `json:"contacts"`
+	Canceled bool           `json:"canceled,omitempty"`
+}
+
+type touchTarget struct {
+	Epoch     string `json:"epoch"`
+	PlayerPID int    `json:"player_pid,omitempty"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+}
+
+type touchGrant struct {
+	touchTarget
+	session  *outputSession
+	leaseID  string
+	until    time.Time
+	queuedAt time.Time
+	frames   []touchSnapshot
+	changed  chan struct{}
+	polling  bool
+}
+
+func (a *Agent) touchCapable() bool {
+	return a.controlOnly && (a.androidPlayback != nil || a.platformPlayer != "")
+}
+
+func (a *Agent) activeTouchGrantLocked(now time.Time) *touchGrant {
+	g := a.touchGrant
+	if g == nil || !now.Before(g.until) || a.lease.ID != g.leaseID || a.lease.Expired(now) ||
+		!a.hostSleepUntil.IsZero() || a.touchOutputLocked(g.session.request.Connector, g.session.request.VideoPort) != g.session {
+		return nil
+	}
+	return g
+}
+
+func (a *Agent) touchOutputLocked(connector string, port int) *outputSession {
+	s := a.outputs[connector]
+	if !a.touchCapable() || !a.lease.Explicit || s == nil || s.cancel == nil || s.Profile == nil || s.request.VideoPort != port ||
+		s.request.Generation != a.status.Generation || len(a.status.Displays) != 1 || !a.status.Displays[0].Active ||
+		a.status.Displays[0].Connector != connector {
+		return nil
+	}
+	if a.androidPlayback != nil && s.State == "streaming" || s.playerPID != 0 && s.State == "rendering_unverified" {
+		return s
+	}
+	return nil
+}
+
+func (a *Agent) clearTouchLocked() {
+	if a.touchGrant != nil {
+		close(a.touchGrant.changed)
+		a.touchGrant = nil
+	}
+}
+
+func (a *Agent) localTouchLocked(now time.Time) *touchTarget {
+	if g := a.activeTouchGrantLocked(now); g != nil {
+		return &g.touchTarget
+	}
+	a.clearTouchLocked()
+	return nil
+}
+
+func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Connector string `json:"connector"`
+		Port      int    `json:"video_port"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	a.mu.Lock()
+	now := time.Now()
+	owner, _ := a.authenticateLocked(r)
+	if owner == "" {
+		a.mu.Unlock()
+		fail(w, http.StatusUnauthorized, "AUTH_EXPIRED")
+		return
+	}
+	if !a.lease.Explicit || a.lease.Expired(now) || !a.lease.Matches(owner, requestPeer(r), r.Header.Get(leaseHeader), false) {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "SESSION_EXPIRED")
+		return
+	}
+	s := a.touchOutputLocked(in.Connector, in.Port)
+	if s == nil || !a.hostSleepUntil.IsZero() {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
+		return
+	}
+	g := a.activeTouchGrantLocked(now)
+	if g == nil || g.session != s {
+		a.clearTouchLocked()
+		g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)),
+			PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
+			leaseID: a.lease.ID, changed: make(chan struct{})}
+		a.touchGrant = g
+	}
+	if g.polling {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "TOUCH_POLL_BUSY")
+		return
+	}
+	g.polling = true
+	defer func() {
+		a.mu.Lock()
+		g.polling = false
+		a.mu.Unlock()
+	}()
+	g.until = now.Add(touchGrantLifetime)
+	a.publishLocked()
+	changed := g.changed
+	wait := len(g.frames) == 0
+	a.mu.Unlock()
+	if wait {
+		timer := time.NewTimer(250 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-changed:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+	}
+	a.mu.Lock()
+	if r.Context().Err() != nil {
+		a.mu.Unlock()
+		return
+	}
+	if a.activeTouchGrantLocked(time.Now()) != g {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
+		return
+	}
+	if time.Since(g.queuedAt) > touchFrameLifetime && len(g.frames) != 0 {
+		// Loss of continuity ends the gesture. Require a fresh down sequence.
+		a.clearTouchLocked()
+		a.publishLocked()
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
+		return
+	}
+	frames := g.frames
+	g.frames = nil
+	a.mu.Unlock()
+	reply(w, http.StatusOK, struct {
+		Epoch  string          `json:"epoch"`
+		Frames []touchSnapshot `json:"frames"`
+	}{g.Epoch, frames})
+}
+
+func (a *Agent) acceptTouchFrame(frame touchFrame, now time.Time) {
+	if frame.Contacts == nil || len(frame.Contacts) > maxTouchContacts || frame.Canceled && len(frame.Contacts) != 0 {
+		return
+	}
+	var seen uint32
+	for _, contact := range frame.Contacts {
+		if contact.ID < 0 || contact.ID > 31 || contact.X < 0 || contact.X > 65535 || contact.Y < 0 || contact.Y > 65535 || seen&(1<<contact.ID) != 0 {
+			return
+		}
+		seen |= 1 << contact.ID
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	g := a.activeTouchGrantLocked(now)
+	if g == nil || g.Epoch != frame.Epoch {
+		return
+	}
+	if len(g.frames) >= 32 {
+		a.clearTouchLocked()
+		a.publishLocked()
+		return
+	}
+	if len(g.frames) == 0 {
+		g.queuedAt = now
+	}
+	g.frames = append(g.frames, frame.touchSnapshot)
+	close(g.changed)
+	g.changed = make(chan struct{})
+}
+
+func (a *Agent) readLocalCommands(ctx context.Context, source io.Reader) {
+	scanner := bufio.NewScanner(source)
+	scanner.Buffer(make([]byte, 1024), 4096)
+	for scanner.Scan() {
+		var command struct {
+			touchFrame
+			Download string `json:"download_release"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &command) == nil {
+			if command.Download != "" {
+				a.startReceiverDownload(ctx, command.Download)
+			} else {
+				a.acceptTouchFrame(command.touchFrame, time.Now())
+			}
+		}
+	}
+}

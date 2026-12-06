@@ -34,9 +34,9 @@ final class ControlAgent {
     }
 
     record Snapshot(boolean running, boolean online, boolean paired, boolean busy, String code,
-                    List<String> addresses, DisplayMode mode) {
+                    List<String> addresses, DisplayMode mode, String releaseTag, String downloadState, String touchEpoch) {
         static Snapshot starting() {
-            return new Snapshot(true, false, false, false, "", Collections.emptyList(), null);
+            return new Snapshot(true, false, false, false, "", Collections.emptyList(), null, "", "", "");
         }
     }
 
@@ -63,6 +63,7 @@ final class ControlAgent {
                 .redirectOutput(new File(state, "control.log"));
             launch.environment().put("HOME", state.getAbsolutePath());
             launch.environment().put("SCREENBRIDGE_RECEIVER_STATE", state.getAbsolutePath());
+            launch.environment().put("SCREENBRIDGE_RECEIVER_DOWNLOAD_DIR", new File(state, "updates").getAbsolutePath());
             launch.environment().put("WYSE_CONTROL_LISTEN", "0.0.0.0:47995");
             if (PlaybackBackend.BUNDLED) launch.environment().put("SCREENBRIDGE_ANDROID_PLAYBACK", "1");
             process = launch.start();
@@ -115,6 +116,15 @@ final class ControlAgent {
         }
     }
 
+    void localCommand(int request, String frame) {
+        if (request != owner || process == null || !process.isAlive()) return;
+        try {
+            var pipe = process.getOutputStream();
+            pipe.write((frame + "\n").getBytes(StandardCharsets.UTF_8));
+            pipe.flush();
+        } catch (IOException ignored) { /* The agent may exit on disconnect. */ }
+    }
+
     private static void write(AtomicFile file, JSONObject payload) throws IOException {
         FileOutputStream output = file.startWrite();
         try {
@@ -129,7 +139,7 @@ final class ControlAgent {
     Snapshot snapshot(int request) {
         if (request != owner) return Snapshot.starting();
         var addresses = localAddresses();
-        if (process == null || !process.isAlive()) return new Snapshot(false, false, false, false, "", addresses, null);
+        if (process == null || !process.isAlive()) return new Snapshot(false, false, false, false, "", addresses, null, "", "", "");
         try {
             var path = new File(state, "local.json").toPath();
             var status = new JSONObject(new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8));
@@ -139,10 +149,18 @@ final class ControlAgent {
             DisplayMode output = mode != null && mode.optInt("width") > 0 && mode.optInt("height") > 0 && rate > 0
                 ? new DisplayMode(mode.optInt("width"), mode.optInt("height"), rate) : null;
             String code = status.optString("pin", "");
+            var release = status.optJSONObject("receiver_release");
+            String tag = release == null ? "" : release.optString("tag");
+            if (!ReleaseApkProvider.validTag(tag)) tag = "";
+            var download = status.optJSONObject("receiver_download");
+            String downloadState = download != null && download.optString("tag").equals(tag) ? download.optString("state") : "";
+            var target = status.optJSONObject("touch_target");
+            String epoch = target == null ? "" : target.optString("epoch");
+            if (!epoch.matches("[0-9a-f]{32}")) epoch = "";
             return new Snapshot(true, true, status.optBoolean("paired"), "busy".equals(status.optString("usage")),
-                code.matches("[0-9]{6}") ? code : "", addresses, output);
+                code.matches("[0-9]{6}") ? code : "", addresses, output, tag, downloadState, epoch);
         } catch (IOException | JSONException error) {
-            return new Snapshot(true, false, false, false, "", addresses, null);
+            return new Snapshot(true, false, false, false, "", addresses, null, "", "", "");
         }
     }
 

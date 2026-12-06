@@ -4,6 +4,8 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
+using System.Diagnostics;
+using System.Text.RegularExpressions;
 
 namespace ScreenBridge.Receiver;
 
@@ -20,12 +22,18 @@ sealed class StandbyWindow : Form
     readonly bool lan;
     readonly string languagePath;
     bool chinese;
-    readonly System.Windows.Forms.Timer timer = new() { Interval = 500 };
-    readonly Label pin = new() { Name = "PairingCode", BackColor = Color.FromArgb(16, 34, 56), ForeColor = Accent, TextAlign = ContentAlignment.MiddleCenter };
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 200 };
+    readonly System.Windows.Forms.Timer pointerTimer = new() { Interval = 75 };
+    readonly TouchOverlay touchOverlay;
+    readonly PairingCodeView pin = new() { Name = "PairingCode" };
     readonly ComboBox language = new() { Name = "Language", DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(24, 43, 68), ForeColor = Ink };
+    readonly LinkLabel updateLink = new() { AutoEllipsis = true, LinkColor = Accent, ActiveLinkColor = Ink, VisitedLinkColor = Accent, Visible = false, TextAlign = ContentAlignment.MiddleRight };
+    static readonly Regex ReleaseTag = new(@"\Av(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z", RegexOptions.CultureInvariant);
+    string? releaseTag;
+    string? releaseDownloadState;
     readonly string? playerError;
     readonly Dictionary<(string Family, float Size, FontStyle Weight), Font> fonts = [];
-    Font? codeFont;
+    Font? languageFont;
     string[] addresses = [];
     DisplayRow[] outputs = [];
     string lastStatus = "";
@@ -37,11 +45,14 @@ sealed class StandbyWindow : Form
     bool fullscreen;
     bool allowClose;
     bool showingPlayer;
+    int playerPID;
+    int visiblePlayerPID;
     sealed record DisplayRow(int Number, string Port, int Width, int Height, double Refresh);
 
     internal StandbyWindow(ReceiverAgent agent, string root, bool lan, bool windowed, string? playerError)
     {
         this.agent = agent;
+        touchOverlay = new TouchOverlay(agent);
         this.lan = lan;
         this.playerError = playerError;
         languagePath = Path.Combine(root, "language");
@@ -53,6 +64,7 @@ sealed class StandbyWindow : Form
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
         Text = T("屏桥接收端 · 开发预览", "ScreenBridge Receiver · Developer Preview");
+        AutoScaleMode = AutoScaleMode.None;
         BackColor = Background;
         ForeColor = Ink;
         DoubleBuffered = true;
@@ -63,6 +75,7 @@ sealed class StandbyWindow : Form
         MinimumSize = new Size(480, 360);
 
         pin.Text = "—";
+        pin.AccessibleName = T("6 位配对码", "Six-digit pairing code");
         language.Items.AddRange(["简体中文", "English"]);
         language.SelectedIndex = chinese ? 0 : 1;
         language.AccessibleName = T("界面语言", "Language");
@@ -70,28 +83,66 @@ sealed class StandbyWindow : Form
         {
             chinese = language.SelectedIndex == 0;
             Text = T("屏桥接收端 · 开发预览", "ScreenBridge Receiver · Developer Preview");
+            pin.AccessibleName = T("6 位配对码", "Six-digit pairing code");
             language.AccessibleName = T("界面语言", "Language");
+            RefreshReleaseLink();
             try { File.WriteAllText(languagePath, chinese ? "zh" : "en"); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             Invalidate();
         };
-        Controls.AddRange([pin, language]);
+        updateLink.LinkClicked += (_, _) =>
+        {
+            if (releaseTag is null || busy) return;
+            if (releaseDownloadState is "ready" or "conflict")
+            {
+                try { Process.Start(new ProcessStartInfo(agent.DownloadDirectory) { UseShellExecute = true }); }
+                catch (System.ComponentModel.Win32Exception) { }
+                if (releaseDownloadState == "conflict") { releaseDownloadState = "failed"; RefreshReleaseLink(); }
+            }
+            else if (agent.QueueCommand(JsonSerializer.Serialize(new { download_release = releaseTag })))
+            {
+                releaseDownloadState = "downloading";
+                RefreshReleaseLink();
+            }
+        };
+        Controls.AddRange([pin, language, updateLink]);
         if (!windowed) SetFullscreen(true);
         timer.Tick += (_, _) => ReadStatus();
-        Shown += (_, _) => { ReadStatus(); timer.Start(); };
+        pointerTimer.Tick += (_, _) => { UpdatePlaybackVisibility(); touchOverlay.Track(); };
+        Shown += (_, _) => { ReadStatus(); timer.Start(); pointerTimer.Start(); };
         Resize += (_, _) => PlaceControls();
+        DpiChanged += (_, _) => { PlaceControls(); Invalidate(); };
         PlaceControls();
     }
 
     string T(string zh, string en) => chinese ? zh : en;
 
+    void RefreshReleaseLink()
+    {
+        updateLink.Text = releaseDownloadState switch
+        {
+            "downloading" => T($"正在下载 {releaseTag}…", $"Downloading {releaseTag}…"),
+            "ready" => T("已保存到程序目录 · 打开", "Saved next to this app · Open folder"),
+            "conflict" => T("请移走同名文件 · 打开目录", "Move the conflicting file · Open folder"),
+            "failed" => T("下载失败 · 重试", "Download failed · Retry"),
+            _ => T($"{releaseTag} 有更新 · 下载", $"{releaseTag} available · Download")
+        };
+        updateLink.Enabled = releaseDownloadState != "downloading";
+        updateLink.Visible = releaseTag is not null && !busy;
+    }
+
     void ReadStatus()
     {
         if (!agent.Running)
         {
+            touchOverlay.Suspend();
             if (!available && pin.Text == "—" && lastStatus.Length != 0) return;
             lastStatus = "offline";
             available = false;
+            sessionState = null;
+            playerPID = 0;
+            releaseTag = null;
+            RefreshReleaseLink();
             pin.Text = "—";
             RestoreStandby();
             Invalidate();
@@ -120,21 +171,19 @@ sealed class StandbyWindow : Form
             if (lastStatus == content) return;
             using var json = JsonDocument.Parse(content);
             var details = json.RootElement;
+            touchOverlay.SetTarget(details);
             available = true;
             busy = details.TryGetProperty("usage", out var usage) && usage.GetString() == "busy";
+            var tag = details.TryGetProperty("receiver_release", out var release) && release.TryGetProperty("tag", out var valueTag) ? valueTag.GetString() : null;
+            releaseTag = tag is not null && ReleaseTag.IsMatch(tag) ? tag : null;
+            releaseDownloadState = releaseTag is not null && details.TryGetProperty("receiver_download", out var download) &&
+                download.TryGetProperty("tag", out var downloadTag) && downloadTag.GetString() == releaseTag &&
+                download.TryGetProperty("state", out var state) ? state.GetString() : null;
+            RefreshReleaseLink();
             paired = details.TryGetProperty("paired", out var pairing) && pairing.GetBoolean();
             sessionState = details.TryGetProperty("state", out var session) ? session.GetString() : null;
-            var playing = sessionState is "video_pairing" or "starting" or "rendering_unverified" or "streaming";
-            if (playing != showingPlayer)
-            {
-                if (playing)
-                {
-                    showingPlayer = true;
-                    TopMost = false;
-                    Hide();
-                }
-                else RestoreStandby();
-            }
+            playerPID = details.TryGetProperty("player_pid", out var process) && process.TryGetInt32(out var pid) ? pid : 0;
+            UpdatePlaybackVisibility();
             playable = details.TryGetProperty("playback_supported", out var support) && support.GetBoolean();
             pin.Text = details.TryGetProperty("pin", out var value) && value.GetString() is { Length: 6 } code ? code : "—";
             outputs = details.TryGetProperty("displays", out var displays) && displays.ValueKind == JsonValueKind.Array
@@ -158,8 +207,26 @@ sealed class StandbyWindow : Form
     {
         if (!showingPlayer) return;
         showingPlayer = false;
+        visiblePlayerPID = 0;
         TopMost = fullscreen;
         Show();
+        if (fullscreen) TouchOverlay.RaiseCover(Handle);
+    }
+
+    void UpdatePlaybackVisibility()
+    {
+        if (sessionState is not ("rendering_unverified" or "streaming"))
+        {
+            RestoreStandby();
+            return;
+        }
+        if (showingPlayer && visiblePlayerPID == playerPID) return;
+        RestoreStandby();
+        var window = TouchOverlay.FindPlaybackWindow(playerPID);
+        if (window == 0 || !TouchOverlay.RevealPlayback(Handle,window,fullscreen)) return;
+        showingPlayer = true;
+        visiblePlayerPID = playerPID;
+        if (!fullscreen) Hide();
     }
 
     string[] GetAddresses()
@@ -188,16 +255,28 @@ sealed class StandbyWindow : Form
     void PlaceControls()
     {
         var (scale, left, top) = Canvas();
-        pin.SetBounds((int)(left + 795 * scale), (int)(top + 215 * scale), Math.Max(1, (int)(232 * scale)), Math.Max(1, (int)(61 * scale)));
-        var size = Math.Max(9, (int)(46 * scale));
-        if (codeFont?.Size != size)
+        // Fill the full lower inner screen panel (Y=220..304 inside 180..310) so all 6 digits have generous
+        // top/bottom breathing room and never clip at any DPI (100%-250%) or text-scale setting.
+        pin.SetBounds(
+            (int)Math.Round(left + 796 * scale),
+            (int)Math.Round(top + 220 * scale),
+            Math.Max(1, (int)Math.Round(230 * scale)),
+            Math.Max(1, (int)Math.Round(84 * scale)));
+        pin.SetTargetFontPixels(Math.Max(10f, 44f * scale));
+        var langFontPx = Math.Clamp(15f * scale, 11f, 22f);
+        if (languageFont is null || Math.Abs(languageFont.Size - langFontPx) >= 0.5f)
         {
-            var old = codeFont;
-            codeFont = new Font("Consolas", size, FontStyle.Bold, GraphicsUnit.Pixel);
-            pin.Font = codeFont;
+            var old = languageFont;
+            languageFont = new Font("Segoe UI", langFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
+            language.Font = languageFont;
             old?.Dispose();
         }
-        language.SetBounds((int)(left + 890 * scale), (int)(top + 57 * scale), (int)(150 * scale), language.Height);
+        var langWidth = Math.Max(100, (int)Math.Round(150 * scale));
+        var langRight = (int)Math.Round(left + 1040 * scale);
+        language.SetBounds(langRight - langWidth, (int)Math.Round(top + 54 * scale), langWidth, language.Height);
+        updateLink.Font = languageFont;
+        updateLink.SetBounds(langRight - Math.Max(112, (int)Math.Round(224 * scale)),
+            language.Bottom + Math.Max(2, (int)Math.Round(3 * scale)), Math.Max(112, (int)Math.Round(224 * scale)), language.Height);
     }
 
     protected override void OnPaint(PaintEventArgs args)
@@ -249,7 +328,9 @@ sealed class StandbyWindow : Form
         if (primaryDisplay > 0)
             TextAt(T($"显示器 {primaryDisplay}", $"DISPLAY {primaryDisplay}"), 850, 101, 190, 28, 17, Muted, align: StringAlignment.Far);
 
+        bool connecting = !showingPlayer && sessionState is ("video_pairing" or "starting" or "rendering_unverified");
         var title = !agent.Running ? T("接收服务未运行", "Receiver is offline") : !available ? T("正在启动", "Starting up") :
+            connecting ? T("正在连接画面", "Connecting display") :
             busy ? T("接收端使用中", "Receiver in use") : sessionState == "paused" ? T("连接已暂停", "Connection paused") :
             paired ? T("等待 Windows 连接", "Ready to connect") : T("配对接收端", "Pair this receiver");
         var badge = !available ? T("接收服务", "Receiver service") : busy ? T("使用中", "In use") :
@@ -350,9 +431,93 @@ sealed class StandbyWindow : Form
         if (disposing)
         {
             timer.Dispose();
-            codeFont?.Dispose();
+            pointerTimer.Dispose();
+            touchOverlay.Suspend();
+            touchOverlay.Dispose();
+            languageFont?.Dispose();
             foreach (var font in fonts.Values) font.Dispose();
         }
         base.Dispose(disposing);
+    }
+
+    // Owner-drawn DPI-invariant pairing code view (keeps Label accessibility/Name="PairingCode"
+    // while painting via GDI+ GraphicsUnit.Pixel with automatic fit-to-bounds measurement so
+    // High-DPI 125%-250% or Windows Text Size scaling can never clip the bottom of the 6 digits).
+    sealed class PairingCodeView : Label
+    {
+        float targetFontPixels = 44f;
+
+        internal void SetTargetFontPixels(float value)
+        {
+            if (Math.Abs(targetFontPixels - value) < 0.25f) return;
+            targetFontPixels = value;
+            Invalidate();
+        }
+
+        internal PairingCodeView()
+        {
+            SetStyle(
+                ControlStyles.AllPaintingInWmPaint |
+                ControlStyles.UserPaint |
+                ControlStyles.OptimizedDoubleBuffer |
+                ControlStyles.ResizeRedraw,
+                true);
+            DoubleBuffered = true;
+            AutoSize = false;
+            BackColor = Color.FromArgb(16, 34, 56);
+            ForeColor = Accent;
+        }
+
+        protected override void OnTextChanged(EventArgs e)
+        {
+            base.OnTextChanged(e);
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            using (var bg = new SolidBrush(BackColor))
+                g.FillRectangle(bg, ClientRectangle);
+
+            var value = Text;
+            if (string.IsNullOrEmpty(value) || ClientSize.Width <= 4 || ClientSize.Height <= 4)
+                return;
+
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+            var maxW = ClientSize.Width * 0.90f;
+            var maxH = ClientSize.Height * 0.84f;
+            var px = Math.Max(10f, targetFontPixels);
+
+            using var format = new StringFormat(StringFormat.GenericTypographic)
+            {
+                Alignment = StringAlignment.Center,
+                LineAlignment = StringAlignment.Center
+            };
+            format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+
+            // Measure and shrink proportionally if needed so every glyph fits inside bounds with margin.
+            var font = new Font("Consolas", px, FontStyle.Bold, GraphicsUnit.Pixel);
+            try
+            {
+                var measured = g.MeasureString(value, font, PointF.Empty, format);
+                if (measured.Width > 0 && measured.Height > 0)
+                {
+                    var fitScale = Math.Min(1f, Math.Min(maxW / measured.Width, maxH / measured.Height));
+                    if (fitScale < 0.999f)
+                    {
+                        var fittedPx = Math.Max(10f, px * fitScale);
+                        font.Dispose();
+                        font = new Font("Consolas", fittedPx, FontStyle.Bold, GraphicsUnit.Pixel);
+                    }
+                }
+                using var brush = new SolidBrush(ForeColor);
+                g.DrawString(value, font, brush, new RectangleF(0, 0, ClientSize.Width, ClientSize.Height), format);
+            }
+            finally
+            {
+                font.Dispose();
+            }
+        }
     }
 }

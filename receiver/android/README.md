@@ -6,7 +6,9 @@
 
 让 Android 和 Windows 主控电脑接入同一可信局域网，打开 Android 等待页，在 Windows 主控端用等待页上的地址和配对码添加。等待页启动的控制代理使用 TCP `47995`，应用离开前台时关闭。
 
-带 Moonlight 的播放预览使用 Windows 主控端选择该屏并连接。当前支持单屏 H.264，图像宽和高均为偶数，像素总数不超过 1920 × 1080，刷新率为 24–60 Hz。Android 优先选择硬解，在编解码器缺少支持的设备上可以使用系统软件解码测试。声音保留在 Windows 上。触摸和键鼠回传、多屏、超出预览分辨率或刷新率的串流待后续接入。
+带 Moonlight 的播放预览使用 Windows 主控端选择该屏并连接。当前支持单屏 H.264，图像宽和高均为偶数，像素总数不超过 1920 × 1080，刷新率为 24–60 Hz。Android 优先选择硬解，在编解码器缺少支持的设备上可以使用系统软件解码测试。声音保留在 Windows 上。
+
+使用包含触控回传的构建时，连接单块扩展屏后，在 Windows 主控端「设置 → 设备与诊断」点击「允许当前接收端触控」并确认。播放区域支持发送原生多触点，右侧退出手势仍用来操作 Android。每次重新连接需要重新授权。
 
 屏桥控制连接固定接收端 TLS 公钥。Moonlight 播放连接另行固定配对时交换的 Sunshine 证书。若 Sunshine 更换证书，需要重新完成视频配对。
 
@@ -15,6 +17,8 @@
 ## GitHub 正式版
 
 从 `v0.2.12` 起，在 GitHub Release 下载 `ScreenBridge-Receiver-<版本>-Android-arm64.apk`。正式 APK 使用固定的 Android 发行证书签名，后续可以同签名覆盖安装。`preview1` 至 `preview6` 是旧调试签名。由这些版本首次切换到正式版时，先卸载旧包，再安装正式 APK 和重新配对。卸载会清除旧包的配对和方向偏好。
+
+包含自动检查功能的正式 APK 启动后会检查 GitHub 正式版，候选版本的签名清单通过校验后，等待页显示「有更新 · 下载」。点击后在应用内下载，核对 SHA-256、签名、包名和版本，再由系统安装器确认。首次使用应用内更新时，Android 可能要求允许由屏桥安装应用。
 
 正式构建将版本写入 `versionName`，并用 `1,000,000 + 主版本 × 1,000,000 + 次版本 × 1,000 + 修订号` 计算 `versionCode`。使用 `-PscreenBridgeVersion=<版本>` 和对应的 `-PmoonlightSource`，执行 `:app:assembleRelease :app:lintRelease` 即可重建未签名包。公开 APK 的证书 SHA-256 可与仓库中的指纹核对。 [正式下载](https://github.com/myucxy/ScreenBridge/releases/latest) · [发行证书指纹](release-signer.sha256)
 

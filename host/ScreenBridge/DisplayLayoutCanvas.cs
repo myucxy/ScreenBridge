@@ -94,11 +94,14 @@ sealed class DisplayLayoutCanvas : Control
         var worldW = Math.Max(640, maxX - minX);
         var worldH = Math.Max(480, maxY - minY);
 
-        // Generous padding so user has room to drag tiles to left/right/top/bottom of existing monitors.
-        var padX = Math.Max(42, (int)(ClientSize.Width * 0.14));
-        var padY = Math.Max(38, (int)(ClientSize.Height * 0.16));
+        // Generous padding so user has room to drag tiles to left/right/top/bottom of existing monitors,
+        // and reserve bottom breathing room for the empty-state hint when no extended screens are connected.
+        var padX = Math.Max(42, (int)(ClientSize.Width * 0.12));
+        var padTop = Math.Clamp((int)(ClientSize.Height * 0.10), 12, 28);
+        var reserveHint = _tiles.All(t => t.Physical) ? LogicalToDeviceUnits(38) : 0;
+        var padBottom = Math.Max(12, padTop) + reserveHint;
         var availW = Math.Max(80, ClientSize.Width - padX * 2);
-        var availH = Math.Max(80, ClientSize.Height - padY * 2);
+        var availH = Math.Max(24, ClientSize.Height - padTop - padBottom);
 
         _scale = Math.Min((double)availW / worldW, (double)availH / worldH);
         _scale = Math.Clamp(_scale, 0.02, 0.32);
@@ -106,7 +109,7 @@ sealed class DisplayLayoutCanvas : Control
         var drawnW = (float)(worldW * _scale);
         var drawnH = (float)(worldH * _scale);
         _offsetX = (ClientSize.Width - drawnW) / 2f - (float)(minX * _scale);
-        _offsetY = (ClientSize.Height - drawnH) / 2f - (float)(minY * _scale);
+        _offsetY = padTop + (availH - drawnH) / 2f - (float)(minY * _scale);
     }
 
     RectangleF WorldToCanvas(DisplayRect r) => new(
@@ -389,7 +392,10 @@ sealed class DisplayLayoutCanvas : Control
             var hint = Text(
                 "当前暂无已连接的扩展屏。请先在左侧接收端页面勾选并连接显示器。",
                 "No extended displays are connected yet. Select and connect displays on a receiver page first.");
-            var hintRect = new Rectangle(16, Math.Max(8, Height - 42), Math.Max(1, Width - 32), 34);
+            var padH = LogicalToDeviceUnits(16);
+            var hintH = LogicalToDeviceUnits(34);
+            var hintBottom = LogicalToDeviceUnits(6);
+            var hintRect = new Rectangle(padH, Math.Max(LogicalToDeviceUnits(8), Height - hintH - hintBottom), Math.Max(1, Width - padH * 2), hintH);
             TextRenderer.DrawText(
                 g,
                 hint,

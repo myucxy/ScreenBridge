@@ -12,7 +12,7 @@ sealed partial class MainWindow
     RoundedButton _openDisplayLayoutButton = null!;
 
     readonly DisplayLayoutCanvas _layoutCanvas = new() { Dock = DockStyle.Fill, Margin = Padding.Empty };
-    readonly ComboBox _layoutProfileCombo = new DarkComboBox { Width = 200 };
+    readonly ComboBox _layoutProfileCombo = new DarkComboBox { Width = 212 };
     readonly RoundedButton _saveProfileAsButton = new() { Name = "SaveLayoutProfileAs", AutoSize = true };
     readonly RoundedButton _renameProfileButton = new() { Name = "RenameLayoutProfile", AutoSize = true };
     readonly RoundedButton _deleteProfileButton = new() { Name = "DeleteLayoutProfile", AutoSize = true };
@@ -23,7 +23,8 @@ sealed partial class MainWindow
     readonly RoundedButton _applyLayoutButton = new() { Name = "ApplyDisplayLayout", AutoSize = true };
     readonly RoundedLabel _layoutDraftBadge = new() { AutoSize = true, Padding = new Padding(9, 4, 9, 4), Visible = false };
     readonly Label _layoutSelectedInfo = new() { AutoSize = true };
-    readonly Label _layoutPageStatus = new() { AutoSize = true };
+    readonly Label _layoutPageStatus = new() { AutoSize = true, Visible = false };
+    Action? _relayoutDisplayLayoutPage;
 
     bool _layoutDirty;
     bool _loadingLayoutProfiles;
@@ -53,11 +54,12 @@ sealed partial class MainWindow
         // 1. Header card
         var header = new RoundedCard
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             ColumnCount = 2,
-            Padding = new Padding(20, 15, 18, 14),
-            Margin = new Padding(0, 0, 0, 12),
+            RowCount = 2,
+            Padding = new Padding(20, 14, 18, 13),
+            Margin = new Padding(0, 0, 0, 10),
             CornerRadius = 15,
             SurfaceColor = ScreenBridgeTheme.HeaderDeep,
             HighlightColor = ScreenBridgeTheme.HeaderGlow,
@@ -65,7 +67,9 @@ sealed partial class MainWindow
         };
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.AutoSize));
-        var title = new Label { AutoSize = true, Font = _titleFont };
+        header.RowStyles.Add(new(SizeType.AutoSize));
+        header.RowStyles.Add(new(SizeType.AutoSize));
+        var title = new Label { AutoSize = true, Font = _titleFont, Margin = Padding.Empty };
         Bind(title, "显示布局", "Display layout");
         var subtitle = new Label { AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
         Bind(subtitle,
@@ -78,41 +82,43 @@ sealed partial class MainWindow
         header.Controls.Add(_layoutDraftBadge, 1, 0);
         header.Controls.Add(subtitle, 0, 1);
         header.SetColumnSpan(subtitle, 2);
-        header.SizeChanged += (_, _) => subtitle.MaximumSize = new Size(Math.Max(1, header.ClientSize.Width - header.Padding.Horizontal), 0);
         _displayLayoutPage.Controls.Add(header, 0, 0);
 
         // 2. Profile & auto-restore toolbar card
         var toolbarCard = new RoundedCard
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             ColumnCount = 1,
-            Padding = new Padding(14, 11, 14, 10),
-            Margin = new Padding(0, 0, 0, 12)
+            RowCount = 2,
+            Padding = new Padding(14, 10, 14, 8),
+            Margin = new Padding(0, 0, 0, 10)
         };
         toolbarCard.ColumnStyles.Add(new(SizeType.Percent, 100));
+        toolbarCard.RowStyles.Add(new(SizeType.AutoSize));
+        toolbarCard.RowStyles.Add(new(SizeType.AutoSize));
 
-        var profileRow = new FlowLayoutPanel
+        var profileRow = new WrappingFlowPanel
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
             FlowDirection = FlowDirection.LeftToRight,
             WrapContents = true,
             Margin = Padding.Empty
         };
-        var profileLabel = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 6, 8, 4) };
+        var profileLabel = new Label { AutoSize = true, Anchor = AnchorStyles.Left, Margin = new Padding(0, 0, 8, 2) };
         Bind(profileLabel, "布局方案", "Profile");
         _layoutProfileCombo.Anchor = AnchorStyles.Left;
-        _layoutProfileCombo.Margin = new Padding(0, 2, 8, 4);
+        _layoutProfileCombo.Margin = new Padding(0, 2, 8, 2);
         _layoutProfileCombo.SelectionChangeCommitted += (_, _) => OnLayoutProfileSelected();
 
         void StyleToolbarBtn(RoundedButton btn, string zh, string en)
         {
             Bind(btn, zh, en);
             btn.Anchor = AnchorStyles.Left;
-            btn.Margin = new Padding(0, 2, 6, 4);
-            btn.MinimumSize = new Size(0, 32);
+            btn.Margin = new Padding(0, 2, 6, 2);
+            btn.MinimumSize = new Size(0, 31);
         }
         StyleToolbarBtn(_saveProfileAsButton, "另存为…", "Save as…");
         StyleToolbarBtn(_renameProfileButton, "重命名", "Rename");
@@ -128,8 +134,8 @@ sealed partial class MainWindow
         toolbarCard.Controls.Add(profileRow, 0, 0);
 
         Bind(_autoRestoreLayout, "重连时自动恢复当前布局方案", "Auto-restore active layout on reconnect");
-        _autoRestoreLayout.Dock = DockStyle.Top;
-        _autoRestoreLayout.MinimumSize = new Size(0, 30);
+        _autoRestoreLayout.Dock = DockStyle.Fill;
+        _autoRestoreLayout.MinimumSize = new Size(0, 28);
         _autoRestoreLayout.Margin = new Padding(0, 4, 0, 0);
         _autoRestoreLayout.Checked = _layoutStore.AutoRestore;
         _autoRestoreLayout.CheckedChanged += (_, _) =>
@@ -143,8 +149,8 @@ sealed partial class MainWindow
         var canvasHost = new Panel
         {
             Dock = DockStyle.Fill,
-            Margin = new Padding(0, 0, 0, 12),
-            MinimumSize = new Size(200, 220)
+            Margin = new Padding(0, 0, 0, 10),
+            MinimumSize = new Size(160, 96)
         };
         _layoutCanvas.LayoutChanged += (_, _) =>
         {
@@ -158,19 +164,26 @@ sealed partial class MainWindow
         // 4. Bottom selection details & actions bar
         var footerCard = new RoundedCard
         {
-            Dock = DockStyle.Top,
+            Dock = DockStyle.Fill,
             AutoSize = true,
             ColumnCount = 2,
-            Padding = new Padding(14, 11, 14, 11),
+            RowCount = 1,
+            Padding = new Padding(14, 10, 14, 10),
             Margin = Padding.Empty
         };
         footerCard.ColumnStyles.Add(new(SizeType.Percent, 100));
         footerCard.ColumnStyles.Add(new(SizeType.AutoSize));
+        footerCard.RowStyles.Add(new(SizeType.AutoSize));
 
         var infoStack = Stack();
         infoStack.Anchor = AnchorStyles.Left;
-        _layoutSelectedInfo.Margin = new Padding(0, 0, 12, 2);
-        _layoutPageStatus.Margin = new Padding(0, 2, 12, 0);
+        _layoutSelectedInfo.Margin = new Padding(0, 0, 12, 0);
+        _layoutPageStatus.Margin = new Padding(0, 3, 12, 0);
+        _layoutPageStatus.TextChanged += (_, _) =>
+        {
+            _layoutPageStatus.Visible = _layoutPageStatus.Text.Length > 0;
+            _relayoutDisplayLayoutPage?.Invoke();
+        };
         infoStack.Controls.AddRange([_layoutSelectedInfo, _layoutPageStatus]);
         footerCard.Controls.Add(infoStack, 0, 0);
 
@@ -181,7 +194,7 @@ sealed partial class MainWindow
         Bind(_applyLayoutButton, "应用布局", "Apply layout");
         foreach (var btn in new[] { _resetLayoutButton, _identifyDisplaysButton, _applyLayoutButton })
         {
-            btn.MinimumSize = new Size(0, 36);
+            btn.MinimumSize = new Size(0, 34);
             btn.Margin = new Padding(8, 0, 0, 0);
         }
         _resetLayoutButton.Margin = Padding.Empty;
@@ -191,13 +204,59 @@ sealed partial class MainWindow
 
         footerActions.Controls.AddRange([_resetLayoutButton, _identifyDisplaysButton, _applyLayoutButton]);
         footerCard.Controls.Add(footerActions, 1, 0);
-        footerCard.SizeChanged += (_, _) =>
-        {
-            var maxW = Math.Max(120, footerCard.ClientSize.Width - footerCard.Padding.Horizontal - footerActions.Width - ScaleWidth(16));
-            _layoutSelectedInfo.MaximumSize = new Size(maxW, 0);
-            _layoutPageStatus.MaximumSize = new Size(maxW, 0);
-        };
         _displayLayoutPage.Controls.Add(footerCard, 0, 3);
+
+        var footerStacked = false;
+        void UpdateLayoutPageMetrics()
+        {
+            var pageWidth = _displayLayoutPage.ClientSize.Width;
+            if (pageWidth <= 0) return;
+            var cardWidth = Math.Max(200, pageWidth - _displayLayoutPage.Padding.Horizontal);
+            subtitle.MaximumSize = new Size(Math.Max(120, cardWidth - header.Padding.Horizontal), 0);
+
+            var shouldStackFooter = cardWidth < ScaleWidth(640);
+            if (shouldStackFooter != footerStacked)
+            {
+                footerStacked = shouldStackFooter;
+                footerCard.SuspendLayout();
+                footerCard.Controls.Remove(footerActions);
+                footerCard.ColumnStyles.Clear();
+                footerCard.RowStyles.Clear();
+                if (shouldStackFooter)
+                {
+                    footerCard.ColumnCount = 1;
+                    footerCard.RowCount = 2;
+                    footerCard.ColumnStyles.Add(new(SizeType.Percent, 100));
+                    footerCard.RowStyles.Add(new(SizeType.AutoSize));
+                    footerCard.RowStyles.Add(new(SizeType.AutoSize));
+                    footerActions.Margin = new Padding(0, 8, 0, 0);
+                    footerCard.Controls.Add(footerActions, 0, 1);
+                }
+                else
+                {
+                    footerCard.ColumnCount = 2;
+                    footerCard.RowCount = 1;
+                    footerCard.ColumnStyles.Add(new(SizeType.Percent, 100));
+                    footerCard.ColumnStyles.Add(new(SizeType.AutoSize));
+                    footerCard.RowStyles.Add(new(SizeType.AutoSize));
+                    footerActions.Margin = Padding.Empty;
+                    footerCard.Controls.Add(footerActions, 1, 0);
+                }
+                footerCard.ResumeLayout(false);
+            }
+
+            var actionsWidth = footerStacked ? 0 : footerActions.GetPreferredSize(Size.Empty).Width + ScaleWidth(16);
+            var infoMaxW = Math.Max(140, cardWidth - footerCard.Padding.Horizontal - actionsWidth - _layoutSelectedInfo.Margin.Horizontal);
+            _layoutSelectedInfo.MaximumSize = new Size(infoMaxW, 0);
+            _layoutPageStatus.MaximumSize = new Size(infoMaxW, 0);
+
+            _displayLayoutPage.PerformLayout();
+            toolbarCard.PerformLayout();
+            footerCard.PerformLayout();
+        }
+        _relayoutDisplayLayoutPage = UpdateLayoutPageMetrics;
+        _displayLayoutPage.SizeChanged += (_, _) => UpdateLayoutPageMetrics();
+        _displayLayoutPage.VisibleChanged += (_, _) => { if (_displayLayoutPage.Visible) UpdateLayoutPageMetrics(); };
 
         if (!SystemInformation.HighContrast)
         {
@@ -215,8 +274,51 @@ sealed partial class MainWindow
             {
                 RefreshDisplayLayoutPage(force: false);
                 UpdateLayoutSelectedInfo(_layoutCanvas.SelectedTile);
+                _relayoutDisplayLayoutPage?.Invoke();
             }
         });
+    }
+
+    // FlowLayoutPanel whose GetPreferredSize computes exact wrapped row height for the parent's live width,
+    // avoiding TableLayoutPanel's classic AutoSize over-expansion bug when WrapContents is enabled.
+    sealed class WrappingFlowPanel : FlowLayoutPanel
+    {
+        public override Size GetPreferredSize(Size proposedSize)
+        {
+            var availWidth = proposedSize.Width;
+            if (availWidth <= 1 || availWidth == int.MaxValue)
+            {
+                if (Parent is { ClientSize.Width: > 0 } parent)
+                    availWidth = Math.Max(120, parent.ClientSize.Width - parent.Padding.Horizontal - Margin.Horizontal);
+                else if (Width > 1)
+                    availWidth = Width;
+                else
+                    availWidth = 600;
+            }
+            var innerWidth = Math.Max(1, availWidth - Padding.Horizontal);
+            int curX = 0, curRowH = 0, totalH = 0, maxRowW = 0;
+            foreach (Control child in Controls)
+            {
+                if (!child.Visible) continue;
+                var pref = child.AutoSize ? child.GetPreferredSize(Size.Empty) : child.Size;
+                var w = Math.Max(pref.Width, child.MinimumSize.Width);
+                var h = Math.Max(pref.Height, child.MinimumSize.Height);
+                var itemW = w + child.Margin.Horizontal;
+                var itemH = h + child.Margin.Vertical;
+                if (curX > 0 && curX + itemW > innerWidth)
+                {
+                    maxRowW = Math.Max(maxRowW, curX);
+                    totalH += curRowH;
+                    curX = 0;
+                    curRowH = 0;
+                }
+                curX += itemW;
+                curRowH = Math.Max(curRowH, itemH);
+            }
+            maxRowW = Math.Max(maxRowW, curX);
+            totalH += curRowH;
+            return new Size(maxRowW + Padding.Horizontal, Math.Max(1, totalH + Padding.Vertical));
+        }
     }
 
     void SwitchView(DashboardView view)
@@ -228,9 +330,11 @@ sealed partial class MainWindow
         _openDisplayLayoutButton.Selected = showLayout;
         if (showLayout)
         {
+            if (_openAllDisplaysButton is not null) _openAllDisplaysButton.Selected = false;
             foreach (var button in _receiverButtons.Values) button.Selected = false;
             _layoutPageStatus.Text = "";
             RefreshDisplayLayoutPage(force: !_layoutDirty);
+            _relayoutDisplayLayoutPage?.Invoke();
         }
         else
         {

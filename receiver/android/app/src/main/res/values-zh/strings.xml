@@ -1,4 +1,11 @@
 <resources>
+    <string name="download_release">下载更新</string>
+    <string name="receiver_update_available">%1$s 有更新 · 下载</string>
+    <string name="receiver_update_downloading">正在下载 %1$s…</string>
+    <string name="receiver_update_install">安装 %1$s</string>
+    <string name="receiver_update_retry">%1$s 下载失败 · 重试</string>
+    <string name="receiver_update_incompatible">此 APK 与当前应用的包名、签名或版本不兼容。</string>
+    <string name="receiver_update_no_installer">无法打开 Android 安装程序。</string>
     <string name="app_name">屏桥接收端</string>
     <string name="brand">屏桥</string>
     <string name="receiver">ScreenBridge ／ 局域网扩展屏</string>

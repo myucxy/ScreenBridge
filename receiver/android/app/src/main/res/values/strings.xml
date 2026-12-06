@@ -1,4 +1,11 @@
 <resources>
+    <string name="download_release">Download update</string>
+    <string name="receiver_update_available">%1$s available · Download</string>
+    <string name="receiver_update_downloading">Downloading %1$s…</string>
+    <string name="receiver_update_install">Install %1$s</string>
+    <string name="receiver_update_retry">Download of %1$s failed · Retry</string>
+    <string name="receiver_update_incompatible">This APK doesn’t match the installed app’s package, signing identity, or version.</string>
+    <string name="receiver_update_no_installer">Couldn’t open the Android installer.</string>
     <string name="app_name">ScreenBridge Receiver</string>
     <string name="brand">ScreenBridge</string>
     <string name="receiver">LAN display receiver</string>

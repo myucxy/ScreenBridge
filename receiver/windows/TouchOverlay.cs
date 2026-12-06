@@ -1,0 +1,197 @@
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+
+namespace ScreenBridge.Receiver;
+
+sealed class TouchOverlay(ReceiverAgent agent) : Form
+{
+    const int PointerUpdate = 0x0245, PointerDown = 0x0246, PointerUp = 0x0247, PointerCaptureChanged = 0x024C;
+    const uint PointerCanceled = 0x8000, PointerTouch = 2, NoActivate = 0x0010;
+    readonly Dictionary<int, Point> contacts = [];
+    readonly Dictionary<uint, int> ids = [];
+    string? epoch, pendingCancel;
+    nint player;
+    int playerPid, width, height;
+
+    protected override bool ShowWithoutActivation => true;
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var options = base.CreateParams;
+            options.ExStyle |= 0x08000000 | 0x80; // WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+            return options;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)] struct NativePoint { public int X,Y; }
+    [StructLayout(LayoutKind.Sequential)] struct NativeRect { public int X,Y,Right,Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct PointerInfo
+    {
+        public uint Type, Id, Frame, Flags;
+        public nint Source, Target;
+        public NativePoint Pixel, Himetric, RawPixel, RawHimetric;
+        public uint Time, History;
+        public int Input;
+        public uint Keys;
+        public ulong Counter;
+        public uint Change;
+    }
+
+    [DllImport("user32.dll")] static extern nint GetForegroundWindow();
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool SetForegroundWindow(nint window);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(nint window,out uint pid);
+    [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(nint window,StringBuilder name,int capacity);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool GetClientRect(nint window,out NativeRect bounds);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool ClientToScreen(nint window,ref NativePoint point);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool IsIconic(nint window);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool IsWindowVisible(nint window);
+    [return:MarshalAs(UnmanagedType.Bool)] delegate bool WindowVisitor(nint window,nint data);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool EnumWindows(WindowVisitor visitor,nint data);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool GetPointerInfo(uint pointerId,out PointerInfo info);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)]
+    static extern bool SetWindowPos(nint window,nint after,int x,int y,int w,int h,uint flags);
+
+    internal void SetTarget(JsonElement details)
+    {
+        if (!details.TryGetProperty("touch_target",out var target) ||
+            !target.TryGetProperty("player_pid",out var pid) || !pid.TryGetInt32(out var nextPid) || nextPid <= 0 ||
+            !target.TryGetProperty("width",out var w) || !w.TryGetInt32(out var nextWidth) || nextWidth < 2 ||
+            !target.TryGetProperty("height",out var h) || !h.TryGetInt32(out var nextHeight) || nextHeight < 2 ||
+            !target.TryGetProperty("epoch",out var token) || token.GetString() is not { Length:32 } nextEpoch)
+        {
+            Suspend();
+            epoch = null;
+            return;
+        }
+        if (epoch == nextEpoch) return;
+        Suspend();
+        epoch = nextEpoch;
+        playerPid = nextPid;
+        width = nextWidth;
+        height = nextHeight;
+    }
+
+    internal void Track()
+    {
+        if (pendingCancel is { } cancel && Send(cancel,true)) pendingCancel = null;
+        if (epoch is null || pendingCancel is not null || !agent.Running) { Suspend(); return; }
+        if (!TryGetVideoBounds(out var window,out var video)) { Suspend(); return; }
+        if (player != window || Bounds != video)
+        {
+            Suspend();
+            if (pendingCancel is not null) return;
+            player = window;
+            Bounds = video;
+        }
+        if (Visible) return;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        BackColor = Color.Black;
+        Opacity = 0.01;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        Bounds = video;
+        Show();
+        SetWindowPos(Handle,new nint(-1),video.X,video.Y,video.Width,video.Height,NoActivate);
+    }
+
+    bool TryGetVideoBounds(out nint window,out Rectangle video)
+    {
+        window = GetForegroundWindow();
+        video = default;
+        NativePoint corner = default;
+        if (!IsPlaybackWindow(window,playerPid) || !GetClientRect(window,out var area) ||
+            area.Right < 2 || area.Bottom < 2 || !ClientToScreen(window,ref corner))
+            return false;
+        double scale = Math.Min((double)area.Right/width,(double)area.Bottom/height);
+        int w = (int)Math.Round(width*scale), h = (int)Math.Round(height*scale);
+        if (w < 2 || h < 2) return false;
+        video = new Rectangle(corner.X+(area.Right-w)/2, corner.Y+(area.Bottom-h)/2,w,h);
+        return true;
+    }
+
+    static bool IsPlaybackWindow(nint window,int pid)
+    {
+        if (window == 0 || GetWindowThreadProcessId(window,out uint owner) == 0 || owner != pid || !IsWindowVisible(window) || IsIconic(window)) return false;
+        var name = new StringBuilder(64);
+        if (GetClassName(window,name,name.Capacity) == 0) return false;
+        return name.ToString() is "SDL_app" or "SDL_Window";
+    }
+
+    internal static nint FindPlaybackWindow(int pid)
+    {
+        if (pid <= 0) return 0;
+        nint result = 0;
+        EnumWindows((window, _) =>
+        {
+            if (!IsPlaybackWindow(window,pid)) return true;
+            result = window;
+            return false;
+        },0);
+        return result;
+    }
+
+    internal static bool RevealPlayback(nint standby,nint playback,bool keepCover)
+    {
+        bool activate = GetForegroundWindow() == standby;
+        if (keepCover && !SetWindowPos(standby,playback,0,0,0,0,NoActivate|0x0001|0x0002)) return false;
+        if (activate) SetForegroundWindow(playback);
+        return true;
+    }
+
+    internal static void RaiseCover(nint standby) => SetWindowPos(standby,new nint(-1),0,0,0,0,NoActivate|0x0001|0x0002);
+
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == 0x0021) { message.Result = 3; return; } // MA_NOACTIVATE
+        if (message.Msg == PointerCaptureChanged)
+        {
+            if (ids.ContainsKey((uint)(message.WParam.ToInt64() & 0xffff))) CancelContacts();
+            return;
+        }
+        if (message.Msg is PointerDown or PointerUpdate or PointerUp)
+        {
+            var sourceId = (uint)(message.WParam.ToInt64() & 0xffff);
+            if (epoch is null || pendingCancel is not null || !TryGetVideoBounds(out var window,out var video) || player != window || Bounds != video ||
+                !GetPointerInfo(sourceId,out var info) || info.Type != PointerTouch || (info.Flags & PointerCanceled) != 0)
+            {
+                CancelContacts();
+                return;
+            }
+            if (message.Msg == PointerDown && !ids.ContainsKey(sourceId))
+            {
+                if (ids.Count >= 10) { CancelContacts(); return; }
+                ids.Add(sourceId,Enumerable.Range(0,10).First(id => !ids.ContainsValue(id)));
+            }
+            if (!ids.TryGetValue(sourceId,out int contact)) return;
+            var point = new Point(info.Pixel.X,info.Pixel.Y);
+            if (message.Msg == PointerUp) { contacts.Remove(contact); ids.Remove(sourceId); }
+            else if (Bounds.Contains(point))
+                contacts[contact] = new Point((int)((long)(point.X-Left)*65535/(Width-1)),(int)((long)(point.Y-Top)*65535/(Height-1)));
+            else { CancelContacts(); return; }
+            if (!Send(epoch,false)) CancelContacts(force:true);
+            return;
+        }
+        base.WndProc(ref message);
+    }
+
+    bool Send(string token,bool canceled) => agent.QueueCommand(JsonSerializer.Serialize(new {
+        epoch = token, canceled, contacts = canceled ? [] : contacts.Select(pair => new { id = pair.Key, x = pair.Value.X, y = pair.Value.Y }).ToArray()
+    }));
+
+    void CancelContacts(bool force = false)
+    {
+        if ((force || contacts.Count != 0) && epoch is { } token && !Send(token,true)) pendingCancel = token;
+        contacts.Clear();
+        ids.Clear();
+    }
+
+    internal void Suspend()
+    {
+        CancelContacts();
+        player = 0;
+        Hide();
+    }
+}

@@ -4,13 +4,18 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
+import android.content.ActivityNotFoundException;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.hardware.display.DisplayManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.view.Display;
 import android.view.MotionEvent;
 import android.view.Surface;
@@ -23,12 +28,19 @@ import android.view.WindowManager;
 import android.window.OnBackInvokedDispatcher;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import java.util.Locale;
+import java.util.Arrays;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 public final class StandbyActivity extends Activity implements DisplayManager.DisplayListener {
     private static final ScheduledExecutorService WORKER = Executors.newSingleThreadScheduledExecutor();
@@ -52,6 +64,10 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private AlertDialog orientationDialog;
     private int session;
     private boolean foreground;
+    private String requestedDownload = "";
+    private String pendingInstall = "";
+    private String touchEpoch = "";
+    private final AtomicInteger pendingTouch = new AtomicInteger();
     private String language;
     private boolean landscape;
     private boolean awaitingOrientation;
@@ -90,11 +106,18 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             runOnUiThread(() -> {
                 if (!foreground || session != viewSession) return;
                 if (!next.equals(snapshot)) {
+                    if (!next.touchEpoch().equals(snapshot.touchEpoch())) cancelTouch();
                     snapshot = next;
                     standby.update(snapshot);
                     if (snapshot.busy()) dismissOrientation();
                 }
                 updatePlayback(playback, viewSession);
+                if (!requestedDownload.isEmpty() && requestedDownload.equals(snapshot.releaseTag()) &&
+                    !snapshot.busy() && currentPlayback == null && snapshot.downloadState().equals("ready")) {
+                    String tag = requestedDownload;
+                    requestedDownload = "";
+                    verifyAndInstall(tag);
+                }
             });
         }, 0, 350, TimeUnit.MILLISECONDS);
     }
@@ -118,13 +141,24 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         super.onDestroy();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        if (!pendingInstall.isEmpty()) {
+            String tag = pendingInstall;
+            pendingInstall = "";
+            if (getPackageManager().canRequestPackageInstalls()) verifyAndInstall(tag);
+        }
+    }
+
     @Override public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
         if (hasFocus) immerse();
+        else cancelTouch();
     }
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
+        cancelTouch();
         buildStandby();
         immerse();
         reportDisplay();
@@ -172,11 +206,63 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             language = language.equals("zh") ? "en" : "zh";
             getPreferences(MODE_PRIVATE).edit().putString("language", language).apply();
             buildStandby();
-        }, this::chooseOrientation, this::confirmExit);
+        }, this::chooseOrientation, this::confirmExit, this::downloadRelease);
         root.addView(standby, new FrameLayout.LayoutParams(-1, -1));
         standby.setVisibility(surface == null ? View.VISIBLE : View.GONE);
         standby.setOrientationSelection(landscape);
         standby.update(snapshot);
+    }
+
+    private void downloadRelease() {
+        String tag = snapshot.releaseTag();
+        if (tag.isEmpty() || snapshot.busy() || currentPlayback != null) return;
+        if (snapshot.downloadState().equals("ready")) {
+            verifyAndInstall(tag);
+            return;
+        }
+        if (snapshot.downloadState().equals("downloading")) return;
+        requestedDownload = tag;
+        int owner = session;
+        WORKER.execute(() -> agent.localCommand(owner, "{\"download_release\":\"" + tag + "\"}"));
+    }
+
+    @SuppressWarnings("deprecation") // The target package flags API remains compatible with Android 9.
+    private void verifyAndInstall(String tag) {
+        int owner = session;
+        WORKER.execute(() -> {
+            boolean valid = false;
+            try {
+                var manager = getPackageManager();
+                var installed = manager.getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
+                var apk = ReleaseApkProvider.apk(this, tag);
+                var archive = manager.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
+                valid = archive != null && archive.packageName.equals(getPackageName()) &&
+                    archive.getLongVersionCode() > installed.getLongVersionCode() && archive.signingInfo != null && installed.signingInfo != null &&
+                    Arrays.equals(archive.signingInfo.getApkContentsSigners(), installed.signingInfo.getApkContentsSigners());
+            } catch (PackageManager.NameNotFoundException | RuntimeException ignored) { }
+            boolean verified = valid;
+            runOnUiThread(() -> {
+                if (!foreground || session != owner || snapshot.busy() || currentPlayback != null) return;
+                if (verified) showSystemInstaller(tag);
+                else Toast.makeText(this, localized().getString(R.string.receiver_update_incompatible), Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
+    private void showSystemInstaller(String tag) {
+        try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                pendingInstall = tag;
+                startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
+                return;
+            }
+            var uri = ReleaseApkProvider.uri(this, tag);
+            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri, "application/vnd.android.package-archive")
+                .setFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (ActivityNotFoundException | SecurityException error) {
+            pendingInstall = "";
+            Toast.makeText(this, localized().getString(R.string.receiver_update_no_installer), Toast.LENGTH_LONG).show();
+        }
     }
 
     @SuppressLint("SourceLockedOrientationActivity") // User-selected lock applies only to this receiver window.
@@ -220,6 +306,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
 
     private void updatePlayback(ControlAgent.Playback request, int viewSession) {
         if (java.util.Objects.equals(currentPlayback, request)) return;
+        cancelTouch();
         player.stop();
         if (surface != null) {
             root.removeView(surface);
@@ -305,7 +392,61 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 }
             }
         }
+        if (surface != null && connecting == null && (event.getSource() & android.view.InputDevice.SOURCE_TOUCHSCREEN)
+                == android.view.InputDevice.SOURCE_TOUCHSCREEN) {
+            return forwardTouch(event);
+        }
         return super.dispatchTouchEvent(event);
+    }
+
+    private boolean forwardTouch(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            cancelTouch();
+            if (edgeGesture || !foreground || !hasWindowFocus() || exitDialog != null && exitDialog.isShowing()) return true;
+            touchEpoch = snapshot.touchEpoch();
+        }
+        if (touchEpoch.isEmpty()) return true;
+        if (action == MotionEvent.ACTION_CANCEL || event.getPointerCount() > 10 || pendingTouch.get() >= 12) {
+            cancelTouch();
+            return true;
+        }
+        int[] origin = new int[2];
+        surface.getLocationInWindow(origin);
+        int width = surface.getWidth(), height = surface.getHeight();
+        if (width < 2 || height < 2) { cancelTouch(); return true; }
+        var points = new JSONArray();
+        try {
+            for (int index = 0; index < event.getPointerCount(); index++) {
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP && index == event.getActionIndex()) continue;
+                float x = event.getX(index) - origin[0], y = event.getY(index) - origin[1];
+                if (x < 0 || y < 0 || x >= width || y >= height) { cancelTouch(); return true; }
+                points.put(new JSONObject().put("id", event.getPointerId(index))
+                    .put("x", Math.round(Math.min(1f, x / (width - 1)) * 65535))
+                    .put("y", Math.round(Math.min(1f, y / (height - 1)) * 65535)));
+            }
+            sendTouch(touchEpoch, points, false);
+            if (action == MotionEvent.ACTION_UP) touchEpoch = "";
+        } catch (JSONException error) { cancelTouch(); }
+        return true;
+    }
+
+    private void cancelTouch() {
+        if (touchEpoch.isEmpty()) return;
+        sendTouch(touchEpoch, new JSONArray(), true);
+        touchEpoch = "";
+    }
+
+    private void sendTouch(String epoch, JSONArray points, boolean canceled) {
+        try {
+            String frame = new JSONObject().put("epoch", epoch).put("contacts", points).put("canceled", canceled).toString();
+            int owner = session;
+            pendingTouch.incrementAndGet();
+            WORKER.execute(() -> {
+                try { agent.localCommand(owner, frame); }
+                finally { pendingTouch.decrementAndGet(); }
+            });
+        } catch (JSONException ignored) { /* Constructed exclusively from validated values. */ }
     }
 
     // Android 13 and later use the OnBackInvokedDispatcher registered in onCreate.
@@ -314,6 +455,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
 
     private void confirmExit() {
         if (exitDialog != null && exitDialog.isShowing()) return;
+        cancelTouch();
         dismissOrientation();
         var text = localized();
         exitDialog = new AlertDialog.Builder(this).setTitle(text.getString(R.string.exit_title))

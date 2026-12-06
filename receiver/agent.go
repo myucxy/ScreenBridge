@@ -160,6 +160,9 @@ type Agent struct {
 	updatePubKeyOverride           string
 	updateHTTPClient               *http.Client
 	updateApplyRunner              func() error
+	receiverRelease                *receiverRelease
+	receiverDownload               receiverDownload
+	touchGrant                     *touchGrant
 	cast                           *castManager
 	externalCast                   *CastStatus
 }
@@ -561,6 +564,13 @@ func (a *Agent) publishLocked() {
 	if a.lease.Owner != "" {
 		snapshot.Usage = "busy"
 	}
+	playerPID := 0
+	for _, output := range a.outputs {
+		if output.cancel != nil && output.playerPID != 0 {
+			playerPID = output.playerPID
+			break
+		}
+	}
 	local := struct {
 		Status
 		PIN          string            `json:"pin,omitempty"`
@@ -568,7 +578,11 @@ func (a *Agent) publishLocked() {
 		Pairing      bool              `json:"pairing"`
 		StagedUpdate *StagedUpdateInfo `json:"staged_update,omitempty"`
 		Updating     bool              `json:"updating,omitempty"`
-	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating}
+		Release      *receiverRelease  `json:"receiver_release,omitempty"`
+		Download     receiverDownload  `json:"receiver_download"`
+		Touch        *touchTarget      `json:"touch_target,omitempty"`
+		PlayerPID    int               `json:"player_pid,omitempty"`
+	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating, a.receiverRelease, a.receiverDownload, a.localTouchLocked(time.Now()), playerPID}
 	local.PIN = a.pairing.Code(time.Now())
 	b, _ := json.Marshal(local)
 	if string(b) == a.lastLocal {
@@ -921,6 +935,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			info["playback_supported"] = playback
 			info["alternate_streaming"] = playback
 			info["exact_output_modes"] = playback
+			info["touch_return"] = a.touchCapable()
 		} else {
 			if staged := a.readStagedUpdate(); staged != nil {
 				info["staged_update"] = staged
@@ -951,7 +966,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
 		!((a.platformPlayer != "" || a.androidPlayback != nil) &&
-			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop")) {
+			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll")) {
 		a.mu.Lock()
 		authorized := a.auth(r)
 		a.mu.Unlock()
@@ -1015,6 +1030,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch route {
+	case "POST /v3/touch/poll":
+		a.pollTouch(w, r)
 	case "GET /v1/status":
 		a.mu.Lock()
 		owner, legacy := a.authenticateLocked(r)
@@ -1454,11 +1471,14 @@ func main() {
 	if a.controlOnly {
 		// The preview app owns the write end. Its exit closes the agent.
 		go func() {
-			_, _ = io.Copy(io.Discard, os.Stdin)
+			a.readLocalCommands(ctx, os.Stdin)
 			stopSignals()
 		}()
 	}
 	a.refresh()
+	if a.controlOnly && !strings.HasPrefix(address, "127.0.0.1:") {
+		go a.watchReceiverReleases(ctx, runtime.GOOS)
+	}
 	refreshDone := make(chan struct{})
 	go func() {
 		defer close(refreshDone)

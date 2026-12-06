@@ -11,7 +11,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <Product>ScreenBridge Receiver</Product>
     <Description>ScreenBridge LAN Display Receiver</Description>
-    <Version>0.2.13</Version>
+    <Version>0.2.14</Version>
     <CetCompat>false</CetCompat>
   </PropertyGroup>
   <ItemGroup>

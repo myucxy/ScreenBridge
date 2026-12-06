@@ -160,13 +160,12 @@ if(args is ["--dashboard-playback-blocked",var blockedPairing, var blockedScreen
                 var connect=controls.OfType<Button>().Single(button=>button.Name=="ConnectDisplays");
                 for(var retry=0;retry<100&&(!grid.Visible||grid.Rows.Count<3);retry++)await Task.Delay(100);
                 Require(grid.Visible&&grid.Rows.Count==3&&grid.ReadOnly,"Blocked receiver should still show the three detected displays");
-                var primary=grid.Rows.Cast<DataGridViewRow>().Single(row=>row.Cells[2].Value?.ToString()?.Contains("3840 × 2160")==true);
-                Require(grid.Rows.Cast<DataGridViewRow>().Any(row=>row.Cells[2].Value?.ToString()?.Contains("1920 × 1080")==true)&&
-                    grid.Rows.Cast<DataGridViewRow>().Any(row=>row.Cells[2].Value?.ToString()?.Contains("1280 × 800")==true),"Missing secondary physical modes");
-                Require(!connect.Enabled&&connect.Text=="暂不可播放","Connection should be blocked with a visible reason");
-                Require(controls.OfType<Label>().Any(label=>label.Visible&&label.Text.Contains("当前检测到 3 块")&&label.Text.Contains("3840 × 2160")),"Missing explanation for playback restrictions");
+                var primary=grid.Rows.Cast<DataGridViewRow>().Single(row=>row.Cells[3].Value?.ToString()?.Contains("3840 × 2160")==true);
+                Require(grid.Rows.Cast<DataGridViewRow>().Any(row=>row.Cells[3].Value?.ToString()?.Contains("1920 × 1080")==true)&&
+                    grid.Rows.Cast<DataGridViewRow>().Any(row=>row.Cells[3].Value?.ToString()?.Contains("1280 × 800")==true),"Missing secondary physical modes");
+                Require(!connect.Enabled,"Connection should be blocked when no online playable display is selected");
                 DashboardSnapshot.Save(window,blockedScreenshot);
-                grid.CurrentCell=primary.Cells[4];
+                grid.CurrentCell=primary.Cells[5];
                 grid.Focus();
                 var enter=Message.Create(grid.Handle,0x0100,(nint)Keys.Enter,0);
                 var details=controls.OfType<Label>().Single(label=>label.Name=="DisplayDetails");
@@ -175,9 +174,9 @@ if(args is ["--dashboard-playback-blocked",var blockedPairing, var blockedScreen
                 if(args.Length==4)
                 {
                     File.WriteAllText(args[3],"single-screen");
-                    for(var retry=0;retry<100&&(grid.ReadOnly||grid.Rows.Count!=1);retry++)await Task.Delay(100);
-                    Require(grid.Visible&&!grid.ReadOnly&&grid.Rows.Count==1&&grid.Rows[0].Cells[2].Value?.ToString()?.Contains("1920 × 1080")==true&&
-                        connect.Text!="暂不可播放","A compatible single display should clear the playback block without pairing again");
+                    for(var retry=0;retry<100&&(grid.Rows.Count!=1||grid.Rows[0].Cells[0].ReadOnly);retry++)await Task.Delay(100);
+                    Require(grid.Visible&&grid.Rows.Count==1&&!grid.Rows[0].Cells[0].ReadOnly&&grid.Rows[0].Cells[3].Value?.ToString()?.Contains("1920 × 1080")==true,
+                        "A compatible single display should clear the playback block without pairing again");
                     Console.WriteLine("Passed Win64 receiver dashboard: single-display mode restored editing and cleared the playback block without re-pairing.");
                 }
             }
@@ -213,23 +212,23 @@ if(args is ["--dashboard-readonly",var pairingPath,var screenshotPath])
             var details=controls.OfType<Label>().Single(label=>label.Name=="DisplayDetails");
             for(var retry=0;retry<80&&(grid.Rows.Count<2||!grid.Visible);retry++)await Task.Delay(100);
             Require(grid.Visible&&grid.Rows.Count>=2,"Two physical displays were not loaded into the dashboard");
-            var row=grid.Rows.Cast<DataGridViewRow>().Single(item=>item.Tag is OutputSelection selection&&selection.Connector=="DP1");
-            Require(row.Cells[2].Value?.ToString()?.Contains("1280 × 800")==true,"Expected DP1 actual output in the grid");
-            Require(row.Cells[2].ToolTipText.Contains("1366 × 768"),"DP1 native mode was not kept separate");
-            grid.CurrentCell=row.Cells[4];
+            var row=grid.Rows.Cast<DataGridViewRow>().Single(item=>item.Cells[2].Value?.ToString()?.Contains("DP1")==true);
+            Require(row.Cells[3].Value?.ToString()?.Contains("1280 × 800")==true,"Expected DP1 actual output in the grid");
+            Require(row.Cells[3].ToolTipText.Contains("1366 × 768"),"DP1 native mode was not kept separate");
+            grid.CurrentCell=row.Cells[5];
             grid.Focus();
             var enter=Message.Create(grid.Handle,0x0100,(nint)Keys.Enter,0);
             Require(grid.PreProcessMessage(ref enter),"The grid should consume Enter on a details button");
             Require(details.Visible&&details.Text.Contains("1366 × 768")&&details.Text.Contains("1280 × 800"),"Enter should expand DP1 mode details");
             row.Cells[0].Value=true;
-            Require(manifest.Read(client).Selected is null&&save.Visible&&primary.Text=="保存并连接","Checking a display must produce an unsaved draft");
+            Require(manifest.Read(client).Selected is null&&save.Visible&&primary.Text.StartsWith("保存并应用",StringComparison.Ordinal),"Checking a display must produce an unsaved draft");
             await Task.Delay(2250);
             Require(row.Cells[0].Value is true&&details.Visible,"A refresh erased the draft or the open details");
             save.PerformClick();
             for(var retry=0;retry<50&&manifest.Read(client).Selected is null;retry++)await Task.Delay(100);
             var saved=manifest.Read(client);
             Require(saved.Selected?.Single().Connector=="DP1"&&!saved.ResumeRequested,"Saving must persist only DP1 without initiating a session");
-            Require(primary.Text=="连接 1 块显示器","The primary action should connect only the saved output");
+            Require(primary.Text=="连接已选 (1 块)","The primary action should connect only the saved output");
             Require(controls.OfType<RoundedCard>().Count(card=>card.Visible)==3&&primary is RoundedButton&&details is RoundedLabel,
                 "Dashboard surface controls are missing");
             var add=controls.OfType<Button>().Single(button=>button.Name=="AddReceiver");
@@ -865,11 +864,42 @@ try
                 "Receiver update actions must be disabled without a receiver");
         });
         Require(window.Text=="ScreenBridge"&&Children(window).OfType<Button>().Any(c=>c.Text=="Add receiver"),"Live English update failed");
+        var allDisplaysBtn=Children(window).OfType<RoundedButton>().Single(b=>b.Name=="OpenAllDisplays");
         var layoutBtn=Children(window).OfType<Button>().Single(b=>b.Name=="OpenDisplayLayout");
         var layoutPage=Children(window).Single(c=>c.Name=="DisplayLayoutPage");
+        Require(allDisplaysBtn.Selected&&allDisplaysBtn.Text.StartsWith("All displays",StringComparison.Ordinal),"OpenAllDisplays must start selected and localize to English");
+        Require(Children(window).OfType<Button>().Any(b=>b.Name=="SelectAvailableDisplays"&&b.Text=="Select available")&&
+            Children(window).OfType<Button>().Any(b=>b.Name=="ClearSelectedDisplays"&&b.Text=="Clear selection")&&
+            Children(window).OfType<Button>().Any(b=>b.Name=="JumpToDisplayLayout"&&b.Text.Contains("Arrange display layout")),
+            "Unified display list batch controls and layout shortcut missing or not localized");
         Require(!layoutPage.Visible&&layoutBtn.Text=="Display layout","DisplayLayoutPage must start hidden and localize to English");
         layoutBtn.PerformClick();
-        Require(layoutPage.Visible,"Clicking OpenDisplayLayout must reveal DisplayLayoutPage");
+        Application.DoEvents();
+        window.PerformLayout();
+        Require(layoutPage.Visible&&!allDisplaysBtn.Selected,"Clicking OpenDisplayLayout must reveal DisplayLayoutPage and unselect OpenAllDisplays");
+        void VerifyLayoutPageFits(string label)
+        {
+            Application.DoEvents();
+            window.PerformLayout();
+            var layoutChildren=layoutPage.Controls.Cast<Control>().Where(c=>c.Visible).OrderBy(c=>c.Top).ToArray();
+            Require(layoutChildren.Length==4,$"{label}: DisplayLayoutPage must contain 4 stacked layout sections");
+            for(var idx=0;idx<layoutChildren.Length;idx++)
+            {
+                Require(layoutChildren[idx].Bottom<=layoutPage.ClientSize.Height&&layoutChildren[idx].Right<=layoutPage.ClientSize.Width,
+                    $"{label}: DisplayLayoutPage section {idx} overflowed client bounds ({layoutChildren[idx].Bounds} vs {layoutPage.ClientSize})");
+                if(idx>0)
+                    Require(layoutChildren[idx-1].Bottom<=layoutChildren[idx].Top,
+                        $"{label}: DisplayLayoutPage sections {idx-1} and {idx} overlapped ({layoutChildren[idx-1].Bounds} vs {layoutChildren[idx].Bounds})");
+            }
+        }
+        VerifyLayoutPageFits("default");
+        var origSize=window.ClientSize;
+        window.ClientSize=new Size(760,500);
+        VerifyLayoutPageFits("narrow");
+        window.ClientSize=origSize;
+        allDisplaysBtn.PerformClick();
+        Application.DoEvents();
+        Require(!layoutPage.Visible&&allDisplaysBtn.Selected,"Clicking OpenAllDisplays must return from DisplayLayoutPage");
         Require(UiLanguage.State("paused")=="Paused"&&new BoxRequestException("AUTH_EXPIRED").Message.Contains("Pair again"),"English status or error missing");
     }
     using(var window=new MainWindow(languageTest.FullName))

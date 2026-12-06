@@ -45,6 +45,7 @@ type outputSession struct {
 	done           <-chan struct{}
 	timer          *time.Timer
 	restorePairing func()
+	playerPID      int
 }
 
 func outputVideoPort(port int) bool {
@@ -139,6 +140,9 @@ func (a *Agent) hasOutputPlayersLocked() bool {
 }
 
 func (a *Agent) stopOutputLocked(session *outputSession, code string) {
+	if a.touchGrant != nil && a.touchGrant.session == session {
+		a.clearTouchLocked()
+	}
 	if session.timer != nil {
 		session.timer.Stop()
 		session.timer = nil
@@ -260,10 +264,15 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 	cmd.Dir = filepath.Dir(player)
 	if a.platformPlayer != "" {
 		cmd.Dir = config
-		if !pairing && a.platformWindowMode == "windowed" {
+		if !pairing {
+			// The touch window is composed over the SDL client area in Windows.
+			mode := "borderless"
+			if a.platformWindowMode == "windowed" {
+				mode = "windowed"
+			}
 			for i, arg := range cmd.Args {
 				if arg == "--display-mode" {
-					cmd.Args[i+1] = "windowed"
+					cmd.Args[i+1] = mode
 					break
 				}
 			}
@@ -299,6 +308,9 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 	}
 	if !pairing {
 		session.Profile = &in.Profile
+		if a.platformPlayer != "" {
+			session.playerPID = cmd.Process.Pid
+		}
 	} else if a.platformPlayer != "" {
 		session.restorePairing = restoreBackup
 	}

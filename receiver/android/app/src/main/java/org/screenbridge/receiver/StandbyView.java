@@ -28,10 +28,11 @@ final class StandbyView extends ScrollView {
     private final TextView code;
     private final TextView mode;
     private final Button orientation;
+    private final Button updateLink;
     private final TextView orientationOverride;
     private boolean landscape;
 
-    StandbyView(Context context, Runnable languageAction, Runnable orientationAction, Runnable exitAction) {
+    StandbyView(Context context, Runnable languageAction, Runnable orientationAction, Runnable exitAction, Runnable releaseAction) {
         super(context);
         setFillViewport(true);
         setClipToPadding(false);
@@ -108,6 +109,9 @@ final class StandbyView extends ScrollView {
             new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
         footer.addView(button(R.string.exit, exitAction));
         append(content, footer, 10);
+        updateLink = button(R.string.download_release, releaseAction);
+        updateLink.setVisibility(GONE);
+        append(content, updateLink, 6);
     }
 
     void update(ControlAgent.Snapshot snapshot) {
@@ -116,6 +120,14 @@ final class StandbyView extends ScrollView {
             snapshot.busy() ? R.string.busy : snapshot.paired() ? R.string.waiting : R.string.pairing);
         addresses.setText(snapshot.addresses().isEmpty() ? context.getString(R.string.network_waiting) : String.join("\n", snapshot.addresses()));
         code.setText(snapshot.code().isEmpty() ? "—" : snapshot.code());
+        updateLink.setText(context.getString(switch (snapshot.downloadState()) {
+            case "downloading" -> R.string.receiver_update_downloading;
+            case "ready" -> R.string.receiver_update_install;
+            case "failed", "conflict" -> R.string.receiver_update_retry;
+            default -> R.string.receiver_update_available;
+        }, snapshot.releaseTag()));
+        updateLink.setEnabled(!snapshot.downloadState().equals("downloading"));
+        updateLink.setVisibility(!snapshot.busy() && !snapshot.releaseTag().isEmpty() ? VISIBLE : GONE);
         orientation.setEnabled(snapshot.online() && !snapshot.busy());
         orientation.setAlpha(orientation.isEnabled() ? 1f : 0.65f);
         var current = snapshot.mode();
