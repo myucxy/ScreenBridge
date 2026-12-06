@@ -164,6 +164,14 @@ func (a *Agent) allowControlLocked(w http.ResponseWriter, r *http.Request, legac
 	}
 	now := time.Now()
 	a.expireLeaseLocked(now)
+	if a.updating {
+		fail(w, 503, "UPDATE_IN_PROGRESS")
+		return false
+	}
+	if resOwner := a.activeResumeOwnerLocked(now); resOwner != "" && resOwner != owner {
+		fail(w, 409, "RECEIVER_IN_USE")
+		return false
+	}
 	if a.lease.owner != "" && a.lease.owner != owner {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return false
@@ -216,6 +224,14 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 	}
 	now := time.Now()
 	a.expireLeaseLocked(now)
+	if a.updating {
+		fail(w, 503, "UPDATE_IN_PROGRESS")
+		return
+	}
+	if resOwner := a.activeResumeOwnerLocked(now); resOwner != "" && resOwner != owner {
+		fail(w, 409, "RECEIVER_IN_USE")
+		return
+	}
 	if !shortpair.ValidHex(id, 48) {
 		fail(w, 422, "INVALID_REQUEST")
 		return
@@ -223,6 +239,9 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 	if a.lease.owner != "" && (a.lease.owner != owner || a.lease.peer != peer || subtle.ConstantTimeCompare([]byte(a.lease.id), []byte(id)) != 1) {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return
+	}
+	if a.resumeReserve.Owner == owner {
+		a.clearResumeReservationLocked()
 	}
 	a.takeLeaseLocked(owner, peer, id, now)
 	a.leaseExplicit = true

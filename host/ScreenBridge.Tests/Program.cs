@@ -796,6 +796,8 @@ try
             Require(!Children(settings).OfType<ComboBox>().Single(c=>c.Name=="DisplayMode").Enabled,"Receiver settings should be disabled without a receiver");
             Require(Children(settings).OfType<Button>().Any(button=>button.Name=="PrepareWindows"&&button.Text=="Prepare Windows"&&button.Enabled),
                 "Windows setup should remain available without a receiver");
+            Require(Children(settings).OfType<Button>().Any(button=>button.Name=="UploadLocalDebButton"&&!button.Enabled),
+                "Receiver update actions must be disabled without a receiver");
         });
         Require(window.Text=="ScreenBridge"&&Children(window).OfType<Button>().Any(c=>c.Text=="Add receiver"),"Live English update failed");
         Require(UiLanguage.State("paused")=="Paused"&&new BoxRequestException("AUTH_EXPIRED").Message.Contains("Pair again"),"English status or error missing");
@@ -808,10 +810,58 @@ try
         Require(window.Text=="屏桥 · ScreenBridge"&&File.ReadAllText(setting)=="zh-CN","Chinese switch back failed");
     }
 }
-finally{if(File.Exists(Path.Combine(languageTest.FullName,"language.txt")))File.Delete(Path.Combine(languageTest.FullName,"language.txt"));languageTest.Delete();}
+finally{if(File.Exists(Path.Combine(languageTest.FullName,"language.txt")))File.Delete(Path.Combine(languageTest.FullName,"language.txt"));languageTest.Delete(recursive:true);}
+
+// Version comparison, Release parsing, and Self-Update atomic swap tests
+Require(UpdateVersion.CompareSemVer("0.2.1-dev1","0.2.1-dev2")<0&&UpdateVersion.CompareSemVer("0.2.1-dev2","0.2.1")<0&&UpdateVersion.CompareSemVer("0.2.1","0.2.2")<0,
+    "SemVer ordering failed");
+Require(UpdateVersion.CompareDebian("0.2.1~dev4-1","0.2.1-1")<0&&UpdateVersion.CompareDebian("0.2.1~dev4-1","0.2.1~dev10-1")<0,
+    "Debian version ordering failed");
+Require(UpdateVersion.ExtractDebVersion("wyse-3040-receiver_0.2.1.dev4-1_amd64.deb")=="0.2.1~dev4-1","Debian asset version extraction failed");
+using(var relDoc=System.Text.Json.JsonDocument.Parse("""
+[
+  {"tag_name":"v0.2.2-dev1","name":"v0.2.2-dev1","body":"pre","html_url":"https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.2-dev1","prerelease":true,"draft":false,"published_at":"2026-12-06T00:00:00Z","assets":[
+    {"name":"ScreenBridge-0.2.2-dev1-Windows-x64.exe","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/ScreenBridge-0.2.2-dev1-Windows-x64.exe","size":1000},
+    {"name":"wyse-3040-receiver_0.2.2.dev1-1_amd64.deb","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/wyse-3040-receiver_0.2.2.dev1-1_amd64.deb","size":500},
+    {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/SHA256SUMS.txt","size":100},
+    {"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/SHA256SUMS.txt.sig","size":90}
+  ]},
+  {"tag_name":"v0.2.1","name":"v0.2.1","body":"stable","html_url":"https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.1","prerelease":false,"draft":false,"published_at":"2026-12-05T00:00:00Z","assets":[]}
+]
+"""))
+{
+    var parsed=UpdateService.ParseReleasesJson(relDoc.RootElement);
+    Require(UpdateService.SelectLatest(parsed,includePrereleases:false)?.TagName=="v0.2.1","Stable channel selected prerelease");
+    var pre=UpdateService.SelectLatest(parsed,includePrereleases:true);
+    Require(pre?.TagName=="v0.2.2-dev1"&&pre.WindowsAsset?.Name=="ScreenBridge-0.2.2-dev1-Windows-x64.exe"&&pre.ReceiverDebVersion=="0.2.2~dev1-1"&&pre.SignatureAsset is not null,
+        "Prerelease channel or asset parsing failed");
+}
+var swapDir=Directory.CreateTempSubdirectory("screenbridge-swap-");
+try
+{
+    var target=Path.Combine(swapDir.FullName,"ScreenBridge.exe");
+    var staged=Path.Combine(swapDir.FullName,"staged.exe");
+    File.WriteAllText(target,"OLD-VERSION-BINARY");
+    File.WriteAllText(staged,"NEW-VERSION-BINARY");
+    var expectedSha=SelfUpdateManager.ComputeSha256(staged);
+    // Hash mismatch must abort without modifying target.
+    Require(SelfUpdateManager.ExecuteSwap("Local\\nonexistent-event",target,staged,new string('0',64),relaunch:false,deelevate:false,requireSelfPath:false)==3&&File.ReadAllText(target)=="OLD-VERSION-BINARY",
+        "Self-update swap did not reject mismatched SHA-256");
+    // Disallowed target filename must be blocked.
+    var badTarget=Path.Combine(swapDir.FullName,"notepad.exe");
+    Require(SelfUpdateManager.ExecuteSwap("Local\\nonexistent-event",badTarget,staged,expectedSha,relaunch:false,deelevate:false,requireSelfPath:false)==6,
+        "Self-update swap allowed overwriting non-ScreenBridge filename");
+    // Valid swap replaces target cleanly.
+    Require(SelfUpdateManager.ExecuteSwap("Local\\nonexistent-event",target,staged,expectedSha,relaunch:false,deelevate:false,requireSelfPath:false)==0&&
+        File.ReadAllText(target)=="NEW-VERSION-BINARY",
+        "Self-update atomic swap failed");
+}
+finally { swapDir.Delete(recursive:true); }
+
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
 Console.WriteLine("Passed: Windows Chinese/English interface switch and saved language reload.");
 Console.WriteLine("Passed: automatic retry backoff, stable recovery, and pause isolation.");
+Console.WriteLine("Passed: release version ordering, channel selection, and atomic self-update swap.");
 
 static class DashboardSnapshot
 {

@@ -21,6 +21,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Verify no private keys or secret directories are tracked
+        run: |
+          set -euo pipefail
+          LEAKED="$(git ls-files | grep -Ei '(^|/)\.secrets(-DO-NOT-COMMIT)?(/|$)|(^|/)release-signing\.key$|\.(key|pem|priv)$' || true)"
+          if [[ -n "${LEAKED}" ]]; then
+            echo "::error::Forbidden secret or private key files detected in Git tree: ${LEAKED}"
+            exit 1
+          fi
+
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -38,8 +47,12 @@ jobs:
         working-directory: receiver
         run: |
           set -euo pipefail
+          DEB_VERSION="$(awk -F': ' '/^Version:/ {print $2; exit}' control)"
           GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
-            go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/wyse-receiver-agent .
+            go build -buildvcs=false -trimpath -ldflags="-s -w -X main.agentVersion=${DEB_VERSION}" -o /tmp/wyse-receiver-agent .
+          GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
+            go build -buildvcs=false -trimpath -ldflags="-s -w" -o /tmp/apply-update ./cmd/screenbridge-apply-update
+          sudo visudo -cf packaging/screenbridge-updater.sudoers
           python3 -B -c "
           import receiver, tempfile
           from pathlib import Path
@@ -51,8 +64,9 @@ jobs:
               assert p.read_text(encoding='utf-8') == 'zh-CN\n'
           print('receiver.py checks passed')
           "
-          python3 build.py /tmp/wyse-3040-receiver-ci.deb --agent /tmp/wyse-receiver-agent
+          python3 build.py /tmp/wyse-3040-receiver-ci.deb --agent /tmp/wyse-receiver-agent --apply-update /tmp/apply-update
           dpkg-deb --info /tmp/wyse-3040-receiver-ci.deb
+          dpkg-deb --contents /tmp/wyse-3040-receiver-ci.deb | grep -E 'apply-update|screenbridge-updater|release-signing\.pub'
 
   verify-windows:
     name: Verify Windows Host (.NET 10)

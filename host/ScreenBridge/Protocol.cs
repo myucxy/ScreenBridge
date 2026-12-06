@@ -14,8 +14,13 @@ public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mo
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
     string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
     string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null);
+public sealed record StagedUpdateInfo(string Version, string Asset, string Sha256, string StagedAt, string Source, string? JobId = null);
+public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
+public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);
+public sealed record UpdateApplyResponse(bool Ok, string JobId, string Version);
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
-    bool ShortPairing=false, bool ExclusiveSession=false);
+    bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
+    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
 public sealed record VideoPairing(string VideoPin);
 
@@ -56,13 +61,13 @@ public sealed class BoxClient : IDisposable
         var expected=Convert.FromHexString(fingerprint);
         var handler=new HttpClientHandler { UseProxy=false, AllowAutoRedirect=false, ServerCertificateCustomValidationCallback=(_,cert,_,_)=>
             cert!=null && CryptographicOperations.FixedTimeEquals(expected,SHA256.HashData(cert.PublicKey.ExportSubjectPublicKeyInfo())) };
-        _http=new HttpClient(handler) { BaseAddress=new Uri($"https://{address}:47995"), Timeout=TimeSpan.FromSeconds(23) };
+        _http=new HttpClient(handler) { BaseAddress=new Uri($"https://{address}:47995"), Timeout=Timeout.InfiniteTimeSpan };
         _token=token;
         Address=address;
         Fingerprint=fingerprint;
     }
     internal BoxClient AtAddress(System.Net.IPAddress address)=>new(address.ToString(),Fingerprint,_token);
-    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null)
+    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null)
     {
         using var request=new HttpRequestMessage(method,path);
         if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
@@ -71,10 +76,12 @@ public sealed class BoxClient : IDisposable
         lock(_leaseLock)lease=leaseOverride??_lease?.Id;
         if(lease is not null)request.Headers.Add(LeaseHeader,lease);
         if(payload!=null) request.Content=JsonContent.Create(payload, options:Json);
-        using var response=await _http.SendAsync(request,cancellation).ConfigureAwait(false);
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(timeout??TimeSpan.FromSeconds(23));
+        using var response=await _http.SendAsync(request,deadline.Token).ConfigureAwait(false);
         if(!response.IsSuccessStatusCode)
         {
-            var body=await response.Content.ReadAsStringAsync(cancellation).ConfigureAwait(false);
+            var body=await response.Content.ReadAsStringAsync(deadline.Token).ConfigureAwait(false);
             string? code=null;
             try
             {
@@ -85,7 +92,7 @@ public sealed class BoxClient : IDisposable
             catch(JsonException) { }
             throw new BoxRequestException(string.IsNullOrWhiteSpace(code) ? $"HTTP {(int)response.StatusCode}" : code);
         }
-        return (await response.Content.ReadFromJsonAsync<T>(Json,cancellation).ConfigureAwait(false)) ?? throw new InvalidOperationException(UiLanguage.Text("接收端未返回有效数据。", "The receiver returned no valid data."));
+        return (await response.Content.ReadFromJsonAsync<T>(Json,deadline.Token).ConfigureAwait(false)) ?? throw new InvalidOperationException(UiLanguage.Text("接收端未返回有效数据。", "The receiver returned no valid data."));
     }
     public Task<BoxInfo> Info(CancellationToken cancellation=default)=>Send<BoxInfo>(HttpMethod.Get,"/v1/info",cancellation:cancellation);
     public async Task<string> Pair(string pin,CancellationToken cancellation=default)
@@ -121,6 +128,43 @@ public sealed class BoxClient : IDisposable
         [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] Profile? StreamProfile = null);
     public Task<BoxStatus> Stop(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Post,"/v1/session/stop",cancellation:cancellation);
     public Task<Dictionary<string,object>> Unpair(CancellationToken cancellation=default)=>Send<Dictionary<string,object>>(HttpMethod.Post,"/v1/unpair",cancellation:cancellation);
+    internal Task<UpdateStageResponse> FetchReceiverUpdate(string tag,string asset,string? version=null,CancellationToken cancellation=default)=>
+        Send<UpdateStageResponse>(HttpMethod.Post,"/v3/update/fetch",new {tag,asset,version},cancellation,timeout:TimeSpan.FromSeconds(45));
+    internal async Task<UpdateStageResponse> StageReceiverUpdate(string debPath,string assetName,string? version,byte[] sumsBytes,byte[] sigBytes,CancellationToken cancellation=default)
+    {
+        await using var file=File.OpenRead(debPath);
+        using var request=new HttpRequestMessage(HttpMethod.Post,"/v3/update/stage");
+        if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
+        request.Headers.Add("X-ScreenBridge-Client","3");
+        request.Headers.Add("X-ScreenBridge-Update-Asset",assetName);
+        if(!string.IsNullOrWhiteSpace(version))request.Headers.Add("X-ScreenBridge-Update-Version",version);
+        request.Headers.Add("X-ScreenBridge-Update-Sums",Convert.ToBase64String(sumsBytes));
+        request.Headers.Add("X-ScreenBridge-Update-Sig",Convert.ToBase64String(sigBytes));
+        request.Content=new StreamContent(file);
+        request.Content.Headers.ContentType=new("application/octet-stream");
+        using var uploadTimeout=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        uploadTimeout.CancelAfter(TimeSpan.FromSeconds(85));
+        using var response=await _http.SendAsync(request,uploadTimeout.Token).ConfigureAwait(false);
+        if(!response.IsSuccessStatusCode)
+        {
+            var body=await response.Content.ReadAsStringAsync(uploadTimeout.Token).ConfigureAwait(false);
+            string? code=null;
+            try
+            {
+                using var doc=JsonDocument.Parse(body);
+                if(doc.RootElement.ValueKind==JsonValueKind.Object&&doc.RootElement.TryGetProperty("error",out var err)&&err.ValueKind==JsonValueKind.String)
+                    code=err.GetString();
+            }
+            catch(JsonException) { }
+            throw new BoxRequestException(string.IsNullOrWhiteSpace(code) ? $"HTTP {(int)response.StatusCode}" : code);
+        }
+        return (await response.Content.ReadFromJsonAsync<UpdateStageResponse>(Json,uploadTimeout.Token).ConfigureAwait(false))
+            ?? throw new InvalidOperationException(UiLanguage.Text("接收端未返回有效数据。","The receiver returned no valid data."));
+    }
+    internal Task<UpdateApplyResponse> ApplyReceiverUpdate(CancellationToken cancellation=default)=>
+        Send<UpdateApplyResponse>(HttpMethod.Post,"/v3/update/apply",cancellation:cancellation);
+    internal Task<Dictionary<string,bool>> CancelStagedReceiverUpdate(CancellationToken cancellation=default)=>
+        Send<Dictionary<string,bool>>(HttpMethod.Delete,"/v3/update/stage",cancellation:cancellation);
     internal bool HasLease { get { lock(_leaseLock)return _lease is not null; } }
 
     internal async Task AcquireLease(CancellationToken cancellation)
@@ -198,6 +242,8 @@ public sealed class BoxClient : IDisposable
         if(ended is null)return;
         await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/release",cancellation:cancellation,leaseOverride:ended).ConfigureAwait(false);
     }
+
+    internal void ClearLocalLease()=>EndLease();
 
     string? EndLease()
     {

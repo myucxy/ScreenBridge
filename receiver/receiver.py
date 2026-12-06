@@ -206,7 +206,11 @@ def diagnostics():
             if any(k in line for k in ("DPMS", "Monitor is", "Standby:")):
                 print(line.strip())
     bundled = Path("/usr/lib/screenbridge/moonlight-output")
-    print(f"bundled_player={bundled} exists={bundled.is_file()}")
+    preserved = Path("/usr/local/lib/screenbridge/moonlight-output")
+    print(f"bundled_player={bundled} exists={bundled.is_file()} preserved={preserved.is_file()}")
+    last_upd = Path("/var/lib/screenbridge/status/last-update.json")
+    if last_upd.is_file():
+        print(f"last_update={last_upd.read_text(encoding='utf-8', errors='replace').strip()}")
     player_log = DATA / "player.log"
     if player_log.is_file():
         tail = player_log.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]
@@ -472,7 +476,9 @@ def show_standby(fullscreen):
         if session:
             state = session["state"]
             issue = session.get("last_error")
-        if not state:
+        if snapshot.get("updating"):
+            title, badge = tr("正在升级接收端", "Updating receiver"), tr("升级中", "Updating")
+        elif not state:
             title, badge = tr("正在启动", "Starting up"), tr("接收服务", "Receiver service")
         elif not paired:
             title, badge = tr("配对接收端", "Pair this receiver"), tr("首次连接", "First connection")
@@ -490,7 +496,9 @@ def show_standby(fullscreen):
         text(18, 195, badge, 19, accent, "bold")
         text(0, 230, title, 50, weight="bold", wrap=750)
         hint = error_label(issue) if issue else tr("在 Windows 的屏桥窗口发起连接。", "Connect from the ScreenBridge window on Windows.")
-        if not paired and state and not issue:
+        if snapshot.get("updating"):
+            hint = tr("请勿断电，升级完成后将自动重新加载等待页。", "Do not power off; the screen will reload automatically.")
+        elif not paired and state and not issue:
             hint = tr("在 Windows 添加此接收端并输入右侧配对码。", "Add this receiver in Windows and enter the pairing code on the right.")
         text(0, 312, hint, 21, "#ffcf9e" if issue else muted, wrap=742)
 
@@ -541,8 +549,13 @@ def show_standby(fullscreen):
             footer = tr("首次配对完成前，屏幕保持亮起", "The screen stays on until the first pairing is complete")
         else:
             footer = ""
+        staged_update = snapshot.get("staged_update") if isinstance(snapshot.get("staged_update"), dict) else None
+        staged_ver = staged_update.get("version") if staged_update else None
+        if staged_ver and not snapshot.get("updating"):
+            update_note = tr(f"已就绪新版本 {staged_ver} · 重启后自动升级", f"Update ready ({staged_ver}) · installs on reboot")
+            footer = f"{update_note}   ·   {footer}" if footer else update_note
         rect(0, 624, 1040, 1, "#27425d")
-        text(0, 647, footer, 17, muted, wrap=850)
+        text(0, 647, footer, 17, accent if staged_ver and not snapshot.get("updating") else muted, wrap=850, tag="footer-text")
         text(1040, 647, "Wyse 3040", 17, muted, anchor="ne")
         if not secondary:
             panel.tag_raise("controls")

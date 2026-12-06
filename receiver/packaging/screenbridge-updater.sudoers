@@ -1,0 +1,3 @@
+# Allow ScreenBridge receiver session users to trigger the verified on-demand updater unit only.
+Defaults!/usr/bin/systemctl env_reset, secure_path="/usr/sbin:/usr/bin:/sbin:/bin"
+%screenbridge-update ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block screenbridge-apply-now.service

@@ -9,8 +9,41 @@ namespace ScreenBridge;
 static class ShortPairing
 {
     internal sealed record Result(string? Fingerprint,string? Token,string? DeviceId,string? Error);
+    internal sealed record VerifiedSums(bool Ok,Dictionary<string,string>? Entries,Dictionary<string,string>? Meta,string? Error);
     const string Resource = "ScreenBridge.Pairing";
     static readonly JsonSerializerOptions Wire = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower };
+
+    internal static async Task<VerifiedSums> VerifyUpdateSignature(string settings,byte[] sumsBytes,byte[] sigBytes,string? pubOverride=null,CancellationToken cancellation=default)
+    {
+        var executable=await Task.Run(()=>Extract(settings),cancellation);
+        var start=new ProcessStartInfo(executable,"--verify-update")
+        {
+            UseShellExecute=false, CreateNoWindow=true, RedirectStandardInput=true,
+            RedirectStandardOutput=true
+        };
+        using var process=Process.Start(start)??throw new InvalidOperationException("UPDATE_VERIFY_HELPER_FAILED");
+        try
+        {
+            var payload=JsonSerializer.Serialize(new
+            {
+                sums_base64=Convert.ToBase64String(sumsBytes),
+                sig_base64=Convert.ToBase64String(sigBytes),
+                pub_override=pubOverride??""
+            });
+            await process.StandardInput.WriteLineAsync(payload.AsMemory(),cancellation);
+            process.StandardInput.Close();
+            var response=await process.StandardOutput.ReadToEndAsync(cancellation);
+            await process.WaitForExitAsync(cancellation);
+            if(process.ExitCode!=0||response.Length>65536)throw new InvalidOperationException("UPDATE_SIGNATURE_INVALID");
+            var outcome=JsonSerializer.Deserialize<VerifiedSums>(response,Wire)??throw new InvalidOperationException("UPDATE_SIGNATURE_INVALID");
+            if(!outcome.Ok)throw new InvalidOperationException(outcome.Error??"UPDATE_SIGNATURE_INVALID");
+            return outcome;
+        }
+        finally
+        {
+            if(!process.HasExited)try{process.Kill();}catch(InvalidOperationException){}
+        }
+    }
 
     internal static async Task<Result> Pair(string settings,IPAddress address,string code,CancellationToken cancellation)
     {

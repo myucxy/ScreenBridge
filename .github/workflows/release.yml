@@ -96,14 +96,17 @@ jobs:
           go test -race ./...
           go vet ./...
           mkdir -p ../dist/receiver
-          GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
-            go build -buildvcs=false -trimpath -ldflags="-s -w" -o ../dist/receiver/wyse-receiver-agent .
           DEB_VERSION="$(awk -F': ' '/^Version:/ {print $2; exit}' control)"
+          GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
+            go build -buildvcs=false -trimpath -ldflags="-s -w -X main.agentVersion=${DEB_VERSION}" -o ../dist/receiver/wyse-receiver-agent .
+          GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
+            go build -buildvcs=false -trimpath -ldflags="-s -w" -o ../dist/receiver/apply-update ./cmd/screenbridge-apply-update
+          sudo visudo -cf packaging/screenbridge-updater.sudoers
           DEB_PATH="../dist/receiver/wyse-3040-receiver_${DEB_VERSION}_amd64.deb"
           if [[ -f ../assets/receiver/moonlight-output-final ]]; then
-            python3 build.py "${DEB_PATH}" ../assets/receiver/moonlight-output-final --agent ../dist/receiver/wyse-receiver-agent
+            python3 build.py "${DEB_PATH}" ../assets/receiver/moonlight-output-final --agent ../dist/receiver/wyse-receiver-agent --apply-update ../dist/receiver/apply-update
           else
-            python3 build.py "${DEB_PATH}" --agent ../dist/receiver/wyse-receiver-agent
+            python3 build.py "${DEB_PATH}" --agent ../dist/receiver/wyse-receiver-agent --apply-update ../dist/receiver/apply-update
           fi
           dpkg-deb --info "${DEB_PATH}"
           # GitHub normalizes tildes in asset names. Hash the name users will download.
@@ -192,18 +195,38 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Setup Go for release signing
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: dist
+      - name: Generate and sign SHA256SUMS.txt
+        env:
+          SCREENBRIDGE_SIGNING_KEY: ${{ secrets.SCREENBRIDGE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          sha256sum *.exe *.deb > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (
+            cd dist
+            echo "# min_capture_version: 2026.914.233613" > SHA256SUMS.txt
+            sha256sum *.exe *.deb >> SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          if [[ -n "${SCREENBRIDGE_SIGNING_KEY}" ]]; then
+            (
+              cd receiver
+              go run ./cmd/screenbridge-sign sign -in ../dist/SHA256SUMS.txt -out ../dist/SHA256SUMS.txt.sig
+              go run ./cmd/screenbridge-sign verify -in ../dist/SHA256SUMS.txt -sig ../dist/SHA256SUMS.txt.sig
+            )
+          else
+            echo "::warning::SCREENBRIDGE_SIGNING_KEY secret is not configured; SHA256SUMS.txt.sig was not generated."
+          fi
 
       - name: Create and push Git tag if needed
         if: "!startsWith(github.ref, 'refs/tags/')"
@@ -258,7 +281,11 @@ jobs:
           if [[ "${VERSION}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          gh release create "${TAG}" dist/*.exe dist/*.deb dist/SHA256SUMS.txt \
+          ASSETS=(dist/*.exe dist/*.deb dist/SHA256SUMS.txt)
+          if [[ -f dist/SHA256SUMS.txt.sig ]]; then
+            ASSETS+=(dist/SHA256SUMS.txt.sig)
+          fi
+          gh release create "${TAG}" "${ASSETS[@]}" \
             --title "ScreenBridge ${TAG}" \
             --notes-file "$NOTES_FILE" \
             ${PRERELEASE_FLAG}

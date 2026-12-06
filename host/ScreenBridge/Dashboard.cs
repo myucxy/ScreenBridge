@@ -94,6 +94,7 @@ sealed partial class MainWindow
         side.Controls.Add(receiverNavHeader,0,1);
         side.Controls.Add(_receiverNavigation,0,2);
         var settings=new RoundedButton { Name="OpenSettings", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
+        _openSettingsButton=settings;
         Bind(settings,"设置","Settings");
         settings.Click+=(_,_)=>OpenSettings();
         _actionButtons.Add(settings);
@@ -342,8 +343,10 @@ sealed partial class MainWindow
         var pages=new Panel { Dock=DockStyle.Fill, Margin=Padding.Empty, AutoScroll=true };
         layout.Controls.Add(pages,0,1);
 
-        var general=new RoundedCard { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(18,16,18,18), Margin=Padding.Empty, HighlightColor=ScreenBridgeTheme.PanelRaised };
+        var general=new TableLayoutPanel { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
         general.ColumnStyles.Add(new(SizeType.Percent,100));
+        var languageCard=new RoundedCard { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(18,16,18,18), Margin=Padding.Empty, HighlightColor=ScreenBridgeTheme.PanelRaised };
+        languageCard.ColumnStyles.Add(new(SizeType.Percent,100));
         var languageHeading=SectionTitle("界面语言","Interface language");
         var languageDesc=new Label { AutoSize=true, Margin=new Padding(0,0,0,12) };
         Bind(languageDesc,"切换后立即生效，并自动保存在本机设置中。","Changes apply immediately and are saved on this computer.");
@@ -358,12 +361,14 @@ sealed partial class MainWindow
             UpdateSettingsChoice(chinese,Current=="zh-CN");
             UpdateSettingsChoice(english,Current=="en");
         });
-        general.Controls.Add(languageHeading,0,0);
-        general.Controls.Add(languageDesc,0,1);
-        general.Controls.Add(languages,0,2);
-        general.SizeChanged+=(_,_)=>languageDesc.MaximumSize=new Size(Math.Max(1,general.ClientSize.Width-general.Padding.Horizontal),0);
+        languageCard.Controls.Add(languageHeading,0,0);
+        languageCard.Controls.Add(languageDesc,0,1);
+        languageCard.Controls.Add(languages,0,2);
+        languageCard.SizeChanged+=(_,_)=>languageDesc.MaximumSize=new Size(Math.Max(1,languageCard.ClientSize.Width-languageCard.Padding.Horizontal),0);
+        general.Controls.Add(languageCard,0,0);
+        general.Controls.Add(BuildClientUpdateCard(),0,1);
 
-        _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
+        _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(0,0,8,4), Margin=Padding.Empty };
         _advanced.ColumnStyles.Add(new(SizeType.Percent,100));
         BuildAdvanced();
         pages.Controls.Add(_advanced);
@@ -410,11 +415,11 @@ sealed partial class MainWindow
             _hostStatus.ForeColor=ScreenBridgeTheme.SecondaryInk;
             _dpi.ForeColor=ScreenBridgeTheme.SecondaryInk;
             _idleLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
-            foreach(var divider in Children(_advanced).Where(c=>c.Tag is "SettingsDivider"))
+            foreach(var divider in Children(pages).Where(c=>c.Tag is "SettingsDivider"))
                 divider.BackColor=ScreenBridgeTheme.SubtleDivider;
-            foreach(var helper in Children(_advanced).OfType<Label>().Where(c=>c.Tag is "SettingsHint"))
+            foreach(var helper in Children(pages).OfType<Label>().Where(c=>c.Tag is "SettingsHint"))
                 helper.ForeColor=ScreenBridgeTheme.Muted;
-            foreach(var fieldLabel in Children(_advanced).OfType<Label>().Where(c=>c.Tag is "SettingsFieldLabel"))
+            foreach(var fieldLabel in Children(pages).OfType<Label>().Where(c=>c.Tag is "SettingsFieldLabel"))
                 fieldLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
         }
         ShowSettingsPage(false);
@@ -456,6 +461,7 @@ sealed partial class MainWindow
         if(_settingsWindow.Visible)return;
         _settingsStatus.Text="";
         UpdateSettingsReceiver(_client?.Address.ToString());
+        RefreshUpdateUi();
         try { _settingsWindow.ShowDialog(this); }
         finally { if(!IsDisposed&&Controls.Find("OpenSettings",true).FirstOrDefault() is {CanFocus:true} entry)entry.Focus(); }
     }
@@ -509,6 +515,7 @@ sealed partial class MainWindow
             _settingsReceiver.ForeColor=address is null?ScreenBridgeTheme.Muted:ScreenBridgeTheme.LiveInk;
         }
         foreach(var control in _receiverSettings)control.Enabled=address is not null&&!_userBusy;
+        RefreshUpdateUi();
     }
 
     void BuildAdvanced()
@@ -640,7 +647,8 @@ sealed partial class MainWindow
         toolsCard.Controls.Add(dangerRow,0,3);
         _receiverSettings.Add(unpair);
 
-        _advanced.Controls.Add(toolsCard,0,2);
+        _advanced.Controls.Add(BuildReceiverUpdateCard(),0,2);
+        _advanced.Controls.Add(toolsCard,0,3);
     }
 
     void UpdateReceiverPicker()

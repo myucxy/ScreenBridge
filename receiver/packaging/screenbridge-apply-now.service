@@ -1,0 +1,8 @@
+[Unit]
+Description=ScreenBridge Receiver On-Demand Updater
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/screenbridge/apply-update --now
+TimeoutStartSec=120s

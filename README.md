@@ -45,10 +45,10 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ### 1. 准备两端和局域网
 
-将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对需要两端都支持新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.1-dev1)
+将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.1-dev2)
 
-- **Windows 客户端** `ScreenBridge-0.2.1-dev1-Windows-x64.exe` 适用于 Windows 10 22H2 和 Windows 11 x64。GitHub 包内置 .NET 10 运行时和六位码配对组件，Sunshine 和虚拟显示驱动单独准备。
-- **Debian 13 接收端** `wyse-3040-receiver_0.2.1.dev4-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。Debian 包内版本 `0.2.1~dev4-1` 独立编号，和 Windows 客户端同属上面的 Release。用于逐屏串流的修补版 Moonlight 单独准备。
+- **Windows 客户端** `ScreenBridge-0.2.1-dev2-Windows-x64.exe` 适用于 Windows 10 22H2 和 Windows 11 x64。GitHub 包内置 .NET 10 运行时、六位码配对与 Ed25519 更新验签组件，Sunshine 和虚拟显示驱动单独准备。
+- **Debian 13 接收端** `wyse-3040-receiver_0.2.1.dev5-1_amd64.deb` 搭配 Debian `i965-va-driver-shaders`。Debian 包内版本 `0.2.1~dev5-1` 独立编号，和 Windows 客户端同属上面的 Release。用于逐屏串流的修补版 Moonlight 单独准备。
 
 已有离线一体包时，使用一体包准备 Windows 串流环境，并在 Debian 安装随包提供的完整 `.deb`。公开版与离线一体包的区别见 [接收端安装说明](receiver/README.md) 和下文的「本地构建与测试」。
 
@@ -58,7 +58,7 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ```bash
 sudo apt update
-sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1.dev4-1_amd64.deb
+sudo apt install i965-va-driver-shaders ./wyse-3040-receiver_0.2.1.dev5-1_amd64.deb
 ```
 
 使用公开版做单屏联调时，以运行接收端的普通用户执行 `wyse-receiver fetch` 下载并校验官方 Moonlight。手里已有官方 AppImage 时可用 `wyse-receiver fetch --from-file ./Moonlight-6.2.0-x86_64.AppImage`。做独立逐屏扩展时，使用随本地完整 `.deb` 提供的修补版播放器。
@@ -82,6 +82,7 @@ startx /usr/bin/wyse-receiver-session -- :0
 - **电源与显示方式** 「跟随 Windows 熄屏和唤醒」在默认方案区。语言在「设置 → 常规」，复制主屏、Windows 准备、窗口召回和闲置熄屏在「设置 → 设备与诊断」。
 - **配对码过期或接收端使用中** 配对码约每两分钟轮换，成功配对后也会更新，请读取等待页上的新码。接收端可配对多台电脑，扩展时由一台电脑独占。按钮显示「接收端使用中」时暂不可用，等正在使用的电脑断开后再连接。
 - **Sunshine 视频配对** 使用公开版和单独安装的 Sunshine 时，如提示需要视频配对，可从「设置 → 设备与诊断 → 视频配对」发起，按 Windows 提示在 Sunshine 的 PIN 页面输入视频配对码。
+- **版本更新检测与双端升级** 在「设置 → 常规 → 软件更新」可检测 GitHub Releases 并通过 Ed25519 签名校验下载 Windows 客户端更新（下载后由用户自主选择立即重启更新或退出时更新）。在「设置 → 设备与诊断 → 接收端更新」可推送接收端更新（优先接收端直连下载，无外网自动回退由 Windows 下载上传；支持下次重启自动升级或立即会话热重载升级并在升级后自动恢复原投屏）。
 - **接收端读不到或画面起不来** 先核对同一局域网、接收端 IPv4 和两端版本，再查看 Windows「设备与诊断 → 串流日志」。可在接收端以普通用户运行 `wyse-receiver diagnose` 核对显示模式和硬件解码。
 
 ## 目录结构
@@ -102,7 +103,7 @@ startx /usr/bin/wyse-receiver-session -- :0
 ### 使用统一脚本（Windows 推荐）
 ```powershell
 .\scripts\Build-ScreenBridge.ps1 -Target Verify
-.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.1-dev1
+.\scripts\Build-ScreenBridge.ps1 -Target All -WindowsVersion 0.2.1-dev2
 ```
 候选包按时间戳输出到 `work/builds/`，验收后再移入 `outputs/`。
 
@@ -125,7 +126,7 @@ startx /usr/bin/wyse-receiver-session -- :0
   dotnet work/tests/ScreenBridge.Tests.dll
   dotnet publish host/ScreenBridge/ScreenBridge.csproj -c Release -r win-x64 --self-contained true `
     -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
-    -p:DebugType=None -p:Version=0.2.1-dev1 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
+    -p:DebugType=None -p:Version=0.2.1-dev2 "-p:ScreenBridgePairingHelper=$helper" -o work/publish
   ```
 - **接收端界面语言检查**（在 Wyse Xorg 会话内运行）：
   ```bash

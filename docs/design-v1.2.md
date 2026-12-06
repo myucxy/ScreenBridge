@@ -571,3 +571,39 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
 - **圆角背景承接**：`RoundedGeometry.PaintBackdrop` 沿控件父级定位最近的 `RoundedCard`，通过客户区坐标映射重绘祖先纯色或渐变表面（带圆角路径裁剪），使圆角按钮、状态徽章与 `PlanSwitch` 开关在渐变顶栏与「默认方案」卡片上不再出现异色矩形底框；子控件在卡片尺寸或自身位置变更时主动刷新，主操作按钮跳过同色描边以消除边缘毛刺。
 - **设置页信息层级与深色下拉框**：「屏桥设置」按「界面语言」（常规页）与「显示与模式」「接收端电源」「Windows 环境与诊断」（设备与诊断页三张卡片）分组，区分正文（`Ink`）、次级标签（`SecondaryInk`）、辅助说明（`Muted`）、细分隔线（`SubtleDivider`）、禁用态与危险操作区（「取消配对」独立深红按钮）。新增继承自 `ComboBox` 的 `DarkComboBox` 消除原生白框与白底箭头，选中项增加左侧强调条，兼容运行期高对比度切换与高 DPI/系统字号缩放；`PlanSwitch` 重写 `GetPreferredSize` 支持多行换行与统一圆角焦点环。
 - **验证与审查**：通过实机只读界面验证（`--dashboard-readonly`）覆盖主界面与设置双页截图，经 `agy` CLI 独立审查并全部采纳修复，结果留存于 `work/agy-review/20261206-ui-rounding-and-settings-review.md`。
+
+## 19. 版本更新检测与双端自动升级
+
+本节定义 Windows 客户端与 Debian 13 接收端的 GitHub Release 版本检测、Ed25519 签名校验、客户端闭环自更新，以及接收端「自下载优先 + 客户端上传回退 + 下次重启/主动立即升级 + 升级后原投屏自动恢复」能力。
+
+### 19.1 更新源、通道与 Ed25519 签名校验
+
+- 更新源固定为 GitHub Releases（`myucxy/ScreenBridge`），Windows 端使用 `User-Agent` 与 `ETag` 缓存请求 Releases API，默认区分正式版通道与可选预发布测试版（Pre-release）通道（当前为 `-dev` 版本时默认开启预发布通道，正式版默认关闭）。
+- 每次发布产出 `SHA256SUMS.txt` 与对应 Ed25519 分离签名 `SHA256SUMS.txt.sig`（私钥保存在 GitHub Repository Secret `SCREENBRIDGE_SIGNING_KEY` 或本地受控离线目录，绝不入库）。公钥编译内嵌在 Windows 客户端及接收端只读路径 `/usr/share/screenbridge/release-signing.pub`（`0644 root:root`）；内网自签包可由本机 root 将额外公钥放入 `/etc/screenbridge/trusted-keys.d/`。
+- 两端在安装任何 `.exe` 或 `.deb` 前均强制完成 Ed25519 验签与 SHA-256 一致性校验，默认拒绝未签名、篡改或降级包。`SHA256SUMS.txt` 支持注释元数据 `# min_capture_version: ...`，用于离线一体包升级轻包时的采集组件兼容保护。
+
+### 19.2 触发入口与界面交互
+
+- **主界面左下「设置」按钮**：启动后后台静默检查更新（每天最多一次，断网静默跳过）；发现 Windows 或当前接收端有更新时仅显示轻量徽标（`设置 · 有更新`），绝不弹模态窗打断使用。
+- **「设置 → 常规」第 2 张卡片「软件更新」**：展示当前/最新版本、更新说明预览、`启动时自动检查更新` 与 `包含预发布测试版` 开关。下载校验完成后不强制重启，由用户自主点击「立即重启并更新」或「退出时自动更新」。
+- **「设置 → 设备与诊断」新增「接收端更新」卡片**：按当前选中接收端独立展示接收端版本与待重启暂存状态。提供「下载并下次重启升级」（无需二次确认，暂存后等待页角落显示「已就绪 vX.Y.Z · 重启后自动升级」轻提醒）、「下载并立即升级」（二次确认）、「上传本地 `.deb`…」，以及已暂存时的「立即安装已暂存版本」与「取消暂存」。
+
+### 19.3 Windows 客户端闭环自更新
+
+- 新 `.exe` 下载并验签后暂存于 `%LOCALAPPDATA%\ScreenBridge\updates\pending\`。用户确认更新时由暂存新 `.exe` 自身带 `--apply-self-update` 参数执行替换（程序入口最先处理，绕过单实例 `Local\ScreenBridge` 互斥体）。
+- 通过可继承等待句柄消除 PID 复用竞态（30 秒超时），采用 `.bak` 原子替换与指数退避重试应对杀软扫描短锁，新版本启动失败自动从 `.bak` 回滚；若安装在受保护目录（如 `Program Files`），提权替换后降权回普通用户拉起主程序；检测到系统关机/注销（`WM_ENDSESSION`）时跳过退出替换，保留待装包至下次启动。
+- 若用户正在投屏时点击「立即重启并更新」，优雅暂停当前会话并写入带 2 分钟 TTL 的一次性恢复标记（不含明文凭据），新版本启动后自动恢复原投屏连接。
+
+### 19.4 接收端智能获取、安全升级与会话恢复
+
+- **智能下载与回退**：
+  - `POST /v3/update/fetch` 仅接收经严格正则校验的 `tag` 与 `asset`。接收端使用自定义 `DialContext` 在解析 DNS 后过滤全部非公网 IP（含回环、内网、链路本地、IPv4-mapped IPv6）再直接拨号，重定向限定 `https://`、最多 3 跳且仅允许 `github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`，单包上限 32 MiB，连接超时 5 秒。
+  - 若接收端无外网或下载失败（返回 `503 UPDATE_DOWNLOAD_UNAVAILABLE`），Windows 端自动回退为由本机下载并经现有 HTTPS 通道上传至 `POST /v3/update/stage`。
+- **权限隔离与防提权**：
+  - `wyse-receiver-agent` 始终以普通用户运行。root 升级执行器 `/usr/lib/screenbridge/apply-update` 为独立编译的 Go 静态二进制，仅接受无外部路径参数的 `--boot`（供 `screenbridge-updater.service` 开机在 Xorg 前运行）和 `--now`（由 `sudoers` `0440` 白名单仅放行 `systemctl start --no-block screenbridge-apply-now.service`，脱离 `agent` 进程树并加 `flock` 防重入）。
+  - 执行器使用 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 打开暂存文件并 `fstat` 校验常规文件与大小，先检查 `/run` 剩余空间再复制到 `0700 root:root` 私有目录 `/run/screenbridge-updater/` 后执行 Ed25519 验签、`dpkg-deb` 包名/架构/防降级/防 SUID 审计及 `apt-get install -s --no-download` 离线依赖预检，通过后运行 `dpkg -i --force-confold`，结果原子写入 root 只读目录 `/var/lib/screenbridge/status/last-update.json`。
+- **修补版播放器保留与热重载恢复**：
+  - 当已装完整包存在 `/usr/lib/screenbridge/moonlight-output` 而新 `.deb` 不含该文件时，升级器先原子备份至 `/usr/local/lib/screenbridge/moonlight-output`（`agent` 按「包内优先、`/usr/local/lib` 回退」查找；未来升回完整包时自动清理旧备份）。
+  - 立即升级通过 `session.sh` 监听 `SIGUSR1` 仅重载 `agent` 与 `wyse-receiver`（不退出 `openbox`/Xorg，不整机 `reboot`）。
+  - 若他机持有独占租约，`POST /v3/update/apply` 返回 `409 RECEIVER_IN_USE` 拒绝立即升级（仍允许暂存待重启）；本机发起立即升级时锁定 `updating=true` 并写入 60 秒恢复期租约预留，升级后 Windows 校验 `/v1/info` 的新版本与 `last_update.status == "ok"` 后自动按原投屏配置恢复连接。
+  - 存量旧版接收端首次升到支持远程升级的版本需手动执行一次 `sudo apt install` 完成 systemd 单元与权限部署，之后全部版本免 SSH 升级。

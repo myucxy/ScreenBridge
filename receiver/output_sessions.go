@@ -71,6 +71,9 @@ func (a *Agent) outputPlayer() string {
 	if _, err := os.Stat(installed); err == nil {
 		return installed
 	}
+	if _, err := os.Stat(preservedOutputPlayer); err == nil {
+		return preservedOutputPlayer
+	}
 	return filepath.Join(a.dataDir, "moonlight-6.2.0-output", "AppRun")
 }
 

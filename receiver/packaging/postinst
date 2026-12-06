@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+if [ "$1" = "configure" ]; then
+    if ! getent group screenbridge-update >/dev/null 2>&1; then
+        addgroup --system screenbridge-update >/dev/null 2>&1 || groupadd -r screenbridge-update
+    fi
+    # Add existing local desktop user(s) (UID 1000..60000) so the Xorg receiver session can stage updates.
+    awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }' /etc/passwd | while read -r user; do
+        usermod -aG screenbridge-update "$user" 2>/dev/null || true
+    done
+    install -d -o root -g root -m 0755 /var/lib/screenbridge /var/lib/screenbridge/status /etc/screenbridge/trusted-keys.d
+    install -d -o root -g screenbridge-update -m 0775 /var/lib/screenbridge/staging
+    if [ -d /run/systemd/system ]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable screenbridge-updater.service >/dev/null 2>&1 || true
+    fi
+fi
+exit 0

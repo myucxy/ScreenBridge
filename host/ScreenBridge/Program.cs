@@ -13,6 +13,8 @@ static class Program
     [STAThread]
     static int Main(string[] args)
     {
+        if(SelfUpdateManager.TryRunSelfUpdate(args) is { } updateExit)
+            return updateExit;
         if(args.Length==2&&args[0] is DriverSetup.InstallSwitch or DriverSetup.NetworkSwitch)
             return DriverSetup.InstallElevated(args[1],args[0]==DriverSetup.InstallSwitch);
         if(args.Length>=2&&args[0]==VirtualDisplaySetup.Switch)
@@ -37,15 +39,25 @@ static class Program
         }
         ApplicationConfiguration.Initialize();
         using var activate=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ScreenBridge-Activate");
-        using var instance=new Mutex(true,@"Local\ScreenBridge",out var firstInstance);
-        if(!firstInstance)
+        EventWaitHandle? exitUpdateGate=null;
+        using(var instance=new Mutex(true,@"Local\ScreenBridge",out var firstInstance))
         {
-            activate.Set();
-            return 0;
+            if(!firstInstance)
+            {
+                activate.Set();
+                return 0;
+            }
+            var dataFolder=DefaultDataFolder();
+            MigrateLegacySettings(dataFolder);
+            using var window=new MainWindow(dataFolder,args.Contains(LaunchAtSignIn.Switch),activate);
+            Application.Run(window);
+            exitUpdateGate=window.TakeExitUpdateGate();
         }
-        var dataFolder=DefaultDataFolder();
-        MigrateLegacySettings(dataFolder);
-        Application.Run(new MainWindow(dataFolder,args.Contains(LaunchAtSignIn.Switch),activate));
+        if(exitUpdateGate is not null)
+        {
+            exitUpdateGate.Set();
+            exitUpdateGate.Dispose();
+        }
         return 0;
     }
 
@@ -160,6 +172,7 @@ sealed partial class MainWindow : Form
     internal MainWindow(string settingsFolder,bool signInLaunch=false,EventWaitHandle? activateSignal=null)
     {
         _settingsFolder=settingsFolder;
+        _updates=new UpdateService(settingsFolder);
         _preferences=new ReceiverPreferenceStore(settingsFolder);
         _launchHidden=signInLaunch;
         Icon=BrandIcon;
@@ -191,6 +204,7 @@ sealed partial class MainWindow : Form
             if(_launchHidden)Hide();
             _readiness=await HostComponents.CheckAsync(ReceiverAddress(),VideoPort==0?47989:VideoPort);UpdateHostStatus();
             if(_client is not null)await RefreshBox();
+            ScheduleStartupUpdateCheck();
         });
         _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&(_client!=null||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
         if(!SystemInformation.HighContrast)
@@ -216,7 +230,7 @@ sealed partial class MainWindow : Form
     }
     string SelectedLayout=>_layoutMode.SelectedIndex==1?"mirror":"extend";
     int VideoPort=>_capture.Available||SetupPayload.Bundled?ManagedCapture.VideoPort:0;
-    void ApplyLanguage(){foreach(var translate in _translate)translate();UpdateOutputList();UpdateDpi();UpdateHostStatus();_actionStatus.Text=_actionMessage?.Invoke()??"";_status.Text=_statusMessage?.Invoke()??"";}
+    void ApplyLanguage(){foreach(var translate in _translate)translate();UpdateOutputList();UpdateDpi();UpdateHostStatus();RefreshUpdateUi();_actionStatus.Text=_actionMessage?.Invoke()??"";_status.Text=_statusMessage?.Invoke()??"";}
     IPAddress? ReceiverAddress()=>_client?.Address;
 
     protected override void OnHandleCreated(EventArgs e)
@@ -260,11 +274,13 @@ sealed partial class MainWindow : Form
         _unselected.Dispose();
         foreach(var controller in _outputControllers.Values)controller.Dispose();
         foreach(var client in _pairedReceivers.Values)client.Dispose();
+        _updates?.Dispose();
         _powerSync.Dispose();
     }
 
     protected override void WndProc(ref Message message)
     {
+        if(message.Msg is 0x0011 or 0x0016)_windowsShuttingDown=true;
         if (_windowsPower?.Process(message)==true && IsHandleCreated && !IsDisposed)
             BeginInvoke(new Action(async()=>{try{await ApplyWindowsPower();}catch{}}));
         base.WndProc(ref message);

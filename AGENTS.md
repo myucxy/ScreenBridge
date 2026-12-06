@@ -6,3 +6,4 @@
 - `scripts/Build-ScreenBridge.ps1 -Target Verify` 运行 Windows 和 Go 测试。`-Target All` 在 `work/builds/` 下生成候选包。对真实设备的升级与显示驱动变更另行执行。
 - 每次改动和复核都使用 `agy` CLI 独立审查，与本地审查交叉核对。在 `work/agy-review/` 留存对应结果，并在候选包验收记录中注明共识、分歧及处理情况。传入与变更相关的源码和设计摘录，凭据、私钥及运行态配置留在本机。
 - Sunshine、Moonlight 源码及其固定版本补丁用于可重复构建。接收端认证配置、配对凭据和测试私钥存放在运行环境中，发布产物和项目归档里无需写入这些文件。
+- **【严禁提交】** 项目根目录下的 `.secrets-DO-NOT-COMMIT/`（内含 Ed25519 发布签名私钥 `release-signing.key`）仅作本机统一留存与离线签名使用，已受 `.gitignore`、本地 `pre-commit` 钩子与 CI 检查三重拦截——任何时候严禁 `git add -f`、严禁打印私钥内容、严禁打包进发布产物或外发归档。

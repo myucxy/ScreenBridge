@@ -6,6 +6,10 @@ host/publish/
 *.iso
 *.key
 *.pem
+*.priv
+release-signing.key
+.secrets/
+.secrets-DO-NOT-COMMIT/
 __pycache__/
 receiver/wyse-receiver-agent
 assets/

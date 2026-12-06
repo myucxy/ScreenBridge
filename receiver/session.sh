@@ -10,16 +10,64 @@ for _ in 1 2 3 4 5 6 7 8 9 10; do
     fi
     sleep 0.2
 done
+
 agent=
-if [ -x /usr/bin/wyse-receiver-agent ]; then
-    WYSE_MANAGE_DPMS=1 /usr/bin/wyse-receiver-agent &
-    agent=$!
-fi
-trap 'if [ -n "$agent" ]; then kill "$agent" 2>/dev/null || true; wait "$agent" 2>/dev/null || true; fi; kill "$manager" 2>/dev/null || true; wait "$manager" 2>/dev/null || true' EXIT
+panel=
+reload=0
+
+stop_children() {
+    if [ -n "$panel" ]; then
+        kill "$panel" 2>/dev/null || true
+        wait "$panel" 2>/dev/null || true
+        panel=
+    fi
+    if [ -n "$agent" ]; then
+        kill "$agent" 2>/dev/null || true
+        wait "$agent" 2>/dev/null || true
+        agent=
+    fi
+    pkill -u "$(id -u)" -x moonlight-output 2>/dev/null || true
+}
+
+cleanup() {
+    stop_children
+    kill "$manager" 2>/dev/null || true
+    wait "$manager" 2>/dev/null || true
+}
+
+handle_reload() {
+    reload=1
+    if [ -n "$panel" ]; then
+        kill "$panel" 2>/dev/null || true
+    fi
+}
+
+trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-if [ -n "$agent" ]; then
-    /usr/bin/wyse-receiver panel --fullscreen --controller
-else
-    /usr/bin/wyse-receiver panel --fullscreen
-fi
+trap handle_reload USR1
+
+while true; do
+    reload=0
+    agent=
+    if [ -x /usr/bin/wyse-receiver-agent ]; then
+        WYSE_MANAGE_DPMS=1 /usr/bin/wyse-receiver-agent &
+        agent=$!
+    fi
+    if [ -n "$agent" ]; then
+        /usr/bin/wyse-receiver panel --fullscreen --controller &
+        panel=$!
+    else
+        /usr/bin/wyse-receiver panel --fullscreen &
+        panel=$!
+    fi
+    # Wait for panel; if interrupted by SIGUSR1 (reload=1), loop and relaunch new binaries in place.
+    wait "$panel" 2>/dev/null || true
+    panel=
+    if [ "$reload" -eq 1 ]; then
+        stop_children
+        sleep 0.2
+        continue
+    fi
+    break
+done

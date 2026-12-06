@@ -148,6 +148,13 @@ type Agent struct {
 	outputs                        map[string]*outputSession
 	hostSleepUntil                 time.Time
 	logMu                          sync.Mutex
+	updating                       bool
+	resumeReserve                  updateResumeReservation
+	updateStagingOverride          string
+	updateStatusOverride           string
+	updatePubKeyOverride           string
+	updateHTTPClient               *http.Client
+	updateApplyRunner              func() error
 }
 
 var outputLine = regexp.MustCompile(`^(\S+)\s+connected(?:\s+(primary))?(?:\s+(\d+)x(\d+)([+-]\d+)([+-]\d+))?`)
@@ -450,10 +457,12 @@ func (a *Agent) publishLocked() {
 	}
 	local := struct {
 		Status
-		PIN         string `json:"pin,omitempty"`
-		Fingerprint string `json:"fingerprint"`
-		Pairing     bool   `json:"pairing"`
-	}{snapshot, "", a.fingerprint, true}
+		PIN          string            `json:"pin,omitempty"`
+		Fingerprint  string            `json:"fingerprint"`
+		Pairing      bool              `json:"pairing"`
+		StagedUpdate *StagedUpdateInfo `json:"staged_update,omitempty"`
+		Updating     bool              `json:"updating,omitempty"`
+	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating}
 	if time.Now().Before(a.pinExpiry) {
 		local.PIN = a.pin
 	}
@@ -794,7 +803,28 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	route := r.Method + " " + r.URL.Path
 	if route == "GET /v1/info" {
 		a.mu.Lock()
-		info := map[string]any{"protocol": "1.3", "device_id": a.saved.DeviceID, "fingerprint": a.fingerprint, "pairing": !a.pairedLocked(), "alternate_streaming": true, "output_streaming": a.supportsOutputSessions(), "host_display_power": a.power.run != nil, "exact_output_modes": true, "short_pairing": true, "exclusive_session": true}
+		info := map[string]any{
+			"protocol":            "1.3",
+			"version":             agentVersion,
+			"device_id":           a.saved.DeviceID,
+			"fingerprint":         a.fingerprint,
+			"pairing":             !a.pairedLocked(),
+			"alternate_streaming": true,
+			"output_streaming":    a.supportsOutputSessions(),
+			"host_display_power":  a.power.run != nil,
+			"exact_output_modes":  true,
+			"short_pairing":       true,
+			"exclusive_session":   true,
+			"update_supported":    a.updateSupported(),
+			"has_bundled_player":  a.hasBundledPlayer(),
+			"updating":            a.updating,
+		}
+		if staged := a.readStagedUpdate(); staged != nil {
+			info["staged_update"] = staged
+		}
+		if last := a.readLastUpdate(); last != nil {
+			info["last_update"] = last
+		}
 		a.mu.Unlock()
 		reply(w, 200, info)
 		return
@@ -1193,6 +1223,14 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.updatePowerLocked()
 		a.publishLocked()
 		reply(w, 200, a.statusForLocked(a.lease.owner))
+	case "POST /v3/update/fetch":
+		a.handleUpdateFetch(w, r)
+	case "POST /v3/update/stage":
+		a.handleUpdateStage(w, r)
+	case "POST /v3/update/apply":
+		a.handleUpdateApply(w, r)
+	case "DELETE /v3/update/stage":
+		a.handleUpdateCancel(w, r)
 	case "POST /v1/unpair":
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -1238,6 +1276,7 @@ func main() {
 		log.Fatal(e)
 	}
 	a.fingerprint = fingerprint
+	a.loadResumeReservationLocked()
 	a.status.State = "unpaired"
 	if a.pairedLocked() {
 		a.status.State = "waiting_host"

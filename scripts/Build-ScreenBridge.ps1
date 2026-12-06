@@ -3,7 +3,7 @@ param(
     [ValidateSet('Verify','Windows','Receiver','All')]
     [string]$Target = 'Verify',
     [ValidatePattern('^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
-    [string]$WindowsVersion = '0.2.1-dev1'
+    [string]$WindowsVersion = '0.2.1-dev2'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -64,7 +64,7 @@ function Test-WindowsHost {
     }
     Invoke-Tool $dotnet @('--version')
     $testOutput = Join-Path $build 'windows-tests'
-    Invoke-Tool $dotnet @('build', $testProject, '-c', $configuration, "-p:WyseSetupAssets=$assets", "-p:ScreenBridgePairingHelper=$pairing", "-p:ArtifactsPath=$build\obj", '-o', $testOutput)
+    Invoke-Tool $dotnet @('build', $testProject, '-c', $configuration, "-p:WyseSetupAssets=$assets", "-p:ScreenBridgePairingHelper=$pairing", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj", '-o', $testOutput)
     Invoke-Tool $dotnet @((Join-Path $testOutput 'ScreenBridge.Tests.dll'))
     if ($Target -in 'Windows','All') {
         $publish = Join-Path $build 'windows'
@@ -99,12 +99,13 @@ function Test-Receiver {
             foreach ($variable in $platform.Keys) { $previous[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process') }
             try {
                 foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $platform[$variable], 'Process') }
-                Invoke-Tool $go @('build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', (Join-Path $staging 'wyse-receiver-agent'), '.')
+                Invoke-Tool $go @('build', '-buildvcs=false', '-trimpath', "-ldflags=-s -w -X main.agentVersion=$version", '-o', (Join-Path $staging 'wyse-receiver-agent'), '.')
+                Invoke-Tool $go @('build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', (Join-Path $staging 'apply-update'), './cmd/screenbridge-apply-update')
             } finally {
                 foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $previous[$variable], 'Process') }
             }
             $package = Join-Path $staging "wyse-3040-receiver_${version}_amd64.deb"
-            Invoke-Tool $python @((Join-Path $receiver 'build.py'), $package, $player, '--agent', (Join-Path $staging 'wyse-receiver-agent'))
+            Invoke-Tool $python @((Join-Path $receiver 'build.py'), $package, $player, '--agent', (Join-Path $staging 'wyse-receiver-agent'), '--apply-update', (Join-Path $staging 'apply-update'))
             Get-Sha256Info $package
         }
     } finally {

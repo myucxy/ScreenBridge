@@ -1,0 +1,13 @@
+[Unit]
+Description=ScreenBridge Receiver Boot Auto-Updater
+After=local-fs.target
+Before=display-manager.service getty@tty1.service
+ConditionPathExists=/var/lib/screenbridge/staging/manifest.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/screenbridge/apply-update --boot
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=multi-user.target

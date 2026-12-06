@@ -12,18 +12,22 @@ ROOT = Path(__file__).resolve().parent
 EPOCH = 1796428800
 FILES = {
     "etc/X11/xorg.conf.d/90-wyse3040-intel.conf": ("intel-xorg.conf", 0o644),
+    "etc/sudoers.d/screenbridge-updater": ("packaging/screenbridge-updater.sudoers", 0o440),
+    "lib/systemd/system/screenbridge-updater.service": ("packaging/screenbridge-updater.service", 0o644),
+    "lib/systemd/system/screenbridge-apply-now.service": ("packaging/screenbridge-apply-now.service", 0o644),
     "usr/bin/wyse-receiver": ("receiver.py", 0o755),
     "usr/bin/wyse-receiver-session": ("session.sh", 0o755),
     "usr/share/applications/wyse-3040-receiver.desktop": ("desktop.entry", 0o644),
     "usr/share/xsessions/wyse-3040-receiver.desktop": ("session.entry", 0o644),
     "usr/share/doc/wyse-3040-receiver/README.md": ("README.md", 0o644),
     "usr/share/doc/wyse-3040-receiver/copyright": ("copyright", 0o644),
+    "usr/share/screenbridge/release-signing.pub": ("release-signing.pub", 0o644),
     "usr/bin/wyse-receiver-agent": ("wyse-receiver-agent", 0o755),
 }
 
 
 def text_file(name):
-    return (ROOT / name).read_text(encoding="utf-8").encode("utf-8")
+    return (ROOT / name).read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
 
 
 def compressed_tar(entries):
@@ -56,9 +60,11 @@ def ar_member(name, data):
     return header + data + (b"\n" if len(data) % 2 else b"")
 
 
-def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent"):
+def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent", apply_update=None):
     payload = {target: (agent.read_bytes() if source == "wyse-receiver-agent" else text_file(source), mode)
                for target, (source, mode) in FILES.items()}
+    if apply_update and Path(apply_update).is_file():
+        payload["usr/lib/screenbridge/apply-update"] = (Path(apply_update).read_bytes(), 0o755)
     control = text_file("control")
     if output_player:
         payload["usr/lib/screenbridge/moonlight-output"] = (output_player.read_bytes(), 0o755)
@@ -84,8 +90,17 @@ def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent"):
     control = control.replace(b"Description:", f"Installed-Size: {size}\nDescription:".encode())
     hashes = "".join(f"{hashlib.md5(content, usedforsecurity=False).hexdigest()}  {name}\n"
                      for name, (content, _) in sorted(payload.items())).encode("ascii")
+    conffiles = b"/etc/X11/xorg.conf.d/90-wyse3040-intel.conf\n/etc/sudoers.d/screenbridge-updater\n"
+    control_entries = {
+        "control": (control, 0o644),
+        "md5sums": (hashes, 0o644),
+        "conffiles": (conffiles, 0o644),
+        "postinst": (text_file("packaging/postinst"), 0o755),
+        "prerm": (text_file("packaging/prerm"), 0o755),
+        "postrm": (text_file("packaging/postrm"), 0o755),
+    }
     binary = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
-    binary += ar_member("control.tar.gz", compressed_tar({"control": (control, 0o644), "md5sums": (hashes, 0o644), "conffiles": (b"/etc/X11/xorg.conf.d/90-wyse3040-intel.conf\n", 0o644)}))
+    binary += ar_member("control.tar.gz", compressed_tar(control_entries))
     binary += ar_member("data.tar.gz", compressed_tar(payload))
     destination.write_bytes(binary)
 
@@ -95,5 +110,6 @@ if __name__ == "__main__":
     parser.add_argument("destination", type=Path)
     parser.add_argument("output_player", type=Path, nargs="?")
     parser.add_argument("--agent", type=Path, default=ROOT / "wyse-receiver-agent")
+    parser.add_argument("--apply-update", type=Path, default=None)
     options = parser.parse_args()
-    build(options.destination, options.output_player, options.agent)
+    build(options.destination, options.output_player, options.agent, options.apply_update)
