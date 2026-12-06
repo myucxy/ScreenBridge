@@ -855,6 +855,16 @@ try
     Require(SelfUpdateManager.ExecuteSwap("Local\\nonexistent-event",target,staged,expectedSha,relaunch:false,deelevate:false,requireSelfPath:false)==0&&
         File.ReadAllText(target)=="NEW-VERSION-BINARY",
         "Self-update atomic swap failed");
+    // Native COM shortcut creation/removal and startup preference tests
+    var lnk=Path.Combine(swapDir.FullName,"ScreenBridge-Test.lnk");
+    DesktopIntegration.CreateShortcut(lnk,target,"ScreenBridge test shortcut");
+    Require(File.Exists(lnk)&&new FileInfo(lnk).Length>0,"Native COM shortcut creation failed");
+    DesktopIntegration.RemoveShortcut(lnk);
+    Require(!File.Exists(lnk),"Shortcut removal failed");
+    DesktopIntegration.SaveStartupAlways(swapDir.FullName,true);
+    Require(DesktopIntegration.ReadStartupAlways(swapDir.FullName),"Startup preference true was not persisted");
+    DesktopIntegration.SaveStartupAlways(swapDir.FullName,false);
+    Require(!DesktopIntegration.ReadStartupAlways(swapDir.FullName),"Startup preference false was not persisted");
 }
 finally { swapDir.Delete(recursive:true); }
 

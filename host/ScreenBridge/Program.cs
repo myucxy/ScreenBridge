@@ -202,6 +202,7 @@ sealed partial class MainWindow : Form
         FormClosed+=(_,_)=>CleanupResources();
         Shown+=async (_,_)=>await Act(async()=>{
             if(_launchHidden)Hide();
+            SyncStartup();
             _readiness=await HostComponents.CheckAsync(ReceiverAddress(),VideoPort==0?47989:VideoPort);UpdateHostStatus();
             if(_client is not null)await RefreshBox();
             ScheduleStartupUpdateCheck();
@@ -343,9 +344,9 @@ sealed partial class MainWindow : Form
 
     void SyncStartup()
     {
-        var production=Program.DefaultDataFolder();
-        if(!Path.GetFullPath(_settingsFolder).Equals(production,StringComparison.OrdinalIgnoreCase)||Environment.ProcessPath is not { } executable)return;
-        var enabled=_pairedReceivers.Values.Any(client=>_preferences.Read(client).Resume);
+        if(!DesktopIntegration.IsProductionFolder(_settingsFolder)||Environment.ProcessPath is not { } executable)return;
+        var alwaysStart=DesktopIntegration.ReadStartupAlways(_settingsFolder);
+        var enabled=alwaysStart||_pairedReceivers.Values.Any(client=>_preferences.Read(client).Resume);
         LaunchAtSignIn.Configure(enabled,executable);
     }
 

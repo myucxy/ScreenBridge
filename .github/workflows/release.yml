@@ -173,7 +173,15 @@ jobs:
           }
           dotnet @publishArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $portableExe = Join-Path $PWD "dist/windows/ScreenBridge-$env:VERSION-Windows-x64.exe"
           Rename-Item -LiteralPath 'dist/windows/ScreenBridge.exe' -NewName "ScreenBridge-$env:VERSION-Windows-x64.exe"
+          $iscc = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup ISCC.exe not found on windows-latest runner' }
+          & $iscc "/DAppVersion=$env:VERSION" "/DSourceExe=$portableExe" "/DOutputDir=$(Join-Path $PWD 'dist/windows')" 'host/installer/ScreenBridge.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
@@ -263,7 +271,8 @@ jobs:
           - **Ed25519-signed release update detection & dual-end auto-upgrade**: Check GitHub Releases in Settings with `SHA256SUMS.txt.sig` verification, user-controlled Windows self-update (restart now or update on exit), and receiver upgrades (direct download with automatic Windows upload fallback, next-reboot auto-upgrade or immediate session hot-reload with automatic stream recovery).
 
           ### Artifacts
-          - **Windows Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 Windows x64 client with six-digit pairing & Ed25519 update verifier; Sunshine and the virtual display driver are separate)
+          - **Windows Installer (Recommended)**: \`ScreenBridge-${VERSION}-Setup-x64.exe\` (standard Windows setup wizard with selectable install directory, automatic previous-install path detection on upgrade, desktop/Start Menu shortcuts, optional sign-in auto-start, and Apps & Features uninstaller)
+          - **Windows Portable Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 Windows x64 single-file client with six-digit pairing & Ed25519 update verifier; also used by in-app self-update; Sunshine and the virtual display driver are separate)
           - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (includes \`apply-update\` systemd auto-updater; the patched Moonlight player for independent per-display streams is separate)
           - **Checksums & Signature**: \`SHA256SUMS.txt\` + \`SHA256SUMS.txt.sig\` (Ed25519)
 

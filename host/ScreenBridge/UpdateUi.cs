@@ -25,6 +25,10 @@ sealed partial class MainWindow
     RoundedButton _releaseNotesBtn = null!;
     PlanSwitch _autoCheckSwitch = null!;
     PlanSwitch _prereleaseSwitch = null!;
+    PlanSwitch _startupAlwaysSwitch = null!;
+    RoundedButton _desktopShortcutBtn = null!;
+    RoundedButton _startMenuShortcutBtn = null!;
+    Label _installPathLabel = null!;
 
     RoundedCard _receiverUpdateCard = null!;
     RoundedLabel _receiverVersionBadge = null!;
@@ -139,6 +143,125 @@ sealed partial class MainWindow
         card.SizeChanged += (_, _) =>
             _clientUpdateStatus.MaximumSize = new Size(Math.Max(1, card.ClientSize.Width - card.Padding.Horizontal), 0);
         return card;
+    }
+
+    RoundedCard BuildDesktopIntegrationCard()
+    {
+        var card = new RoundedCard
+        {
+            Name = "DesktopIntegrationCard",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            Padding = new Padding(18, 14, 18, 16),
+            Margin = new Padding(0, 12, 0, 0)
+        };
+        card.ColumnStyles.Add(new(SizeType.Percent, 100));
+
+        card.Controls.Add(SectionTitle("启动与快捷方式", "Startup and shortcuts"), 0, 0);
+
+        _startupAlwaysSwitch = new PlanSwitch
+        {
+            Name = "StartupAlwaysSwitch",
+            Dock = DockStyle.Top,
+            Checked = DesktopIntegration.ReadStartupAlways(_settingsFolder),
+            MinimumSize = new Size(0, ScaleWidth(32)),
+            Margin = new Padding(0, 2, 0, 6)
+        };
+        Bind(_startupAlwaysSwitch, "登录 Windows 时自动启动（静默进托盘）", "Start at Windows sign-in (minimized to tray)");
+        _startupAlwaysSwitch.CheckedChanged += (_, _) =>
+        {
+            try
+            {
+                DesktopIntegration.SaveStartupAlways(_settingsFolder, _startupAlwaysSwitch.Checked);
+                SyncStartup();
+                _settingsStatus.Text = _startupAlwaysSwitch.Checked
+                    ? Text("已启用开机自动启动（登录 Windows 后静默驻留托盘）。", "Enabled Windows sign-in auto-start (minimized to tray).")
+                    : Text("已关闭开机自动启动。", "Disabled Windows sign-in auto-start.");
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                _settingsStatus.Text = Text("无法更新开机自启动设置。", "Could not update startup preference.");
+            }
+        };
+        card.Controls.Add(_startupAlwaysSwitch, 0, 1);
+
+        var shortcuts = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = new Padding(0, 2, 0, 4) };
+        _desktopShortcutBtn = new RoundedButton { Name = "DesktopShortcutButton", AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, ScaleWidth(32)) };
+        _desktopShortcutBtn.Click += (_, _) => ToggleDesktopShortcut();
+        _startMenuShortcutBtn = new RoundedButton { Name = "StartMenuShortcutButton", AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, ScaleWidth(32)) };
+        _startMenuShortcutBtn.Click += (_, _) => ToggleStartMenuShortcut();
+        shortcuts.Controls.AddRange([_desktopShortcutBtn, _startMenuShortcutBtn]);
+        card.Controls.Add(shortcuts, 0, 2);
+
+        card.Controls.Add(SettingsDivider(), 0, 3);
+        _installPathLabel = new Label { Tag = "SettingsHint", AutoSize = true, Margin = Padding.Empty };
+        card.Controls.Add(_installPathLabel, 0, 4);
+
+        card.SizeChanged += (_, _) =>
+            _installPathLabel.MaximumSize = new Size(Math.Max(1, card.ClientSize.Width - card.Padding.Horizontal), 0);
+        return card;
+    }
+
+    void RefreshDesktopIntegrationUi()
+    {
+        if (IsDisposed || _desktopShortcutBtn is null) return;
+        var hasDesktop = DesktopIntegration.HasDesktopShortcut();
+        var hasStart = DesktopIntegration.HasStartMenuShortcut();
+        _desktopShortcutBtn.Text = hasDesktop
+            ? Text("移除桌面快捷方式", "Remove desktop shortcut")
+            : Text("创建桌面快捷方式", "Create desktop shortcut");
+        _desktopShortcutBtn.Selected = hasDesktop;
+        _startMenuShortcutBtn.Text = hasStart
+            ? Text("移除开始菜单快捷方式", "Remove Start Menu shortcut")
+            : Text("创建开始菜单快捷方式", "Create Start Menu shortcut");
+        _startMenuShortcutBtn.Selected = hasStart;
+        var installDir = Path.GetDirectoryName(Environment.ProcessPath) ?? "";
+        _installPathLabel.Text = Text($"当前程序位置：{installDir}", $"Current location: {installDir}");
+    }
+
+    void ToggleDesktopShortcut()
+    {
+        try
+        {
+            if (DesktopIntegration.HasDesktopShortcut())
+            {
+                DesktopIntegration.RemoveShortcut(DesktopIntegration.DesktopShortcutPath());
+                _settingsStatus.Text = Text("已移除桌面快捷方式。", "Removed desktop shortcut.");
+            }
+            else if (Environment.ProcessPath is { } exe)
+            {
+                DesktopIntegration.CreateShortcut(DesktopIntegration.DesktopShortcutPath(), exe, "ScreenBridge · 屏桥局域网扩展屏");
+                _settingsStatus.Text = Text("已创建桌面快捷方式。", "Created desktop shortcut.");
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+        {
+            _settingsStatus.Text = Text("无法修改桌面快捷方式。", "Could not update desktop shortcut.");
+        }
+        RefreshDesktopIntegrationUi();
+    }
+
+    void ToggleStartMenuShortcut()
+    {
+        try
+        {
+            if (DesktopIntegration.HasStartMenuShortcut())
+            {
+                DesktopIntegration.RemoveAllStartMenuShortcuts();
+                _settingsStatus.Text = Text("已移除开始菜单快捷方式。", "Removed Start Menu shortcut.");
+            }
+            else if (Environment.ProcessPath is { } exe)
+            {
+                DesktopIntegration.CreateShortcut(DesktopIntegration.StartMenuShortcutPath(), exe, "ScreenBridge · 屏桥局域网扩展屏");
+                _settingsStatus.Text = Text("已创建开始菜单快捷方式。", "Created Start Menu shortcut.");
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Runtime.InteropServices.COMException)
+        {
+            _settingsStatus.Text = Text("无法修改开始菜单快捷方式。", "Could not update Start Menu shortcut.");
+        }
+        RefreshDesktopIntegrationUi();
     }
 
     RoundedCard BuildReceiverUpdateCard()
@@ -469,6 +592,7 @@ sealed partial class MainWindow
         _applyStagedReceiverBtn.Enabled = canOperateReceiver;
         _cancelStagedReceiverBtn.Visible = staged is not null;
         _cancelStagedReceiverBtn.Enabled = canOperateReceiver;
+        RefreshDesktopIntegrationUi();
     }
 
     async Task DownloadClientUpdateAsync()

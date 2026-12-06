@@ -103,3 +103,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet work/ci-tests/ScreenBridge.Tests.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $iscc = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup ISCC.exe not found on windows-latest runner' }
+          $probeExe = Join-Path $PWD 'work/ci-tests/ScreenBridge.exe'
+          & $iscc '/DAppVersion=0.0.0-ci' "/DSourceExe=$probeExe" "/DOutputDir=$(Join-Path $PWD 'work/ci-installer')" 'host/installer/ScreenBridge.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path 'work/ci-installer/ScreenBridge-0.0.0-ci-Setup-x64.exe')) { throw 'CI installer output missing' }

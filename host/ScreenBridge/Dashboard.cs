@@ -343,7 +343,7 @@ sealed partial class MainWindow
         var pages=new Panel { Dock=DockStyle.Fill, Margin=Padding.Empty, AutoScroll=true };
         layout.Controls.Add(pages,0,1);
 
-        var general=new TableLayoutPanel { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=Padding.Empty, Margin=Padding.Empty };
+        var general=new TableLayoutPanel { Name="GeneralSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(0,0,8,4), Margin=Padding.Empty };
         general.ColumnStyles.Add(new(SizeType.Percent,100));
         var languageCard=new RoundedCard { Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(18,16,18,18), Margin=Padding.Empty, HighlightColor=ScreenBridgeTheme.PanelRaised };
         languageCard.ColumnStyles.Add(new(SizeType.Percent,100));
@@ -367,6 +367,7 @@ sealed partial class MainWindow
         languageCard.SizeChanged+=(_,_)=>languageDesc.MaximumSize=new Size(Math.Max(1,languageCard.ClientSize.Width-languageCard.Padding.Horizontal),0);
         general.Controls.Add(languageCard,0,0);
         general.Controls.Add(BuildClientUpdateCard(),0,1);
+        general.Controls.Add(BuildDesktopIntegrationCard(),0,2);
 
         _advanced=new TableLayoutPanel { Name="DeviceSettingsPage", Dock=DockStyle.Top, AutoSize=true, ColumnCount=1, Padding=new Padding(0,0,8,4), Margin=Padding.Empty };
         _advanced.ColumnStyles.Add(new(SizeType.Percent,100));

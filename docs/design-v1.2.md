@@ -607,3 +607,13 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
   - 立即升级通过 `session.sh` 监听 `SIGUSR1` 仅重载 `agent` 与 `wyse-receiver`（不退出 `openbox`/Xorg，不整机 `reboot`）。
   - 若他机持有独占租约，`POST /v3/update/apply` 返回 `409 RECEIVER_IN_USE` 拒绝立即升级（仍允许暂存待重启）；本机发起立即升级时锁定 `updating=true` 并写入 60 秒恢复期租约预留，升级后 Windows 校验 `/v1/info` 的新版本与 `last_update.status == "ok"` 后自动按原投屏配置恢复连接。
   - 存量旧版接收端首次升到支持远程升级的版本需手动执行一次 `sudo apt install` 完成 systemd 单元与权限部署，之后全部版本免 SSH 升级。
+
+### 19.5 Windows 安装向导、快捷方式与独立开机自启
+
+- **标准 Windows 安装向导（`ScreenBridge-<ver>-Setup-x64.exe`）**：基于 Inno Setup 6（[host/installer/ScreenBridge.iss](../host/installer/ScreenBridge.iss)），采用与 DPAPI 用户凭据一致的当前用户安装模式（`PrivilegesRequired=lowest`、`UsePreviousAppDir=yes`、`UsePreviousTasks=yes`）。
+  - 默认安装至 `%LOCALAPPDATA%\Programs\ScreenBridge`（免 UAC），允许用户自定义任意可写路径（如 `D:\Tools\ScreenBridge`），并完整保留 `/DIR=` 命令行覆盖能力。
+  - 覆盖升级时自动检测上一次安装位置（优先读取 `HKCU\Software\ScreenBridge\InstallDir` 与 Inno 历史记录，首次从自定义目录绿色版迁移时自动识别原有开机启动路径），升级前温和关闭托盘实例并保留用户数据，按 `startup.json` 同步开机自启勾选态。
+  - 提供桌面快捷方式、开始菜单快捷方式（「屏桥 ScreenBridge.lnk」）、开机自动启动勾选框以及系统「应用和功能」卸载项（卸载清理全部快捷方式、注册表 `InstallDir` 与规范化匹配的 `Run` 键，并在交互卸载时询问是否同时删除 `%LOCALAPPDATA%\ScreenBridge`）。
+- **客户端内置快捷方式与独立开机自启**：
+  - 「设置 → 常规」新增「启动与快捷方式」卡片：提供与每台接收端「登录后自动连接」解耦的独立总开关「登录 Windows 时自动启动（静默进托盘）」（持久化于 `%LOCALAPPDATA%\ScreenBridge\startup.json`，与注册表 `Run` 联动，启动时自动校正指向当前程序路径），以及基于原生 Win32 COM `IShellLinkW` 的「创建/移除桌面快捷方式」「创建/移除开始菜单快捷方式」一键操作，并展示当前程序所在目录。
+  - GitHub Release 与本地 `Build-ScreenBridge.ps1` 同时产出安装版 `Setup-x64.exe` 与绿色单文件 `Windows-x64.exe` 并一并纳入 Ed25519 签名清单；客户端内置自更新沿用 `Windows-x64.exe` 原地替换当前运行路径。

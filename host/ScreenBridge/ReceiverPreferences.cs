@@ -93,11 +93,31 @@ sealed class ReceiverPreferenceStore(string settings)
 static class LaunchAtSignIn
 {
     internal const string Switch = "--sign-in";
+    const string RunSubKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string ValueName = "ScreenBridge";
+
+    internal static bool IsRegistered(string? expectedExecutable = null)
+    {
+        try
+        {
+            using var key = Registry.CurrentUser.OpenSubKey(RunSubKey, writable: false);
+            if (key?.GetValue(ValueName) is not string value || string.IsNullOrWhiteSpace(value)) return false;
+            if (string.IsNullOrWhiteSpace(expectedExecutable)) return true;
+            return value.Contains(expectedExecutable, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
     internal static void Configure(bool enabled, string executable)
     {
-        using var key = Registry.CurrentUser.CreateSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run");
-        const string name = "ScreenBridge";
-        if (enabled) key.SetValue(name, $"\"{executable}\" {Switch}");
-        else key.DeleteValue(name, throwOnMissingValue:false);
+        if (enabled && (string.IsNullOrWhiteSpace(executable) || !Path.IsPathFullyQualified(executable)))
+            return;
+        try
+        {
+            using var key = Registry.CurrentUser.CreateSubKey(RunSubKey);
+            if (enabled) key.SetValue(ValueName, $"\"{executable}\" {Switch}");
+            else key.DeleteValue(ValueName, throwOnMissingValue: false);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException) { }
     }
 }
