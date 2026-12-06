@@ -38,7 +38,7 @@ public static class Profiles
         Baseline
     ];
     public static bool Supports(Mode mode, Profile profile) => mode.Width == profile.Width && mode.Height == profile.Height &&
-        (Math.Abs(mode.Rate-profile.Fps)<=0.2 || (profile.Fps==60 && Math.Abs(mode.Rate-59)<=0.2));
+        (Math.Abs(mode.Rate-profile.Fps)<=0.2 || (profile.Fps==60 && Math.Abs(mode.Rate-59)<=0.2) || (profile.Fps==59 && Math.Abs(mode.Rate-60)<=0.2));
     public static Profile[] Available(DisplayInfo display, IEnumerable<Mode> windows, bool experimental) => Catalog.Where(profile =>
         (experimental || profile.Fps <= 60) && (display.Modes ?? []).Any(m => Supports(m,profile)) && windows.Any(m => Supports(m,profile))).ToArray();
     public static int? RecommendDpi(DisplayInfo display, Profile profile)

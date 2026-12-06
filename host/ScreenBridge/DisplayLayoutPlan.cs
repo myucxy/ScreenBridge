@@ -15,6 +15,8 @@ static class DisplayLayoutPlan
     {
         var mode=display.Current;
         var fps=(int)Math.Round(mode.Rate);
+        // Windows EnumDisplaySettingsW truncates 59.94 Hz monitors to integer 59 Hz; normalize to 60 fps.
+        if(fps==59&&Math.Abs(mode.Rate-59)<=0.2)fps=60;
         if(!display.Active||display.LinkBad||mode.Width is <640 or >3840||mode.Height is <480 or >2160||
             (mode.Width&1)!=0||(mode.Height&1)!=0||fps is <24 or >75)return null;
         var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,80000);
@@ -105,7 +107,8 @@ static class DisplayLayoutPlan
             var profile = exact ? ExactProfile(sink) : Profiles.Available(sink, source.Modes, experimental).FirstOrDefault();
             if(exact && profile is not null && !source.Modes.Any(mode=>Profiles.Supports(mode,profile)))profile=null;
             if (!exact && profile is null && ((sink.Modes ?? []).Any(mode => Profiles.Supports(mode, SmallDisplay)) ||
-                sink.Active && sink.Current.Width >= 1024 && sink.Current.Height >= 720 && Math.Abs(sink.Current.Rate - 60) <= .3) &&
+                sink.Active && sink.Current.Width >= 1024 && sink.Current.Height >= 720 &&
+                (Math.Abs(sink.Current.Rate - 60) <= .3 || Math.Abs(sink.Current.Rate - 59) <= .2)) &&
                 source.Modes.Any(mode => Profiles.Supports(mode, SmallDisplay)))
                 profile = SmallDisplay;
 

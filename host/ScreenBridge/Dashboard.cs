@@ -891,9 +891,9 @@ sealed partial class MainWindow
             reasons.Add(Text($"预览版需要一块活动主屏，当前检测到 {active.Length} 块。",$"The preview needs one active primary display. Detected: {active.Length}."));
         if(Blocked("PREVIEW_PRIMARY_DISPLAY_REQUIRED",mode is null&&active.Length>0))
             reasons.Add(Text("未检测到活动主屏。","No active primary display was detected."));
-        if(Blocked("PREVIEW_RESOLUTION_UNSUPPORTED",mode is { } size&&(size.Width is <640 or >2560||size.Height is <480 or >1440||(size.Width&1)!=0||(size.Height&1)!=0)))
-            reasons.Add(Text($"主屏为 {mode?.Width} × {mode?.Height}，要求 640 × 480 至 2560 × 1440，宽高均为偶数。",
-                $"The primary display is {mode?.Width} × {mode?.Height}. Use even dimensions from 640 × 480 to 2560 × 1440."));
+        if(Blocked("PREVIEW_RESOLUTION_UNSUPPORTED",mode is { } size&&(size.Width is <640 or >3840||size.Height is <480 or >2160||(size.Width&1)!=0||(size.Height&1)!=0)))
+            reasons.Add(Text($"主屏为 {mode?.Width} × {mode?.Height}，要求 640 × 480 至 3840 × 2160，宽高均为偶数。",
+                $"The primary display is {mode?.Width} × {mode?.Height}. Use even dimensions from 640 × 480 to 3840 × 2160."));
         if(Blocked("PREVIEW_REFRESH_UNSUPPORTED",mode is { Rate: <24 or >75 }))
             reasons.Add(Text("预览版支持 24–75 Hz。","The preview supports 24–75 Hz."));
         if(Blocked("PREVIEW_PLAYER_UNAVAILABLE")||reasons.Count==0)

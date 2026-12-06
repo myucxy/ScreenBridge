@@ -56,7 +56,8 @@ func (p Profile) validOutput() bool {
 }
 
 func (d Display) acceptsOutputProfile(p Profile) bool {
-	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && math.Abs(d.Current.Rate-float64(p.FPS)) <= .51 &&
+	rateMatches := math.Abs(d.Current.Rate-float64(p.FPS)) <= .51 || (p.FPS == 60 && math.Abs(d.Current.Rate-59) <= .2)
+	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && rateMatches &&
 		p.Width >= 640 && p.Width <= 3840 && p.Height >= 480 && p.Height <= 2160 && p.Width%2 == 0 && p.Height%2 == 0 &&
 		p.FPS >= 24 && p.FPS <= 75 && p.Bitrate >= 8000 && p.Bitrate <= 80000
 	if exact {
@@ -64,7 +65,8 @@ func (d Display) acceptsOutputProfile(p Profile) bool {
 	}
 	// Keep the existing API usable for already installed Windows clients.
 	_, matches := d.match(p)
-	compatible := p.Width == 1280 && p.Height == 720 && p.FPS == 60 && d.Current.Width >= 1024 && d.Current.Height >= 720 && math.Abs(d.Current.Rate-60) <= .3
+	compatible := p.Width == 1280 && p.Height == 720 && p.FPS == 60 && d.Current.Width >= 1024 && d.Current.Height >= 720 &&
+		(math.Abs(d.Current.Rate-60) <= .3 || math.Abs(d.Current.Rate-59) <= .2)
 	return p.validOutput() && (matches || compatible)
 }
 

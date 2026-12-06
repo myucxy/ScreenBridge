@@ -79,6 +79,29 @@ func TestExactOutputModeRequiresActualScanout(t *testing.T) {
 	if !display.acceptsOutputProfile(Profile{1280, 800, 60, 10000}) || display.acceptsOutputProfile(Profile{1366, 768, 60, 10000}) {
 		t.Fatal("custom resolutions must follow the mode actually in use")
 	}
+	win59 := Display{Current: Mode{3840, 2160, 59}, Modes: []Mode{{3840, 2160, 59}}, Active: true, Primary: true}
+	if !win59.acceptsOutputProfile(Profile{3840, 2160, 60, 80000}) {
+		t.Fatal("Windows 59 Hz (59.94 Hz truncated) 4K monitor must accept nominal 60 fps 80 Mbps profile")
+	}
+	if win59.acceptsOutputProfile(Profile{3840, 2160, 75, 60000}) {
+		t.Fatal("Windows 59 Hz monitor must not accept 75 fps profile")
+	}
+	win60 := Display{Current: Mode{3840, 2160, 60}, Modes: []Mode{{3840, 2160, 60}}, Active: true, Primary: true}
+	if win60.acceptsOutputProfile(Profile{3840, 2160, 59, 60000}) {
+		t.Fatal("60 Hz monitor must not accept mismatched 59 fps profile")
+	}
+	fakePlayer := t.TempDir() + "/Moonlight.exe"
+	if err := atomicWrite(fakePlayer, []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	preview := Agent{controlOnly: true, platformPlayer: fakePlayer}
+	if blockers := preview.platformPlaybackBlockers([]Display{win59}); len(blockers) != 0 {
+		t.Fatalf("Win64 preview must accept 3840x2160@59 Hz, got blockers: %v", blockers)
+	}
+	tooWide := Display{Current: Mode{4096, 2160, 60}, Modes: []Mode{{4096, 2160, 60}}, Active: true, Primary: true}
+	if blockers := preview.platformPlaybackBlockers([]Display{tooWide}); len(blockers) == 0 {
+		t.Fatal("Win64 preview must reject displays wider than 3840x2160")
+	}
 }
 
 func TestPlayerEvidenceMatchesMacroblockAlignedResolutions(t *testing.T) {

@@ -1053,6 +1053,14 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
     }
     finally { if(Directory.Exists(tmpSettings))Directory.Delete(tmpSettings,recursive:true); }
 }
+{
+    // Win64 receiver 59 Hz (integer-truncated 59.94 Hz) 4K display must normalize to 60 fps and match MttVDD 60 Hz mode.
+    var win59Display=new DisplayInfo("DISPLAY1",600,340,new Mode(3840,2160,59),[new Mode(3840,2160,59)],Active:true,Primary:true);
+    var exact59=DisplayLayoutPlan.ExactProfile(win59Display);
+    Require(exact59 is { Width: 3840, Height: 2160, Fps: 60 },"59 Hz Windows receiver display must normalize to 60 fps exact profile");
+    Require(Profiles.Supports(new Mode(3840,2160,60),exact59!),"Normalized 60 fps profile must match 60 Hz MttVDD virtual display mode");
+    Require(Profiles.Supports(new Mode(3840,2160,60),new Profile(3840,2160,59,60000)),"Symmetric 59<->60 fps support must hold");
+}
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");
 Console.WriteLine("Passed: Windows Chinese/English interface switch and saved language reload.");
