@@ -66,25 +66,27 @@ type Display struct {
 	SharedEDID bool   `json:"shared_edid,omitempty"`
 }
 type Status struct {
-	DeviceID          string         `json:"device_id"`
-	Generation        uint64         `json:"display_generation"`
-	State             string         `json:"state"`
-	Display           Display        `json:"display"`
-	Displays          []Display      `json:"displays"`
-	Profile           *Profile       `json:"stream_profile,omitempty"`
-	LastError         string         `json:"last_error,omitempty"`
-	Host              string         `json:"host,omitempty"`
-	Paired            bool           `json:"paired"`
-	RequestID         string         `json:"request_id,omitempty"`
-	Layout            string         `json:"layout,omitempty"`
-	PowerState        string         `json:"power_state,omitempty"`
-	IdleSeconds       *int           `json:"idle_seconds,omitempty"`
-	SleepAt           int64          `json:"sleep_at,omitempty"`
-	Outputs           []outputStatus `json:"outputs,omitempty"`
-	HostDisplay       string         `json:"host_display,omitempty"`
-	Usage             string         `json:"usage,omitempty"`
-	PlaybackSupported *bool          `json:"playback_supported,omitempty"`
-	PlaybackBlockers  []string       `json:"playback_blockers,omitempty"`
+	DeviceID          string            `json:"device_id"`
+	Generation        uint64            `json:"display_generation"`
+	State             string            `json:"state"`
+	Display           Display           `json:"display"`
+	Displays          []Display         `json:"displays"`
+	Profile           *Profile          `json:"stream_profile,omitempty"`
+	LastError         string            `json:"last_error,omitempty"`
+	Host              string            `json:"host,omitempty"`
+	Paired            bool              `json:"paired"`
+	RequestID         string            `json:"request_id,omitempty"`
+	Layout            string            `json:"layout,omitempty"`
+	PowerState        string            `json:"power_state,omitempty"`
+	IdleSeconds       *int              `json:"idle_seconds,omitempty"`
+	SleepAt           int64             `json:"sleep_at,omitempty"`
+	Outputs           []outputStatus    `json:"outputs,omitempty"`
+	HostDisplay       string            `json:"host_display,omitempty"`
+	Usage             string            `json:"usage,omitempty"`
+	PlaybackSupported *bool             `json:"playback_supported,omitempty"`
+	PlaybackBlockers  []string          `json:"playback_blockers,omitempty"`
+	ExternalCast      *CastStatus       `json:"external_cast,omitempty"`
+	Cast              *CastCapabilities `json:"cast,omitempty"`
 }
 type Saved struct {
 	DeviceID      string          `json:"device_id"`
@@ -127,6 +129,7 @@ type Agent struct {
 	lease                          controlcore.Lease
 	controlOnly                    bool
 	platformDisplays               func() []Display
+	platformPlaybackBlocker        string
 	platformPlayer                 string
 	platformWindowMode             string
 	proc                           *exec.Cmd
@@ -156,6 +159,8 @@ type Agent struct {
 	updatePubKeyOverride           string
 	updateHTTPClient               *http.Client
 	updateApplyRunner              func() error
+	cast                           *castManager
+	externalCast                   *CastStatus
 }
 
 var outputLine = regexp.MustCompile(`^(\S+)\s+connected(?:\s+(primary))?(?:\s+(\d+)x(\d+)([+-]\d+)([+-]\d+))?`)
@@ -393,7 +398,108 @@ func (a *Agent) snapshotLocked() Status {
 	if !a.power.sleepAt.IsZero() {
 		s.SleepAt = a.power.sleepAt.Unix()
 	}
+	if a.externalCast != nil {
+		copyCast := *a.externalCast
+		s.ExternalCast = &copyCast
+	}
+	if a.cast != nil {
+		s.Cast = a.cast.capabilitiesLocked(s.Displays, a.busyStreamConnectorsLocked(), a.proc != nil, a.externalCast)
+	}
 	return s
+}
+
+func (a *Agent) busyStreamConnectorsLocked() map[string]bool {
+	busy := make(map[string]bool)
+	for connector, session := range a.outputs {
+		if session != nil && session.cancel != nil {
+			busy[connector] = true
+		}
+	}
+	return busy
+}
+
+func (a *Agent) isConnectorBusyByCastLocked(connector string) bool {
+	return a.externalCast != nil && a.externalCast.Connector == connector
+}
+
+func (a *Agent) tryBeginExternalCast(cast *CastStatus) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if cast == nil || a.proc != nil {
+		return false
+	}
+	if a.externalCast != nil && (a.externalCast.Protocol != cast.Protocol || a.externalCast.Connector != cast.Connector) {
+		return false
+	}
+	busy := a.busyStreamConnectorsLocked()
+	if busy[cast.Connector] {
+		return false
+	}
+	found := false
+	for _, d := range a.status.Displays {
+		if d.Connector == cast.Connector && d.Active && !d.LinkBad {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	copyCast := *cast
+	a.externalCast = &copyCast
+	a.hostSleepUntil = time.Time{}
+	_ = a.wakeDisplayLocked()
+	a.updatePowerLocked()
+	a.publishLocked()
+	return true
+}
+
+func (a *Agent) setExternalCast(cast *CastStatus) {
+	a.mu.Lock()
+	if cast == nil {
+		a.externalCast = nil
+	} else {
+		copyCast := *cast
+		a.externalCast = &copyCast
+		a.hostSleepUntil = time.Time{}
+		_ = a.wakeDisplayLocked()
+	}
+	a.updatePowerLocked()
+	a.publishLocked()
+	a.mu.Unlock()
+}
+
+func (a *Agent) clearExternalCast(protocol string) {
+	a.mu.Lock()
+	if a.externalCast == nil || (protocol != "" && a.externalCast.Protocol != protocol) {
+		a.mu.Unlock()
+		return
+	}
+	a.externalCast = nil
+	a.updatePowerLocked()
+	a.publishLocked()
+	a.mu.Unlock()
+	a.reconcileCastAsync()
+}
+
+func (a *Agent) castSnapshot() ([]Display, map[string]bool, bool, *CastStatus) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	displays := slices.Clone(a.status.Displays)
+	busy := a.busyStreamConnectorsLocked()
+	legacy := a.proc != nil
+	var active *CastStatus
+	if a.externalCast != nil {
+		copyCast := *a.externalCast
+		active = &copyCast
+	}
+	return displays, busy, legacy, active
+}
+
+func (a *Agent) reconcileCastAsync() {
+	if a.cast != nil {
+		a.cast.requestReconcile()
+	}
 }
 
 func (a *Agent) idleSeconds() int {
@@ -408,7 +514,7 @@ func (a *Agent) updatePowerLocked() {
 		_ = a.power.sleep()
 		return
 	}
-	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && (a.status.State == "paused" || a.status.State == "waiting_host")
+	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && a.externalCast == nil && (a.status.State == "paused" || a.status.State == "waiting_host")
 	a.power.update(time.Now(), idle, a.idleSeconds())
 }
 
@@ -560,6 +666,7 @@ func (a *Agent) stopLocked(next string) {
 	a.status.RequestID = ""
 	a.status.Layout = ""
 	a.status.LastError = ""
+	a.reconcileCastAsync()
 }
 func (a *Agent) failLocked(code string) {
 	a.stopLocked("waiting_host")
@@ -724,6 +831,7 @@ func (a *Agent) refresh() {
 		a.rotatePINLocked()
 	}
 	a.publishLocked()
+	a.reconcileCastAsync()
 }
 
 func (a *Agent) updateDisplaysLocked(displays []Display) {
@@ -799,6 +907,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"update_supported":    a.updateSupported(),
 			"has_bundled_player":  a.hasBundledPlayer(),
 			"updating":            a.updating,
+			"external_cast":       a.cast != nil,
 		}
 		if a.controlOnly {
 			playback := a.supportsOutputSessions()
@@ -1058,6 +1167,10 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "PLAYER_BUSY")
 			return
 		}
+		if a.externalCast != nil {
+			fail(w, 409, "CAST_IN_USE")
+			return
+		}
 		if err := a.wakeDisplayLocked(); err != nil {
 			fail(w, 503, "DISPLAY_WAKE_FAILED")
 			return
@@ -1103,6 +1216,10 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		if a.hasOutputPlayersLocked() {
 			fail(w, 409, "PLAYER_BUSY")
+			return
+		}
+		if a.externalCast != nil {
+			fail(w, 409, "CAST_IN_USE")
 			return
 		}
 		if !allowedID.MatchString(in.RequestID) || !in.Profile.valid() {
@@ -1202,6 +1319,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.publishLocked()
+		a.reconcileCastAsync()
 		reply(w, 202, a.statusForLocked(a.lease.Owner))
 	case "POST /v1/session/stop":
 		a.mu.Lock()
@@ -1231,6 +1349,23 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.handleUpdateApply(w, r)
 	case "DELETE /v3/update/stage":
 		a.handleUpdateCancel(w, r)
+	case "POST /v3/cast/stop":
+		a.mu.Lock()
+		allowed := a.allowIdleSettingLocked(r) || a.allowControlLocked(w, r, false, true)
+		a.mu.Unlock()
+		if !allowed {
+			return
+		}
+		if a.cast != nil {
+			a.cast.stopActiveCast()
+		} else {
+			a.setExternalCast(nil)
+		}
+		a.reconcileCastAsync()
+		a.mu.Lock()
+		snap := a.statusForLocked(a.lease.Owner)
+		a.mu.Unlock()
+		reply(w, 200, snap)
 	case "POST /v1/unpair":
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -1295,6 +1430,7 @@ func main() {
 		a.power.initialize()
 		a.manageStandbyOutputs = true
 	}
+	a.cast = newCastManager(a)
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 	address := os.Getenv("WYSE_CONTROL_LISTEN")
@@ -1309,7 +1445,7 @@ func main() {
 		log.Fatal(listenErr)
 	}
 	if a.controlOnly {
-		// The preview's Windows window owns the write end. Its exit closes the agent.
+		// The preview app owns the write end. Its exit closes the agent.
 		go func() {
 			_, _ = io.Copy(io.Discard, os.Stdin)
 			stopSignals()
@@ -1335,6 +1471,7 @@ func main() {
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
+		<-refreshDone
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		_ = server.Shutdown(shutdownCtx)
@@ -1342,6 +1479,9 @@ func main() {
 		a.clearOutputsLocked()
 		a.stopLocked("waiting_host")
 		a.mu.Unlock()
+		if a.cast != nil {
+			a.cast.shutdown()
+		}
 	}()
 	log.Printf("Wyse control service listening on %s", address)
 	e = server.ServeTLS(listener, "", "")

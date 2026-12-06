@@ -88,6 +88,7 @@ def error_label(error):
         "MULTI_DISPLAY_NEEDS_MAPPING": ("已检测到多台显示器，请通过屏桥逐屏连接。", "Multiple displays detected. Connect per display from ScreenBridge."),
         "POWER_UNAVAILABLE": ("当前显示连接不支持自动待机控制。", "Automatic display standby control is unavailable."),
         "INVALID_VIDEO_PORT": ("不支持所选的串流端口。", "The requested streaming port is not supported."),
+        "CAST_IN_USE": ("该显示器正在进行 AirPlay 或 DLNA 投屏。", "This display is busy with an AirPlay or DLNA cast."),
     }
     if not error:
         return ""
@@ -417,7 +418,10 @@ def show_standby(fullscreen):
                        summary=summary[first:first + outputs_per_page], page=(page + 1, pages))
         playing = {output["connector"] for output in snapshot.get("outputs", [])
                    if output["state"] in ("rendering_unverified", "streaming")}
-        if snapshot.get("layout") in ("outputs", "extend", "mirror") or not hidden:
+        ext_cast = snapshot.get("external_cast") if isinstance(snapshot.get("external_cast"), dict) else None
+        if ext_cast and ext_cast.get("state") == "active" and ext_cast.get("connector"):
+            playing.add(ext_cast["connector"])
+        if snapshot.get("layout") in ("outputs", "extend", "mirror") or ext_cast or not hidden:
             secondary_panels(outputs, primary, countdown, playing)
 
     def draw_panel(panel, width, height, rebuild_background, countdown, secondary=None, number=1, primary=None,
@@ -549,6 +553,28 @@ def show_standby(fullscreen):
             footer = tr("首次配对完成前，屏幕保持亮起", "The screen stays on until the first pairing is complete")
         else:
             footer = ""
+        cast_note = ""
+        ext_cast = snapshot.get("external_cast") if isinstance(snapshot.get("external_cast"), dict) else None
+        cast_cap = snapshot.get("cast") if isinstance(snapshot.get("cast"), dict) else None
+        if ext_cast and ext_cast.get("state") == "active":
+            proto = "AirPlay" if ext_cast.get("protocol") == "airplay" else "DLNA"
+            cast_conn = ext_cast.get("connector") or ""
+            cast_note = tr(f"{proto} 投屏中（{cast_conn}）", f"{proto} casting ({cast_conn})") if cast_conn else tr(f"{proto} 投屏中", f"{proto} casting")
+        elif cast_cap and cast_cap.get("available"):
+            protos = []
+            if cast_cap.get("airplay"):
+                protos.append("AirPlay")
+            if cast_cap.get("dlna"):
+                protos.append(tr("安卓 DLNA", "DLNA"))
+            if protos:
+                target_conn = cast_cap.get("target") or ""
+                joined = " / ".join(protos)
+                if len(summary) > 1 and target_conn:
+                    cast_note = tr(f"支持 {joined} 投屏（空闲屏 {target_conn}）", f"{joined} ready (idle {target_conn})")
+                else:
+                    cast_note = tr(f"支持 {joined} 投屏", f"{joined} ready")
+        if cast_note:
+            footer = f"{cast_note}   ·   {footer}" if footer else cast_note
         staged_update = snapshot.get("staged_update") if isinstance(snapshot.get("staged_update"), dict) else None
         staged_ver = staged_update.get("version") if staged_update else None
         if staged_ver and not snapshot.get("updating"):
@@ -582,12 +608,16 @@ def show_standby(fullscreen):
             snapshot, signature = {}, None
         active_states = ("starting", "rendering_unverified", "streaming")
         streaming = snapshot.get("state") in active_states
+        primary_conn = (primary_output(active_outputs()) or {}).get("connector")
+        ext_cast = snapshot.get("external_cast") if isinstance(snapshot.get("external_cast"), dict) else None
+        cast_conn = ext_cast.get("connector") if ext_cast and ext_cast.get("state") == "active" else None
         if snapshot.get("layout") == "outputs":
-            primary = (primary_output(active_outputs()) or {}).get("connector")
-            streaming = any(output["connector"] == primary and output["state"] in ("rendering_unverified", "streaming")
+            streaming = any(output["connector"] == primary_conn and output["state"] in ("rendering_unverified", "streaming")
                             for output in snapshot.get("outputs", []))
+        if cast_conn and primary_conn and cast_conn == primary_conn:
+            streaming = True
         if streaming and not hidden:
-            if snapshot.get("layout") not in ("outputs", "extend", "mirror"):
+            if snapshot.get("layout") not in ("outputs", "extend", "mirror") and not cast_conn:
                 for popup, _ in extra_windows.values():
                     popup.destroy()
                 extra_windows.clear()

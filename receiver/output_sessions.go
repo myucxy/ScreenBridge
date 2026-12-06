@@ -90,6 +90,9 @@ func (a *Agent) supportsOutputSessions() bool {
 }
 
 func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
+	if a.platformPlaybackBlocker != "" {
+		return []string{a.platformPlaybackBlocker}
+	}
 	var blockers []string
 	if info, err := os.Stat(a.platformPlayer); err != nil || !info.Mode().IsRegular() {
 		blockers = append(blockers, "PREVIEW_PLAYER_UNAVAILABLE")
@@ -167,6 +170,7 @@ func (a *Agent) clearOutputsLocked() {
 			a.refreshOutputsLocked()
 		}
 	}
+	a.reconcileCastAsync()
 }
 
 func outputTarget(displays []Display, connector, edid string) (Display, bool) {
@@ -362,6 +366,7 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 		a.stopOutputLocked(session, code)
 		a.updatePowerLocked()
 		a.publishLocked()
+		a.reconcileCastAsync()
 	}()
 	timeout := 18 * time.Second
 	if pairing {
@@ -385,6 +390,7 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 			}
 			a.updatePowerLocked()
 			a.publishLocked()
+			a.reconcileCastAsync()
 		}
 	})
 	return nil
@@ -427,6 +433,7 @@ func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, connector string) 
 		delete(a.outputs, connector)
 		a.updatePowerLocked()
 		a.publishLocked()
+		a.reconcileCastAsync()
 	}
 	reply(w, 200, a.statusForLocked(a.lease.Owner))
 }
@@ -442,6 +449,10 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 	}
 	if a.proc != nil {
 		fail(w, 409, "PLAYER_BUSY")
+		return
+	}
+	if a.isConnectorBusyByCastLocked(in.Connector) {
+		fail(w, 409, "CAST_IN_USE")
 		return
 	}
 	if !outputVideoPort(in.VideoPort) || net.ParseIP(a.hostAddressLocked()) == nil {
@@ -513,6 +524,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 	}
 	a.updatePowerLocked()
 	a.publishLocked()
+	a.reconcileCastAsync()
 	if pair {
 		reply(w, 202, map[string]string{"video_pin": pin})
 		return

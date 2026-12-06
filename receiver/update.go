@@ -30,7 +30,7 @@ const (
 )
 
 // Injected at build time via -ldflags "-X main.agentVersion=...".
-var agentVersion = "0.2.7-1"
+var agentVersion = "0.2.8-1"
 
 type StagedUpdateInfo struct {
 	Version  string `json:"version"`

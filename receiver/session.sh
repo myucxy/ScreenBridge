@@ -27,6 +27,8 @@ stop_children() {
         agent=
     fi
     pkill -u "$(id -u)" -x moonlight-output 2>/dev/null || true
+    pkill -u "$(id -u)" -x uxplay 2>/dev/null || true
+    pkill -u "$(id -u)" -x mpv 2>/dev/null || true
 }
 
 cleanup() {

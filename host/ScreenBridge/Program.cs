@@ -450,8 +450,10 @@ sealed partial class MainWindow : Form
                     Text("未读取原生分辨率","Native resolution unavailable");
                 row.Cells[2].ToolTipText=string.Join("\n",new[]{actual,stream,scaling}.Where(text=>text.Length>0));
                 row.Cells[1].ToolTipText=display.SharedEdid?Text("此 EDID 由多台显示器共用，按接收端接口区分。", "Multiple displays share this EDID. The receiver uses the port to distinguish them."):actual;
+                var castOnDisplay=_box?.ExternalCast is { } cast && cast.State=="active" && cast.Connector==display.Connector ? cast : null;
                 row.Cells[3].Value=_offlineReceivers.Contains(Client.Address.ToString())?Text("上次记录","Last seen"):
                     display.LinkBad?Text("显示链路恢复中", "Recovering display link"):
+                    castOnDisplay is not null?(castOnDisplay.Protocol=="airplay"?Text("AirPlay 投屏中","AirPlay casting"):Text("DLNA 投屏中","DLNA casting")):
                     error??(ReceiverPlaybackBlocked?Text("暂不可播放", "Playback unavailable"):
                     _box?.HostDisplay=="off"&&remote?.StreamProfile is not null?Text("随 Windows 待机","Windows display off"):
                     remote?.State is { } state and not "paused"?State(state):Text("待连接", "Ready"));
@@ -460,8 +462,8 @@ sealed partial class MainWindow : Form
                 {
                     row.DefaultCellStyle.BackColor=row.Cells[0].Value is true?Color.FromArgb(20,40,58):Color.FromArgb(16,30,50);
                     row.DefaultCellStyle.SelectionBackColor=Color.FromArgb(30,51,72);
-                    row.Cells[3].Style.ForeColor=error is not null||display.LinkBad?ScreenBridgeTheme.Warning:
-                        remote?.State=="streaming"?ScreenBridgeTheme.Accent:ScreenBridgeTheme.Muted;
+                    row.Cells[3].Style.ForeColor=display.LinkBad||(error is not null&&castOnDisplay is null)?ScreenBridgeTheme.Warning:
+                        castOnDisplay is not null||remote?.State=="streaming"?ScreenBridgeTheme.Accent:ScreenBridgeTheme.Muted;
                 }
             }
         }
@@ -689,7 +691,7 @@ sealed partial class MainWindow : Form
             info??=await client.Info(cancellation);
             var status=await client.Status(cancellation);
             if(!status.Paired||!StringComparer.Ordinal.Equals(status.DeviceId,info.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
-            if(info.Platform=="windows")
+            if(info.Platform is "windows" or "android")
             {
                 if(status.PlaybackSupported is { } supported)
                     info=info with { PlaybackSupported=supported, OutputStreaming=supported, AlternateStreaming=supported, ExactOutputModes=supported };

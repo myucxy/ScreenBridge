@@ -11,10 +11,12 @@ public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps);
 public sealed record Mode(int Width, int Height, double Rate);
 public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mode Current, Mode[]? Modes,
     Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false);
+public sealed record ExternalCastInfo(string Protocol, string Connector, string State, string? Title = null, long StartedAt = 0);
+public sealed record CastCapabilityInfo(bool Airplay = false, bool Dlna = false, bool Available = false, string? Target = null, string? Reason = null);
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
     string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
     string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null,
-    bool? PlaybackSupported=null, string[]? PlaybackBlockers=null);
+    bool? PlaybackSupported=null, string[]? PlaybackBlockers=null, ExternalCastInfo? ExternalCast=null, CastCapabilityInfo? Cast=null);
 public sealed record StagedUpdateInfo(string Version, string Asset, string Sha256, string StagedAt, string Source, string? JobId = null);
 public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
 public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);

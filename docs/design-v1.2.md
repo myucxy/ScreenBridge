@@ -640,6 +640,22 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
   - `MultiDisplay.Reconcile()` 多屏停流与重连改为全并行执行（`Task.WhenAll`），解锁宽限期内瞬态重试间隔由 12 秒缩短至 2 秒，租约恢复超时由 4 秒扩展至 18 秒并补齐 `HostDisplay == "off"` 唤醒兜底。
   - 默认直接支持 **4K（3840×2160@60）**、**2K（2560×1440@60）** 与 **1080p（1920×1080@60）**（含 `Profiles`、`DisplayLayoutPlan.ExactProfile`、`VirtualDisplaySetup` 与接收端 `agent.go`/`output_sessions.go` 校验上限提升至 3840×2160 / 80 Mbps，4K 自动使用 `--video-codec auto`），实验开关仅控制 75 Hz 高刷新率档位；修复设置页「设备与诊断」中 `DarkComboBox` 在不同 DPI 下因容器未随 `ItemHeight` 重排而被裁切半个高度的问题。
 
+### 19.7 Wyse 接收端 AirPlay 与安卓 DLNA 多屏空闲优先投屏
+
+- **协议选型与有线局域网零新增硬件**：Wyse 3040（Debian 13 amd64，Intel Cherry Trail `i965` VA-API，有线千兆网口无 Wi-Fi Direct 网卡）内置两类局域网投屏能力：
+  - **AirPlay（iPhone / iPad / Mac 镜像与视频投屏）**：由 `wyse-receiver-agent` 托管 `uxplay`（基于 GStreamer VA-API 硬件解码，mDNS 通过 `avahi-daemon` 广播），通过 `xdotool` 将渲染窗口精确锚定至目标物理显示器的 `(X, Y, Width, Height)` 区域；
+  - **安卓 / 小米 DLNA（MediaRenderer:1）**：由 `receiver/cast_dlna.go` 原生 Go 实现 SSDP（`239.255.255.250:1900`）发现与 UPnP `AVTransport:1` / `RenderingControl:1` SOAP 控制，支持哔哩哔哩、小米相册/视频、腾讯/爱奇艺/抖音等 App 的「TV 投屏」按钮；播放由 `mpv --hwdec=vaapi --vo=gpu --no-border --ontop --geometry=<W>x<H>+<X>+<Y>` 严格限定于目标物理显示器并经 IPC 支持暂停/继续/停止/音量/静音；媒体 URL 强制校验仅允许安全 `http`/`https`，拒绝控制字符、`-` 前缀、全部回环/未指定/组播地址与本机控制端口 `47995`。
+- **多屏空闲优先仲裁（绝不打断正在扩展的 Windows 副屏）**：
+  - `selectCastTargetDisplay` 实时结合 `xrandr` 在线活动输出与当前 Windows 串流占用集合进行仲裁：
+    1. **全部在线屏幕空闲**：优先广播并投向主显示器（设备名 `ScreenBridge`）；
+    2. **部分屏幕正在扩展 Windows、另有在线空闲显示器**：自动将 AirPlay 与 DLNA 路由至**空闲在线显示器**（设备名标注为 `ScreenBridge (<connector>)`，且在并发 Windows 串流期间将 AirPlay 建议分辨率上限约束为 `1920×1080` 以保护 Atom x5-Z8350 VA-API 带宽），绝不抢占或中断已连接的 Windows 扩展屏；
+    3. **所有在线显示器均在扩展 Windows（0 块空闲屏）或旧单屏串流中**：自动停止 `uxplay` 并发送 `ssdp:byebye` 暂停外部投屏广播，待任意显示器空闲后自动恢复广播。
+  - **互斥、电源与状态联动**：
+    - 同一时刻最多允许 1 路外部投屏（AirPlay 或 DLNA），投屏期间自动唤醒并维持 DPMS 亮屏，另一外部投屏协议自动暂停广播；
+    - 外部投屏占用的物理显示器接口在状态 `GET /v1/status` 中上报 `external_cast` 与 `cast` 能力摘要；Windows 若尝试向已被外部投屏占用的显示器发起扩展，接收端返回 `409 CAST_IN_USE`（Windows 显示器列表显示「AirPlay 投屏中」/「DLNA 投屏中」并允许继续扩展至其余空闲显示器），已配对主机可通过 `POST /v3/cast/stop` 主动停止当前外部投屏；
+    - Wyse 等待页（`receiver/receiver.py`）仅隐藏正在外部投屏的那块显示器上的待机遮罩，其余空闲显示器保持正常等待页并在底部提示 AirPlay/DLNA 就绪或占用状态。
+- **平滑升级兼容**：`uxplay`、`avahi-daemon`、`mpv`、`xdotool` 及 GStreamer VA-API 插件置于 `debian/control` 的 `Recommends:` 而非 `Depends:`，确保新装 `sudo apt install` 自动配齐全部投屏依赖，而存量 Wyse 设备通过 OTA `dpkg -i` 升级时不会因缺包中断（未装对应组件时自动静默降级，待用户按需补装即自动生效）。
+
 ## 20. 跨平台接收端全屏、远程输入与自动编解码
 
 本节记录待实现方案。Windows 主机继续主动添加、配对和连接接收端。控制协议沿用设备身份、六位码、逐输出接口和整机独占租约。现有 Debian amd64 接收端用作视频、配对和选屏兼容性基线。新版输入按本节单独协商，接收应用启动到等待页或播放页。
@@ -689,7 +705,7 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
 | `receiver/internal/controlcore/` | 平台无关的六位码握手窗口与整机租约。现有 `internal/shortpair/` 继续实现 OPAQUE 和公钥绑定。 |
 | `receiver/` | Go 控制代理、协议路由、现有 Debian 入口与打包。Debian amd64 和面向参考板的 arm64 共用此处的 Xorg 逻辑，硬解和系统依赖按硬件适配。 |
 | `receiver/windows/` | 独立的 Windows 接收应用。负责本地窗口、显示器模式、快捷键和启动控制代理。播放、硬解和输入将经对应的平台适配接入。 |
-| `receiver/android/`（待建） | Android 9+ 的应用生命周期、沉浸式界面、输入和 MediaCodec。先在 Android 9 实机验证 Go 桥接方案，再接入同一控制核心。 |
+| `receiver/android/` | Android 9+ 应用。控制预览复用 Go 控制代理，已实现等待页和本地退出。MediaCodec 播放和远程输入按后续联调推进。 |
 
 首批 Win64 开发预览复用 Go 代理。应用默认全屏并监听本机回环，`--windowed` 启动窗口模式，`--lan` 用于可信局域网的配对联调。屏幕显示系统实际活动输出以及当前配对码。此构建声明 `playback_supported=false`，可测试配对及租约获取、续期和释放，播放和远程输入接口待接入。独立 Windows 应用及 Debian 包可用同一构建脚本分别构建。
 
@@ -714,3 +730,11 @@ Win64 接收代理默认监听 TCP `47995` 的 IPv4 接口，`--loopback` 优先
 Win64 接收端分别报告活动显示器清单和播放状态。主机在播放受限时仍展示屏号、接口、实际分辨率及刷新率。连接按钮展示不可播放状态，原因包含播放器未就绪、活动主屏数量以及档位限制。新版主机从认证状态读取能力变化，兼容旧 Win64 时重新查询能力接口，显示拓扑或播放器条件变化后无需重新配对。
 
 现有 Win64 单屏预览播放条件为一块活动主屏、640 × 480 至 2560 × 1440 的偶数像素尺寸、24–75 Hz。验收现场在已配对状态上报三块输出，主屏为 3840 × 2160 @ 59 Hz。不能播放时依然有三条只读显示器记录。远端 4K 物理输出或多屏播放须另做上屏验收。
+
+### 20.10 Android 控制预览
+
+Android 9（API 28）及以上的首个开发包面向 ARM64。等待页沿用屏桥色彩与信息结构，自适应横竖屏，并显示 IPv4、六位配对码和当前应用所在屏幕的实际像素尺寸及刷新率。简体中文和 English 可在应用内切换并记忆。等待页可通过右侧屏内滑动、系统返回键或页面按钮打开本地退出确认，取消可返回等待页。电视遥控器可使用系统返回键和页面按钮。
+
+前台等待页使用 APK 安装目录中的 Go 代理，复用六位码、TLS 身份、已配对主机及独占租约。代理监听可信局域网 TCP 47995，Activity 停止显示后关闭监听。配对身份留在应用私有存储，回到等待页可继续使用已有配对。显示模式通过私有原子文件提供给 Go，代理状态经现有认证接口上报给 Windows 主控端。
+
+本阶段仅提供控制和显示清单。Android 预览明确报告 `PREVIEW_ANDROID_CONTROL_ONLY`，主控端可以读取只读屏幕信息，不为它申请播放租约或虚拟副屏。后续接入 Moonlight Android 的串流与 MediaCodec，先验收 Windows 主动连接至单屏 H.264 上屏，再接入授权输入和自动档位选择。

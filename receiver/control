@@ -1,10 +1,11 @@
 Package: wyse-3040-receiver
-Version: 0.2.7-1
+Version: 0.2.8-1
 Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Wyse Receiver Local Packaging <local@wyse-receiver.invalid>
 Depends: python3 (>= 3.11), python3-tk, ca-certificates, xserver-xorg, xserver-xorg-video-intel, xinit, openbox, x11-xserver-utils, iproute2, edid-decode, vainfo, i965-va-driver-shaders, libva2, libva-drm2, libva-x11-2, libgl1, libopengl0, libgpg-error0, libegl1, libgl1-mesa-dri, libxkbcommon-x11-0, libxcb-cursor0, libpulse0, libasound2t64, fonts-noto-cjk
+Recommends: uxplay, avahi-daemon, mpv, xdotool, gstreamer1.0-vaapi, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-x, gstreamer1.0-alsa
 Description: ScreenBridge receiver for Wyse 3040 and Debian 13
  Shows the pairing and standby screen in an Xorg session and receives
  a Windows display over the local network with Sunshine and Moonlight.

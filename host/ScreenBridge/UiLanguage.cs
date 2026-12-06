@@ -42,6 +42,7 @@ public static class UiLanguage
         "PLAYER_EXIT" => Text("Moonlight 提前退出，请查看接收端日志。", "Moonlight exited early. Check the receiver logs."),
         "VIDEO_PAIR_REQUIRED" => Text("需要先在 Windows 完成视频配对。", "Complete video pairing on Windows first."),
         "PLAYER_BUSY" => Text("Moonlight 正忙，请先结束当前操作。", "Moonlight is busy. End the current operation first."),
+        "CAST_IN_USE" => Text("该显示器正在接收 AirPlay / 安卓 DLNA 投屏。", "This display is currently receiving an AirPlay or Android DLNA cast."),
         "FIRST_FRAME_TIMEOUT" => Text("等待视频帧超时。", "Timed out waiting for video frames."),
         "INVALID_IDLE_TIMEOUT" => Text("熄屏时间无效。", "The standby timeout is invalid."),
         "POWER_UNAVAILABLE" => Text("接收端当前不支持控制显示器待机。", "Display standby control is unavailable on this receiver."),
