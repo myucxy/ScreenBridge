@@ -7,7 +7,7 @@ namespace ScreenBridge;
 
 sealed partial class MainWindow
 {
-    readonly FlowLayoutPanel _receiverNavigation = new() { Dock=DockStyle.Fill, FlowDirection=FlowDirection.TopDown, WrapContents=false, AutoScroll=true };
+    readonly FlowLayoutPanel _receiverNavigation = new() { Dock=DockStyle.Fill, FlowDirection=FlowDirection.TopDown, WrapContents=false, AutoScroll=true, Margin=Padding.Empty };
     readonly Label _receiverTitle = new() { AutoSize=true };
     readonly RoundedLabel _receiverStatus = new() { AutoSize=true, Padding=new Padding(9,4,9,4), Margin=new Padding(0,0,11,0) };
     readonly Label _receiverSummary = new() { AutoSize=true };
@@ -33,6 +33,7 @@ sealed partial class MainWindow
     CancellationTokenSource? _connectCancellation;
     bool _userBusy;
     bool _primaryDisconnect;
+    bool _sizingReceiverButtons;
     TableLayoutPanel _advanced = null!;
     RoundedCard? _settingsPowerCard;
     Form _settingsWindow = null!;
@@ -93,6 +94,11 @@ sealed partial class MainWindow
         receiverNavHeader.Controls.Add(add,1,0);
         side.Controls.Add(receiverNavHeader,0,1);
         side.Controls.Add(_receiverNavigation,0,2);
+        _receiverNavigation.HorizontalScroll.Maximum=0;
+        _receiverNavigation.HorizontalScroll.Enabled=false;
+        _receiverNavigation.HorizontalScroll.Visible=false;
+        _receiverNavigation.SizeChanged+=(_,_)=>SizeReceiverButtons();
+        _receiverNavigation.Layout+=(_,_)=>SizeReceiverButtons();
         var settings=new RoundedButton { Name="OpenSettings", Dock=DockStyle.Fill, Margin=new Padding(0,6,0,0), TextAlign=ContentAlignment.MiddleLeft };
         _openSettingsButton=settings;
         Bind(settings,"设置","Settings");
@@ -235,7 +241,7 @@ sealed partial class MainWindow
         {
             foreach(var control in planActions)control.MinimumSize=new Size(0,ScaleWidth(control is Button?38:37));
         }
-        DpiChanged+=(_,_)=>SizePlanActions();
+        DpiChanged+=(_,_)=>{SizePlanActions();SizeReceiverButtons();};
         SizePlanActions();
         plan.SizeChanged+=(_,_)=>{
             var width=Math.Max(1,plan.ClientSize.Width-plan.Padding.Horizontal);
@@ -652,34 +658,73 @@ sealed partial class MainWindow
         _advanced.Controls.Add(toolsCard,0,3);
     }
 
+    void SizeReceiverButtons()
+    {
+        if(_sizingReceiverButtons||_receiverButtons.Count==0)return;
+        var width=_receiverNavigation.ClientSize.Width;
+        if(width<=0)return;
+        var gap=_receiverNavigation.VerticalScroll.Visible?ScaleWidth(4):0;
+        var target=Math.Max(1,width-gap);
+        var height=ScaleWidth(54);
+        var margin=new Padding(0,0,0,ScaleWidth(6));
+        var changed=false;
+        foreach(var button in _receiverButtons.Values)
+        {
+            if(button.Width!=target||button.Height!=height||button.Margin!=margin){changed=true;break;}
+        }
+        if(!changed)return;
+        _sizingReceiverButtons=true;
+        _receiverNavigation.SuspendLayout();
+        try
+        {
+            foreach(var button in _receiverButtons.Values)
+            {
+                if(button.Width!=target||button.Height!=height)button.Size=new Size(target,height);
+                if(button.Margin!=margin)button.Margin=margin;
+            }
+        }
+        finally
+        {
+            _receiverNavigation.ResumeLayout(false);
+            _sizingReceiverButtons=false;
+        }
+    }
+
     void UpdateReceiverPicker()
     {
-        foreach(var address in _receiverButtons.Keys.Except(_pairedReceivers.Keys).ToArray())
+        _receiverNavigation.SuspendLayout();
+        try
         {
-            _receiverButtons[address].Dispose();
-            _receiverButtons.Remove(address);
-        }
-        foreach(var address in _pairedReceivers.Keys.Order(StringComparer.Ordinal))
-        {
-            if(!_receiverButtons.TryGetValue(address,out var button))
+            foreach(var address in _receiverButtons.Keys.Except(_pairedReceivers.Keys).ToArray())
             {
-                button=new RoundedButton { Width=ScaleWidth(163), Height=ScaleWidth(54), TextAlign=ContentAlignment.MiddleLeft, Margin=new Padding(0,0,0,6) };
-                ScreenBridgeTheme.Apply(button,_primaryAction);
-                button.Click+=async (_,_)=>{if(!_userBusy)await Act(()=>OpenReceiver(address),userAction:true);};
-                _receiverNavigation.Controls.Add(button);
-                _receiverButtons.Add(address,button);
+                _receiverButtons[address].Dispose();
+                _receiverButtons.Remove(address);
             }
-            var selected=address==_client?.Address.ToString();
-            var active=_outputControllers[address].Requested;
-            var status=_offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
-                _inventories.GetValueOrDefault(address)?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
-                active?UiLanguage.Text("扩展桌面","Extending"):_inventories.ContainsKey(address)?UiLanguage.Text("在线","Online"):
-                UiLanguage.Text("已配对","Paired");
-            button.Text=$"{address}\n{status}";
-            button.AccessibleName=$"{address}, {status}";
-            button.Enabled=!_userBusy;
-            button.Selected=selected;
+            foreach(var address in _pairedReceivers.Keys.Order(StringComparer.Ordinal))
+            {
+                if(!_receiverButtons.TryGetValue(address,out var button))
+                {
+                    var initWidth=_receiverNavigation.ClientSize.Width>0?_receiverNavigation.ClientSize.Width:ScaleWidth(182);
+                    button=new RoundedButton { Width=Math.Max(1,initWidth), Height=ScaleWidth(54), TextAlign=ContentAlignment.MiddleLeft, Margin=new Padding(0,0,0,ScaleWidth(6)) };
+                    ScreenBridgeTheme.Apply(button,_primaryAction);
+                    button.Click+=async (_,_)=>{if(!_userBusy)await Act(()=>OpenReceiver(address),userAction:true);};
+                    _receiverNavigation.Controls.Add(button);
+                    _receiverButtons.Add(address,button);
+                }
+                var selected=address==_client?.Address.ToString();
+                var active=_outputControllers[address].Requested;
+                var status=_offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
+                    _inventories.GetValueOrDefault(address)?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
+                    active?UiLanguage.Text("扩展桌面","Extending"):_inventories.ContainsKey(address)?UiLanguage.Text("在线","Online"):
+                    UiLanguage.Text("已配对","Paired");
+                button.Text=$"{address}\n{status}";
+                button.AccessibleName=$"{address}, {status}";
+                button.Enabled=!_userBusy;
+                button.Selected=selected;
+            }
         }
+        finally { _receiverNavigation.ResumeLayout(); }
+        SizeReceiverButtons();
     }
 
     async Task OpenReceiver(string address)

@@ -616,4 +616,5 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
   - 提供桌面快捷方式、开始菜单快捷方式（「屏桥 ScreenBridge.lnk」）、开机自动启动勾选框以及系统「应用和功能」卸载项（卸载清理全部快捷方式、注册表 `InstallDir` 与规范化匹配的 `Run` 键，并在交互卸载时询问是否同时删除 `%LOCALAPPDATA%\ScreenBridge`）。
 - **客户端内置快捷方式与独立开机自启**：
   - 「设置 → 常规」新增「启动与快捷方式」卡片：提供与每台接收端「登录后自动连接」解耦的独立总开关「登录 Windows 时自动启动（静默进托盘）」（持久化于 `%LOCALAPPDATA%\ScreenBridge\startup.json`，与注册表 `Run` 联动，启动时自动校正指向当前程序路径），以及基于原生 Win32 COM `IShellLinkW` 的「创建/移除桌面快捷方式」「创建/移除开始菜单快捷方式」一键操作，并展示当前程序所在目录。
+  - 左栏接收端列表容器 `_receiverNavigation` 取消默认外边距并按 `ClientSize.Width` 动态贴合按钮宽度，使接收端卡片左右边缘与上方「接收端 + `＋`」及下方「设置」按钮严格对齐（出现垂直滚动条时自动扣减宽度并预留间距）。
   - GitHub Release 与本地 `Build-ScreenBridge.ps1` 同时产出安装版 `Setup-x64.exe` 与绿色单文件 `Windows-x64.exe` 并一并纳入 Ed25519 签名清单；客户端内置自更新沿用 `Windows-x64.exe` 原地替换当前运行路径。

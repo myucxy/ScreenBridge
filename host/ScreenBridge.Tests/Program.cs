@@ -220,7 +220,7 @@ if(args is ["--dashboard-readonly",var pairingPath,var screenshotPath])
         manifest.Remove(client);
         var plans=Path.Combine(data.FullName,"receiver-plans");
         if(Directory.Exists(plans))Directory.Delete(plans);
-        data.Delete();
+        data.Delete(recursive:true);
     }
     if(failure is not null)throw new Exception("Dashboard read-only verification failed",failure);
     return;

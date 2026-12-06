@@ -6,12 +6,12 @@
 
 ```bash
 sudo apt update
-sudo apt install ./i965-va-driver-shaders_2.4.1-2_amd64.deb ./wyse-3040-receiver_0.2.1-1_amd64.deb
+sudo apt install ./i965-va-driver-shaders_2.4.1-2_amd64.deb ./wyse-3040-receiver_0.2.2-1_amd64.deb
 ```
 
 APT 需要能访问 Debian 软件源。两个 `.deb` 放在同一目录，完整的 `i965-va-driver-shaders` 提供 CherryView 的视频硬解与呈现能力。 [Debian i965 着色器驱动](https://packages.debian.org/trixie/i965-va-driver-shaders)
 
-GitHub Release 的接收端文件名为 `wyse-3040-receiver_0.2.1-1_amd64.deb`。该发布包可用下文的 `fetch` 命令准备官方播放器。独立逐屏串流需要本地构建的修补版播放器。
+GitHub Release 的接收端文件名为 `wyse-3040-receiver_0.2.2-1_amd64.deb`。该发布包可用下文的 `fetch` 命令准备官方播放器。独立逐屏串流需要本地构建的修补版播放器。
 
 - 已有 Xorg 桌面时，可从应用菜单打开「Wyse 3040 扩展屏接收端」，或以普通用户运行 `wyse-receiver`。若当前桌面是 Wayland，请先切换为 Xorg 会话，以便程序切换物理显示器模式。
 - 最小 Debian 安装可在本机终端登录后执行以下命令启动全屏会话；如有图形登录器，也可选择 `Wyse 3040 Receiver (Xorg)`：
@@ -29,7 +29,7 @@ startx /usr/bin/wyse-receiver-session -- :0
 
 ## Windows 首次配对与日常使用
 
-1. 在 Windows 端打开 `ScreenBridge-0.2.1-Windows-x64.exe`，点击「添加接收端」，填入等待页显示的 IP 和六位码。配对码每两分钟更新，配对成功后立即更新。
+1. 在 Windows 端打开 `ScreenBridge-0.2.2-Windows-x64.exe`（或运行 `ScreenBridge-0.2.2-Setup-x64.exe` 安装后从桌面/开始菜单启动），点击「添加接收端」，填入等待页显示的 IP 和六位码。配对码每两分钟更新，配对成功后立即更新。
 2. 勾选需要使用的物理显示器，点击「保存并连接」（已保存默认方案时点击「连接 N 块显示器」）。Windows 一体包会自动展开内置采集组件、完成视频配对并按接收端实际输出分辨率匹配扩展屏。
 3. 取消勾选单个屏幕并点击「保存并应用」可结束对应串流并回收虚拟屏；点击「断开」结束当前接收端全部串流，同时保留勾选清单。详细操作见根目录 [README.md](../README.md)。
 
