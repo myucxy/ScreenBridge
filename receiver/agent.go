@@ -7,7 +7,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -27,6 +26,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -34,7 +34,7 @@ import (
 	"syscall"
 	"time"
 
-	"wyse-receiver/internal/shortpair"
+	"wyse-receiver/internal/controlcore"
 )
 
 type Mode struct {
@@ -121,13 +121,12 @@ type Agent struct {
 	saved                          Saved
 	status                         Status
 	stateDir, dataDir, fingerprint string
-	pin                            string
-	pinExpiry                      time.Time
-	attempts                       int
-	pairWindow                     *shortpair.Window
-	pendingPairs                   map[string]pendingPair
-	lease                          hostLease
-	leaseExplicit                  bool
+	pairing                        controlcore.Pairing
+	lease                          controlcore.Lease
+	controlOnly                    bool
+	platformDisplays               func() []Display
+	platformPlayer                 string
+	platformWindowMode             string
 	proc                           *exec.Cmd
 	cancel                         context.CancelFunc
 	done                           chan struct{}
@@ -337,13 +336,6 @@ func (p Profile) valid() bool {
 	return ((p.Width == 1920 && p.Height == 1080) || (p.Width == 2560 && p.Height == 1440)) &&
 		(p.FPS == 60 || p.FPS == 75) && p.Bitrate >= 8000 && p.Bitrate <= 50000
 }
-func randomBytes(n int) []byte {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
-		panic(err)
-	}
-	return b
-}
 func digest(v string) string { h := sha256.Sum256([]byte(v)); return hex.EncodeToString(h[:]) }
 func atomicWrite(name string, data []byte) error {
 	tmp, err := os.CreateTemp(filepath.Dir(name), ".pending-")
@@ -452,7 +444,7 @@ func (a *Agent) wakeDisplayLocked() error {
 }
 func (a *Agent) publishLocked() {
 	snapshot := a.snapshotLocked()
-	if a.lease.owner != "" {
+	if a.lease.Owner != "" {
 		snapshot.Usage = "busy"
 	}
 	local := struct {
@@ -462,10 +454,9 @@ func (a *Agent) publishLocked() {
 		Pairing      bool              `json:"pairing"`
 		StagedUpdate *StagedUpdateInfo `json:"staged_update,omitempty"`
 		Updating     bool              `json:"updating,omitempty"`
-	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating}
-	if time.Now().Before(a.pinExpiry) {
-		local.PIN = a.pin
-	}
+		Playback     bool              `json:"playback_supported,omitempty"`
+	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating, a.controlOnly && a.supportsOutputSessions()}
+	local.PIN = a.pairing.Code(time.Now())
 	b, _ := json.Marshal(local)
 	if string(b) == a.lastLocal {
 		return
@@ -476,23 +467,7 @@ func (a *Agent) publishLocked() {
 		a.lastLocal = string(b)
 	}
 }
-func (a *Agent) rotatePINLocked() {
-	for {
-		n, e := rand.Int(rand.Reader, big.NewInt(1000000))
-		if e != nil {
-			panic(e)
-		}
-		code := fmt.Sprintf("%06d", n.Int64())
-		if code != a.pin {
-			a.pin = code
-			break
-		}
-	}
-	a.pinExpiry = time.Now().Add(2 * time.Minute)
-	a.attempts = 0
-	a.pairWindow = nil
-	a.pendingPairs = nil
-}
+func (a *Agent) rotatePINLocked() { a.pairing.Rotate(time.Now()) }
 
 func ensureTLS(dir string) (tls.Certificate, string, error) {
 	certPath, keyPath := filepath.Join(dir, "tls.crt"), filepath.Join(dir, "tls.key")
@@ -600,7 +575,7 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Dir = filepath.Dir(player)
 	cmd.Env = append(os.Environ(), "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true", "SDL_AUDIODRIVER=dummy")
-	if owner := a.lease.owner; owner != "" && owner != a.saved.TokenHash {
+	if owner := a.lease.Owner; owner != "" && owner != a.saved.TokenHash {
 		config := filepath.Join(a.videoRootLocked(owner), "legacy")
 		if err := os.MkdirAll(config, 0700); err != nil {
 			cancel()
@@ -739,7 +714,7 @@ func (a *Agent) refresh() {
 	}
 	a.updatePowerLocked()
 	a.expireLeaseLocked(time.Now())
-	if time.Now().After(a.pinExpiry) {
+	if a.pairing.Expired(time.Now()) {
 		a.rotatePINLocked()
 	}
 	a.publishLocked()
@@ -819,11 +794,19 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"has_bundled_player":  a.hasBundledPlayer(),
 			"updating":            a.updating,
 		}
-		if staged := a.readStagedUpdate(); staged != nil {
-			info["staged_update"] = staged
-		}
-		if last := a.readLastUpdate(); last != nil {
-			info["last_update"] = last
+		if a.controlOnly {
+			playback := a.supportsOutputSessions()
+			info["platform"] = runtime.GOOS
+			info["playback_supported"] = playback
+			info["alternate_streaming"] = playback
+			info["exact_output_modes"] = playback
+		} else {
+			if staged := a.readStagedUpdate(); staged != nil {
+				info["staged_update"] = staged
+			}
+			if last := a.readLastUpdate(); last != nil {
+				info["last_update"] = last
+			}
 		}
 		a.mu.Unlock()
 		reply(w, 200, info)
@@ -845,6 +828,18 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.handleLeaseLocked(w, r, route, in.ID)
 		return
 	}
+	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
+		!(a.platformPlayer != "" && (route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop")) {
+		a.mu.Lock()
+		authorized := a.auth(r)
+		a.mu.Unlock()
+		if !authorized {
+			fail(w, 401, "AUTH_EXPIRED")
+		} else {
+			fail(w, 501, "PLAYBACK_UNAVAILABLE")
+		}
+		return
+	}
 	if route == "POST /v1/pair" {
 		var in struct {
 			PIN string `json:"pin"`
@@ -854,18 +849,17 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.pairedLocked() || a.lease.owner != "" {
+		if a.pairedLocked() || a.lease.Owner != "" {
 			fail(w, 409, "ALREADY_PAIRED")
 			return
 		}
-		if a.attempts >= maxPINAttempts || !time.Now().Before(a.pinExpiry) {
-			fail(w, 429, "PAIR_RATE_LIMITED")
-			return
-		}
-		a.attempts++
-		if subtle.ConstantTimeCompare([]byte(in.PIN), []byte(a.pin)) != 1 {
-			a.publishLocked()
-			fail(w, 401, "PAIR_CODE_INVALID")
+		if code := a.pairing.VerifyLegacy(in.PIN, time.Now()); code != "" {
+			if code == controlcore.PairRateLimited {
+				fail(w, 429, code)
+			} else {
+				a.publishLocked()
+				fail(w, 401, code)
+			}
 			return
 		}
 		host, _, e := net.SplitHostPort(r.RemoteAddr)
@@ -873,7 +867,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 400, "INVALID_HOST")
 			return
 		}
-		token := hex.EncodeToString(randomBytes(32))
+		token := hex.EncodeToString(controlcore.RandomBytes(32))
 		prevHost, prevState := a.saved.Host, a.status.State
 		a.saved.TokenHash = digest(token)
 		a.saved.Host = host
@@ -909,8 +903,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now()
 		a.expireLeaseLocked(now)
-		if owner == a.lease.owner && requestPeer(r) == a.lease.peer && legacy && !a.leaseExplicit && r.Header.Get(clientProtocolHeader) == "" {
-			a.lease.expires = now.Add(leaseLifetime)
+		if owner == a.lease.Owner && requestPeer(r) == a.lease.Peer && legacy && !a.lease.Explicit && r.Header.Get(clientProtocolHeader) == "" {
+			a.lease.Touch(now)
 		}
 		snap := a.statusForLocked(owner)
 		a.mu.Unlock()
@@ -954,7 +948,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.owner))
+		reply(w, 200, a.statusForLocked(a.lease.Owner))
 	case "POST /v2/output/stop":
 		var in struct {
 			Connector string `json:"connector"`
@@ -1008,7 +1002,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.owner))
+		reply(w, 200, a.statusForLocked(a.lease.Owner))
 	case "POST /v1/display/wake":
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -1022,7 +1016,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.owner))
+		reply(w, 200, a.statusForLocked(a.lease.Owner))
 	case "PUT /v1/host/presence":
 		var in struct {
 			State string `json:"state"`
@@ -1036,7 +1030,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.owner))
+		reply(w, 200, a.statusForLocked(a.lease.Owner))
 	case "POST /v1/video/pair":
 		var in struct {
 			VideoPort int `json:"video_port"`
@@ -1145,7 +1139,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if a.apply != nil && a.apply.Generation == in.Generation && a.apply.Profile == in.Profile && a.apply.Layout == in.Layout && a.apply.VideoPort == in.VideoPort && a.proc != nil {
-			reply(w, 200, a.statusForLocked(a.lease.owner))
+			reply(w, 200, a.statusForLocked(a.lease.Owner))
 			return
 		}
 		display := a.status.Display
@@ -1202,7 +1196,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		a.publishLocked()
-		reply(w, 202, a.statusForLocked(a.lease.owner))
+		reply(w, 202, a.statusForLocked(a.lease.Owner))
 	case "POST /v1/session/stop":
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -1212,8 +1206,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.hostSleepUntil = time.Time{}
 		a.clearOutputsLocked()
 		a.stopLocked("paused")
-		if !a.leaseExplicit {
-			a.lease = hostLease{}
+		if !a.lease.Explicit {
+			a.lease = controlcore.Lease{}
 		}
 		a.saved.Paused = true
 		if e := a.persistLocked(); e != nil {
@@ -1222,7 +1216,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.owner))
+		reply(w, 200, a.statusForLocked(a.lease.Owner))
 	case "POST /v3/update/fetch":
 		a.handleUpdateFetch(w, r)
 	case "POST /v3/update/stage":
@@ -1254,6 +1248,9 @@ func main() {
 		data = filepath.Join(home, ".local", "share")
 	}
 	a := &Agent{stateDir: filepath.Join(config, "wyse-receiver"), dataDir: filepath.Join(data, "wyse-receiver")}
+	if e = configurePlatform(a); e != nil {
+		log.Fatal(e)
+	}
 	if e = os.MkdirAll(a.stateDir, 0700); e != nil {
 		log.Fatal(e)
 	}
@@ -1266,7 +1263,7 @@ func main() {
 		log.Fatal(err)
 	}
 	if a.saved.DeviceID == "" {
-		a.saved.DeviceID = hex.EncodeToString(randomBytes(16))
+		a.saved.DeviceID = hex.EncodeToString(controlcore.RandomBytes(16))
 		if e = a.persistLocked(); e != nil {
 			log.Fatal(e)
 		}
@@ -1276,7 +1273,9 @@ func main() {
 		log.Fatal(e)
 	}
 	a.fingerprint = fingerprint
-	a.loadResumeReservationLocked()
+	if !a.controlOnly {
+		a.loadResumeReservationLocked()
+	}
 	a.status.State = "unpaired"
 	if a.pairedLocked() {
 		a.status.State = "waiting_host"
@@ -1285,15 +1284,35 @@ func main() {
 		a.status.State = "paused"
 	}
 	a.rotatePINLocked()
-	if os.Getenv("WYSE_MANAGE_DPMS") == "1" && os.Getenv("DISPLAY") != "" {
+	if !a.controlOnly && os.Getenv("WYSE_MANAGE_DPMS") == "1" && os.Getenv("DISPLAY") != "" {
 		a.power.run = xset
 		a.power.initialize()
 		a.manageStandbyOutputs = true
 	}
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
+	address := os.Getenv("WYSE_CONTROL_LISTEN")
+	if address == "" {
+		address = ":47995"
+		if a.controlOnly {
+			address = "127.0.0.1:47995"
+		}
+	}
+	listener, listenErr := net.Listen("tcp", address)
+	if listenErr != nil {
+		log.Fatal(listenErr)
+	}
+	if a.controlOnly {
+		// The preview's Windows window owns the write end. Its exit closes the agent.
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stopSignals()
+		}()
+	}
 	a.refresh()
+	refreshDone := make(chan struct{})
 	go func() {
+		defer close(refreshDone)
 		ticker := time.NewTicker(time.Second)
 		defer ticker.Stop()
 		for {
@@ -1305,11 +1324,7 @@ func main() {
 			}
 		}
 	}()
-	address := os.Getenv("WYSE_CONTROL_LISTEN")
-	if address == "" {
-		address = ":47995"
-	}
-	server := &http.Server{Addr: address, Handler: http.HandlerFunc(a.handle), TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192}
+	server := &http.Server{Handler: http.HandlerFunc(a.handle), TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 8 * time.Second, WriteTimeout: 25 * time.Second, IdleTimeout: 20 * time.Second, MaxHeaderBytes: 8192}
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
@@ -1323,9 +1338,11 @@ func main() {
 		a.mu.Unlock()
 	}()
 	log.Printf("Wyse control service listening on %s", address)
-	if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
-	}
+	e = server.ServeTLS(listener, "", "")
 	stopSignals()
+	<-refreshDone
 	<-shutdownDone
+	if e != nil && !errors.Is(e, http.ErrServerClosed) {
+		log.Fatal(e)
+	}
 }

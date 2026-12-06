@@ -2,7 +2,10 @@ module wyse-receiver
 
 go 1.26
 
-require github.com/bytemare/opaque v0.18.0
+require (
+	github.com/bytemare/opaque v0.18.0
+	golang.org/x/sys v0.42.0
+)
 
 require (
 	filippo.io/edwards25519 v1.2.0 // indirect
@@ -14,5 +17,4 @@ require (
 	github.com/bytemare/secp256k1 v0.3.0 // indirect
 	github.com/gtank/ristretto255 v0.2.0 // indirect
 	golang.org/x/crypto v0.49.0 // indirect
-	golang.org/x/sys v0.42.0 // indirect
 )

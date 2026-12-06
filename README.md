@@ -43,6 +43,10 @@ Windows 10/11 (ScreenBridge · .NET 10 WinForms)
 
 ## 快速开始
 
+### Windows 接收端开发预览
+
+如果备用电脑也运行 Windows 10/11 x64，可使用独立的 Windows 接收端预览。绿色版发送端仍运行在主电脑上。接收端默认进入配对预览，加入 `--lan --playback` 后可联调一块活动主屏的 H.264 硬解。 [Windows 接收端用法与验证范围](receiver/windows/README.md)
+
 ### 1. 准备两端和局域网
 
 将 Windows 电脑和接收端连到能互相访问的同一局域网，给接收端接上要使用的显示器。六位码配对与远程自动更新需要两端都升级到新版协议。 [GitHub Releases](https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.4)

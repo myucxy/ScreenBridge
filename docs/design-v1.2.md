@@ -689,3 +689,9 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
 首批 Win64 开发预览复用 Go 代理。应用默认全屏并监听本机回环，`--windowed` 启动窗口模式，`--lan` 用于可信局域网的配对联调。屏幕显示系统实际活动输出以及当前配对码。此构建声明 `playback_supported=false`，可测试配对及租约获取、续期和释放，播放和远程输入接口待接入。独立 Windows 应用及 Debian 包可用同一构建脚本分别构建。
 
 目录和实现联审记录分别在 `work/agy-review/receiver-platform-modules-review.md` 与 `work/agy-review/receiver-platform-implementation-review.md`。现有 Linux 配置、协议版本、配对和发布路径保留。平台公共边界按实际代码逐步提取。
+
+### 20.7 Win64 单屏播放联调与独立发布
+
+第二批 Win64 接收端用固定 SHA-256 的 Moonlight Qt 6.2.0 官方便携播放器。默认仍是本机配对预览。显式启用 `--playback` 且仅有一个活动主显示器时，使用现有逐输出接口启动 H.264 硬解。一个已配对主机的每个串流端口使用独立 Moonlight 配置目录，退出或租约结束回收播放进程。播放器日志提供网络包和硬件解码格式证据，状态保留为「等待确认画面」。不同接收设备的实际画面与性能单独验收。
+
+GitHub Actions 自动构建独立的 Windows 接收端预览，也继续输出 Windows 绿色发送端、Windows 发送端安装程序和 Debian 接收端。接收端文件名以 `-Preview.exe` 结尾，Windows 发送端自更新只匹配对应版本的确切发送端文件名。发布阶段校验预期附件并统一签名。Linux ARM64 加入 CI 交叉构建，ARM64 图形硬解和 Android 仍需设备验收。

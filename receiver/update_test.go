@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"wyse-receiver/internal/updatesign"
+
+	"wyse-receiver/internal/controlcore"
 )
 
 func TestReceiverUpdateStageApplyAndExclusivity(t *testing.T) {
@@ -104,7 +106,7 @@ func TestReceiverUpdateStageApplyAndExclusivity(t *testing.T) {
 
 	// 3. Another host holding the lease blocks immediate apply (409 RECEIVER_IN_USE).
 	a.mu.Lock()
-	a.lease = hostLease{owner: digest(tokenB), peer: "192.168.9.20", id: strings.Repeat("1", 48), expires: time.Now().Add(time.Minute)}
+	a.lease = controlcore.Lease{Owner: digest(tokenB), Peer: "192.168.9.20", ID: strings.Repeat("1", 48), Expires: time.Now().Add(time.Minute)}
 	a.mu.Unlock()
 	reqBlocked := httptest.NewRequest(http.MethodPost, "/v3/update/apply", nil)
 	reqBlocked.RemoteAddr = "192.168.9.10:50000"

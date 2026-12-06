@@ -427,6 +427,7 @@ sealed class UpdateService : IDisposable
             if (item.TryGetProperty("draft", out var draft) && draft.GetBoolean()) continue;
             var tag = item.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
             if (tag.Length == 0) continue;
+            var expectedWindowsSender = $"ScreenBridge-{tag.TrimStart('v', 'V')}-Windows-x64.exe";
             var name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? tag : tag;
             var body = item.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() ?? "" : "";
             var htmlUrl = item.TryGetProperty("html_url", out var htmlEl) ? htmlEl.GetString() ?? "" : "";
@@ -445,7 +446,7 @@ sealed class UpdateService : IDisposable
                     var info = new ReleaseAssetInfo(aName, aUrl, aSize);
                     if (aName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sums = info;
                     else if (aName.Equals("SHA256SUMS.txt.sig", StringComparison.OrdinalIgnoreCase)) sig = info;
-                    else if (aName.StartsWith("ScreenBridge-", StringComparison.OrdinalIgnoreCase) && aName.EndsWith("-Windows-x64.exe", StringComparison.OrdinalIgnoreCase)) win = info;
+                    else if (aName.Equals(expectedWindowsSender, StringComparison.OrdinalIgnoreCase)) win = info;
                     else if (aName.StartsWith("wyse-3040-receiver_", StringComparison.OrdinalIgnoreCase) && aName.EndsWith("_amd64.deb", StringComparison.OrdinalIgnoreCase)) deb = info;
                 }
             }

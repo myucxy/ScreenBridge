@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"wyse-receiver/internal/controlcore"
 )
 
 func TestVideoAddress(t *testing.T) {
@@ -92,7 +94,7 @@ func TestEDIDDimensions(t *testing.T) {
 }
 
 func TestPairAndAuthorization(t *testing.T) {
-	a := &Agent{stateDir: t.TempDir(), saved: Saved{DeviceID: "test-box"}, pin: "123456", pinExpiry: time.Now().Add(time.Minute), status: Status{State: "unpaired", Generation: 8}}
+	a := &Agent{stateDir: t.TempDir(), saved: Saved{DeviceID: "test-box"}, pairing: controlcore.NewPairing("123456", time.Now().Add(time.Minute)), status: Status{State: "unpaired", Generation: 8}}
 	call := func(method, path, body, token string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(method, path, strings.NewReader(body))
 		if token != "" {
@@ -148,7 +150,7 @@ func TestPairRateLimitAndTLS(t *testing.T) {
 	if e != nil || pin1 != pin2 {
 		t.Fatal("identity changed on existing installation")
 	}
-	a := &Agent{stateDir: dir, saved: Saved{DeviceID: "test-box"}, pin: "123456", pinExpiry: time.Now().Add(time.Minute)}
+	a := &Agent{stateDir: dir, saved: Saved{DeviceID: "test-box"}, pairing: controlcore.NewPairing("123456", time.Now().Add(time.Minute))}
 	for i := 0; i < 6; i++ {
 		w := httptest.NewRecorder()
 		a.handle(w, httptest.NewRequest("POST", "/v1/pair", strings.NewReader(`{"pin":"000000"}`)))
@@ -190,7 +192,7 @@ func TestPairPersistFailureRollsBackState(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(block, "keep"), []byte("x"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	a := &Agent{stateDir: dir, saved: Saved{DeviceID: "test-box"}, pin: "654321", pinExpiry: time.Now().Add(time.Minute), status: Status{State: "unpaired"}}
+	a := &Agent{stateDir: dir, saved: Saved{DeviceID: "test-box"}, pairing: controlcore.NewPairing("654321", time.Now().Add(time.Minute)), status: Status{State: "unpaired"}}
 	w := httptest.NewRecorder()
 	a.handle(w, httptest.NewRequest(http.MethodPost, "/v1/pair", strings.NewReader(`{"pin":"654321"}`)))
 	if w.Code != 500 {

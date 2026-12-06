@@ -43,6 +43,10 @@ jobs:
           go test -race -v ./...
           go vet ./...
 
+      - name: Cross-build receiver control for Linux ARM64
+        working-directory: receiver
+        run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false ./...
+
       - name: Cross-build Linux amd64 v1 agent & verify deb packaging
         working-directory: receiver
         run: |

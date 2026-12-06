@@ -1,5 +1,5 @@
 Package: wyse-3040-receiver
-Version: 0.2.4-1
+Version: 0.2.5~dev1-1
 Section: net
 Priority: optional
 Architecture: amd64

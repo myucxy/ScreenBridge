@@ -1,0 +1,63 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestControlOnlyDeclinesPlaybackAndUpdate(t *testing.T) {
+	token := strings.Repeat("a", 64)
+	a := &Agent{controlOnly: true, stateDir: t.TempDir(), saved: Saved{Paired: map[string]bool{digest(token): true}}}
+	info := leaseCall(a, "GET", "/v1/info", "", "", nil)
+	var capabilities map[string]any
+	if info.Code != 200 || json.Unmarshal(info.Body.Bytes(), &capabilities) != nil ||
+		capabilities["playback_supported"] != false || capabilities["alternate_streaming"] != false ||
+		capabilities["output_streaming"] != false || capabilities["update_supported"] != false || capabilities["short_pairing"] != true {
+		t.Fatalf("unexpected control-only capabilities: %s", info.Body)
+	}
+	for _, path := range []string{"/v2/output/pair", "/v1/video/pair", "/v3/update/stage"} {
+		if response := leaseCall(a, "POST", path, token, "", nil); response.Code != 501 || !strings.Contains(response.Body.String(), "PLAYBACK_UNAVAILABLE") {
+			t.Fatalf("%s reported %d: %s", path, response.Code, response.Body)
+		}
+	}
+	if result := leaseCall(a, "GET", "/v1/status", token, "", nil); result.Code != 200 {
+		t.Fatalf("status unavailable: %s", result.Body)
+	}
+}
+
+func TestPlaybackPreviewRequiresSinglePrimaryOutput(t *testing.T) {
+	player := filepath.Join(t.TempDir(), "Moonlight.exe")
+	if err := os.WriteFile(player, []byte("player fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{controlOnly: true, platformPlayer: player}
+	if a.supportsOutputSessions() {
+		t.Fatal("no-display receiver advertised playback")
+	}
+	a.status.Displays = []Display{{Connector: "DISPLAY1", Active: true, Primary: true, Current: Mode{Width: 1920, Height: 1080, Rate: 60}}}
+	if !a.supportsOutputSessions() {
+		t.Fatal("single-display preview should advertise playback")
+	}
+	a.status.Displays = append(a.status.Displays, Display{Connector: "DISPLAY2", Active: true})
+	if a.supportsOutputSessions() {
+		t.Fatal("multi-display playback is not verified")
+	}
+}
+
+func TestPlaybackEvidenceRequiresLivePacketsAndHardware(t *testing.T) {
+	evidence := playerEvidence{width: 1920, windows: true}
+	for _, line := range []string{
+		"Using D3D11VA accelerated renderer", "Received first video packet after 121 ms",
+		"Reinit context to 1920x1088, pix_fmt: yuv420p", "Reinit context to 1280x720, pix_fmt: d3d11",
+	} {
+		if evidence.observe(line) {
+			t.Fatalf("reported playback prematurely after %q", line)
+		}
+	}
+	if !evidence.observe("Reinit context to 1920x1088, pix_fmt: d3d11") {
+		t.Fatal("expected hardware stream evidence after first packet")
+	}
+}

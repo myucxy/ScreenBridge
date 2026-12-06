@@ -831,6 +831,8 @@ using(var relDoc=System.Text.Json.JsonDocument.Parse("""
 [
   {"tag_name":"v0.2.2-dev1","name":"v0.2.2-dev1","body":"pre","html_url":"https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.2-dev1","prerelease":true,"draft":false,"published_at":"2026-12-06T00:00:00Z","assets":[
     {"name":"ScreenBridge-0.2.2-dev1-Windows-x64.exe","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/ScreenBridge-0.2.2-dev1-Windows-x64.exe","size":1000},
+    {"name":"ScreenBridge-Receiver-0.2.2-dev1-Preview-Windows-x64.exe","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/ScreenBridge-Receiver-0.2.2-dev1-Preview-Windows-x64.exe","size":1200},
+    {"name":"ScreenBridge-Receiver-0.2.2-dev1-Windows-x64-Preview.exe","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/ScreenBridge-Receiver-0.2.2-dev1-Windows-x64-Preview.exe","size":1200},
     {"name":"wyse-3040-receiver_0.2.2.dev1-1_amd64.deb","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/wyse-3040-receiver_0.2.2.dev1-1_amd64.deb","size":500},
     {"name":"SHA256SUMS.txt","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/SHA256SUMS.txt","size":100},
     {"name":"SHA256SUMS.txt.sig","browser_download_url":"https://github.com/myucxy/ScreenBridge/releases/download/v0.2.2-dev1/SHA256SUMS.txt.sig","size":90}

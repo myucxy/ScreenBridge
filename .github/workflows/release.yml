@@ -207,9 +207,57 @@ jobs:
           path: dist/windows/*.exe
           if-no-files-found: error
 
+  build-windows-receiver:
+    name: Build Windows Receiver Preview (.exe)
+    needs: resolve-and-tag
+    if: needs.resolve-and-tag.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: receiver/go.mod
+          cache-dependency-path: receiver/go.sum
+      - name: Publish portable Windows receiver preview
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $ProgressPreference = 'SilentlyContinue'
+          New-Item -ItemType Directory -Path work -Force | Out-Null
+          $zip = Join-Path $PWD 'work/MoonlightPortable-x64-6.2.0.zip'
+          Invoke-WebRequest 'https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/MoonlightPortable-x64-6.2.0.zip' -OutFile $zip -TimeoutSec 65
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne '6F91D268B41ED5CA8066D9D7578DC403B8DB190991FF48F00B1700465F8F7EBF') {
+            throw 'Moonlight portable checksum mismatch'
+          }
+          $agent = Join-Path $PWD 'work/screenbridge-receiver-agent.exe'
+          Push-Location receiver
+          try {
+            $env:GOOS = 'windows'
+            $env:GOARCH = 'amd64'
+            $env:GOAMD64 = 'v1'
+            $env:CGO_ENABLED = '0'
+            go test ./...
+            go build -buildvcs=false -trimpath "-ldflags=-s -w -X main.agentVersion=$env:VERSION-receiver-preview" -o $agent .
+          } finally { Pop-Location }
+          dotnet publish receiver/windows/ScreenBridge.Receiver.csproj -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:DebugType=None "-p:Version=$env:VERSION" "-p:ScreenBridgeReceiverAgent=$agent" "-p:ScreenBridgeReceiverPlayer=$zip" -o dist/windows-receiver
+          Rename-Item -LiteralPath 'dist/windows-receiver/ScreenBridge.Receiver.exe' -NewName "ScreenBridge-Receiver-$env:VERSION-Windows-x64-Preview.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-receiver-exe
+          path: dist/windows-receiver/ScreenBridge-Receiver-*-Windows-x64-Preview.exe
+          if-no-files-found: error
+
   publish-release:
     name: Push Tag & Publish GitHub Release
-    needs: [resolve-and-tag, build-receiver, build-windows]
+    needs: [resolve-and-tag, build-receiver, build-windows, build-windows-receiver]
     if: needs.resolve-and-tag.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -235,12 +283,18 @@ jobs:
       - name: Generate and sign SHA256SUMS.txt
         env:
           SCREENBRIDGE_SIGNING_KEY: ${{ secrets.SCREENBRIDGE_SIGNING_KEY }}
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
         run: |
           set -euo pipefail
           (
             cd dist
+            shopt -s nullglob
+            debs=(wyse-3040-receiver_*_amd64.deb)
+            exes=(*.exe)
+            [[ "${#debs[@]}" == 1 && "${#exes[@]}" == 3 ]]
             echo "# min_capture_version: 2026.914.233613" > SHA256SUMS.txt
-            sha256sum *.exe *.deb >> SHA256SUMS.txt
+            sha256sum -- "ScreenBridge-${VERSION}-Setup-x64.exe" "ScreenBridge-${VERSION}-Windows-x64.exe" \
+              "ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe" "${debs[0]}" >> SHA256SUMS.txt
             cat SHA256SUMS.txt
           )
           if [[ -n "${SCREENBRIDGE_SIGNING_KEY}" ]]; then
@@ -250,7 +304,8 @@ jobs:
               go run ./cmd/screenbridge-sign verify -in ../dist/SHA256SUMS.txt -sig ../dist/SHA256SUMS.txt.sig
             )
           else
-            echo "::warning::SCREENBRIDGE_SIGNING_KEY secret is not configured; SHA256SUMS.txt.sig was not generated."
+            echo "::error::SCREENBRIDGE_SIGNING_KEY is required to publish updateable packages."
+            exit 1
           fi
 
       - name: Create and push Git tag if needed
@@ -284,14 +339,17 @@ jobs:
           ### Highlights
           - **Six-digit pairing & exclusive multi-host sessions**: Pair with IPv4 + 6-digit OPAQUE code (automatic TLS public-key pinning). A receiver can remember multiple Windows PCs while enforcing exclusive single-host display ownership.
           - **Dual-screen standby positioning**: Each output displays its own standby panel with current resolution/refresh rates and the 6-digit code inside the monitor graphic.
-          - **Windows UI & Settings polish**: Seamless rounded backdrop inheritance over gradients, dark-styled `DarkComboBox`, clear 3-card Settings hierarchy, and legible contrast tokens.
-          - **Ed25519-signed release update detection & dual-end auto-upgrade**: Check GitHub Releases in Settings with `SHA256SUMS.txt.sig` verification, user-controlled Windows self-update (restart now or update on exit), and receiver upgrades (direct download with automatic Windows upload fallback, next-reboot auto-upgrade or immediate session hot-reload with automatic stream recovery).
+          - **Windows UI & Settings polish**: Three tabs, dark controls, and per-monitor DPI scaling.
+          - **Ed25519-signed release update detection & dual-end auto-upgrade**: Check GitHub Releases in Settings with \`SHA256SUMS.txt.sig\` verification. Updates use the Windows host executable or Debian receiver package.
 
           ### Artifacts
           - **Windows Installer (Recommended)**: \`ScreenBridge-${VERSION}-Setup-x64.exe\` (standard Windows setup wizard with selectable install directory, automatic previous-install path detection on upgrade, desktop/Start Menu shortcuts, optional sign-in auto-start, and Apps & Features uninstaller)
-          - **Windows Portable Client**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 Windows x64 single-file client with six-digit pairing & Ed25519 update verifier; also used by in-app self-update; Sunshine and the virtual display driver are separate)
-          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (includes \`apply-update\` systemd auto-updater; the patched Moonlight player for independent per-display streams is separate)
+          - **Windows Portable Sender**: \`ScreenBridge-${VERSION}-Windows-x64.exe\` (self-contained .NET 10 single-file sender with Sunshine and the virtual display driver bundled)
+          - **Windows Receiver Preview**: \`ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe\` (separate receiver application with Moonlight Qt 6.2.0; loopback by default; use \`--lan --playback\` to test a single active Windows display; remote input and Android are future work)
+          - **Debian 13 Receiver**: \`wyse-3040-receiver_*_amd64.deb\` (includes \`apply-update\` and the patched Moonlight player on builds with the checked-in player payload)
           - **Checksums & Signature**: \`SHA256SUMS.txt\` + \`SHA256SUMS.txt.sig\` (Ed25519)
+
+          Windows receiver player: [Moonlight Qt 6.2.0 portable archive and upstream release](https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0), [corresponding source](https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0), [GPL-3.0](https://github.com/moonlight-stream/moonlight-qt/blob/v6.2.0/LICENSE).
 
           ### SHA-256
           \`\`\`

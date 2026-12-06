@@ -10,23 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"wyse-receiver/internal/controlcore"
 	"wyse-receiver/internal/shortpair"
 )
 
-const leaseLifetime = 30 * time.Second
-const maxPINAttempts = 5
 const leaseHeader = "X-ScreenBridge-Lease"
 const clientProtocolHeader = "X-ScreenBridge-Client"
-
-type hostLease struct {
-	owner, id, peer string
-	expires         time.Time
-}
-
-type pendingPair struct {
-	mac     []byte
-	expires time.Time
-}
 
 func (a *Agent) pairedLocked() bool { return a.saved.TokenHash != "" || len(a.saved.Paired) != 0 }
 
@@ -49,12 +38,12 @@ func (a *Agent) authenticateLocked(r *http.Request) (string, bool) {
 func (a *Agent) statusForLocked(owner string) Status {
 	s := a.snapshotLocked()
 	s.Usage = "idle"
-	if a.lease.owner == "" {
+	if a.lease.Owner == "" {
 		s.Host = ""
 	}
-	if a.lease.owner != "" {
+	if a.lease.Owner != "" {
 		s.Usage = "busy"
-		if a.lease.owner == owner {
+		if a.lease.Owner == owner {
 			s.Usage = "owned"
 		} else {
 			s.Host, s.Profile, s.Outputs, s.RequestID, s.LastError, s.Layout = "", nil, nil, "", "", ""
@@ -64,8 +53,8 @@ func (a *Agent) statusForLocked(owner string) Status {
 }
 
 func (a *Agent) hostAddressLocked() string {
-	if a.lease.owner != "" {
-		return a.lease.peer
+	if a.lease.Owner != "" {
+		return a.lease.Peer
 	}
 	return a.saved.Host
 }
@@ -73,8 +62,7 @@ func (a *Agent) hostAddressLocked() string {
 func (a *Agent) releaseLeaseLocked() {
 	a.clearOutputsLocked()
 	a.stopLocked("waiting_host")
-	a.lease = hostLease{}
-	a.leaseExplicit = false
+	a.lease = controlcore.Lease{}
 	a.hostSleepUntil = time.Time{}
 	a.updatePowerLocked()
 	a.publishLocked()
@@ -83,7 +71,7 @@ func (a *Agent) releaseLeaseLocked() {
 func (a *Agent) allowIdleSettingLocked(r *http.Request) bool {
 	a.expireLeaseLocked(time.Now())
 	owner, _ := a.authenticateLocked(r)
-	return a.lease.owner == "" && owner != "" && r.Header.Get(leaseHeader) == ""
+	return a.lease.Owner == "" && owner != "" && r.Header.Get(leaseHeader) == ""
 }
 
 func (a *Agent) videoRootLocked(owner string) string {
@@ -100,7 +88,7 @@ func (a *Agent) unpairHostLocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.expireLeaseLocked(time.Now())
-	if a.lease.owner == owner && !a.allowControlLocked(w, r, false, false) {
+	if a.lease.Owner == owner && !a.allowControlLocked(w, r, false, false) {
 		return
 	}
 	videoPath := a.videoRootLocked(owner)
@@ -118,7 +106,7 @@ func (a *Agent) unpairHostLocked(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "SAVE_FAILED")
 		return
 	}
-	if a.lease.owner == owner {
+	if a.lease.Owner == owner {
 		a.releaseLeaseLocked()
 	}
 	if !a.pairedLocked() {
@@ -132,7 +120,7 @@ func (a *Agent) unpairHostLocked(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *Agent) expireLeaseLocked(now time.Time) {
-	if a.lease.owner != "" && !now.Before(a.lease.expires) {
+	if a.lease.Expired(now) {
 		a.releaseLeaseLocked()
 	}
 }
@@ -144,13 +132,6 @@ func requestPeer(r *http.Request) string {
 		return ""
 	}
 	return addr.String()
-}
-
-func (a *Agent) takeLeaseLocked(owner, peer, id string, now time.Time) {
-	if a.lease.owner == "" {
-		a.lease = hostLease{owner: owner, peer: peer, id: id}
-	}
-	a.lease.expires = now.Add(leaseLifetime)
 }
 
 // Call only inside the mutation's mutex scope. Legacy tokens can acquire via
@@ -172,26 +153,25 @@ func (a *Agent) allowControlLocked(w http.ResponseWriter, r *http.Request, legac
 		fail(w, 409, "RECEIVER_IN_USE")
 		return false
 	}
-	if a.lease.owner != "" && a.lease.owner != owner {
+	if a.lease.Owner != "" && a.lease.Owner != owner {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return false
 	}
-	if a.lease.owner == "" && legacy && r.Header.Get(leaseHeader) == "" {
+	if a.lease.Owner == "" && legacy && r.Header.Get(leaseHeader) == "" {
 		if legacyMayAcquire {
 			peer := requestPeer(r)
 			if peer == "" {
 				fail(w, 400, "INVALID_HOST")
 				return false
 			}
-			a.takeLeaseLocked(owner, peer, hex.EncodeToString(randomBytes(24)), now)
+			a.lease.Acquire(owner, peer, hex.EncodeToString(controlcore.RandomBytes(24)), now, false)
 		} else if legacyWhileIdle {
 			return true
 		}
 	}
 	id := r.Header.Get(leaseHeader)
-	if a.lease.owner == owner && requestPeer(r) == a.lease.peer &&
-		(legacy && id == "" && !a.leaseExplicit || subtle.ConstantTimeCompare([]byte(id), []byte(a.lease.id)) == 1) {
-		a.lease.expires = now.Add(leaseLifetime)
+	if a.lease.Matches(owner, requestPeer(r), id, legacy) {
+		a.lease.Touch(now)
 		return true
 	}
 	fail(w, 409, "SESSION_EXPIRED")
@@ -236,17 +216,15 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 		fail(w, 422, "INVALID_REQUEST")
 		return
 	}
-	if a.lease.owner != "" && (a.lease.owner != owner || a.lease.peer != peer || subtle.ConstantTimeCompare([]byte(a.lease.id), []byte(id)) != 1) {
+	if !a.lease.Acquire(owner, peer, id, now, true) {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return
 	}
 	if a.resumeReserve.Owner == owner {
 		a.clearResumeReservationLocked()
 	}
-	a.takeLeaseLocked(owner, peer, id, now)
-	a.leaseExplicit = true
 	a.publishLocked()
-	reply(w, 200, map[string]string{"lease": a.lease.id})
+	reply(w, 200, map[string]string{"lease": a.lease.ID})
 }
 
 func (a *Agent) pairWithCode(w http.ResponseWriter, r *http.Request, route string) {
@@ -260,7 +238,7 @@ func (a *Agent) pairWithCode(w http.ResponseWriter, r *http.Request, route strin
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := time.Now()
-	if !now.Before(a.pinExpiry) {
+	if a.pairing.Expired(now) {
 		a.rotatePINLocked()
 		a.publishLocked()
 		if route == "POST /v3/pair/finish" {
@@ -269,47 +247,36 @@ func (a *Agent) pairWithCode(w http.ResponseWriter, r *http.Request, route strin
 		}
 	}
 	if route == "POST /v3/pair/start" {
-		if a.attempts >= maxPINAttempts {
-			fail(w, 429, "PAIR_RATE_LIMITED")
-			return
-		}
-		a.attempts++
-		if a.pairWindow == nil {
-			window, err := shortpair.NewWindow(a.pin, a.saved.DeviceID, a.fingerprint)
-			if err != nil {
-				fail(w, 500, "PAIR_SETUP_FAILED")
-				return
+		id, out, code := a.pairing.Start(now, a.saved.DeviceID, a.fingerprint, in.Message)
+		if code != "" {
+			status := http.StatusBadRequest
+			switch code {
+			case controlcore.PairRateLimited:
+				status = http.StatusTooManyRequests
+			case controlcore.PairSetupFailed:
+				status = http.StatusInternalServerError
+			case controlcore.PairCodeExpired:
+				status = http.StatusConflict
 			}
-			a.pairWindow = window
-		}
-		out, mac, err := a.pairWindow.Start(in.Message)
-		if err != nil {
-			fail(w, 400, "INVALID_REQUEST")
+			fail(w, status, code)
 			return
 		}
-		id := hex.EncodeToString(randomBytes(16))
-		if a.pendingPairs == nil {
-			a.pendingPairs = make(map[string]pendingPair)
-		}
-		a.pendingPairs[id] = pendingPair{mac: mac, expires: now.Add(20 * time.Second)}
 		reply(w, 200, map[string]any{"id": id, "message": out})
 		return
 	}
-	pending, ok := a.pendingPairs[in.ID]
-	delete(a.pendingPairs, in.ID)
-	if !ok || !now.Before(pending.expires) || a.pairWindow == nil {
-		fail(w, 409, "PAIR_CODE_EXPIRED")
-		return
-	}
-	if a.pairWindow.Finish(in.Message, pending.mac) != nil {
-		fail(w, 401, "PAIR_CODE_INVALID")
+	if code := a.pairing.Finish(now, in.ID, in.Message); code != "" {
+		if code == controlcore.PairCodeExpired {
+			fail(w, 409, code)
+		} else {
+			fail(w, 401, code)
+		}
 		return
 	}
 	if len(a.saved.Paired) >= 64 {
 		fail(w, 409, "PAIR_LIMIT_REACHED")
 		return
 	}
-	token := hex.EncodeToString(randomBytes(32))
+	token := hex.EncodeToString(controlcore.RandomBytes(32))
 	key := digest(token)
 	if a.saved.Paired == nil {
 		a.saved.Paired = make(map[string]bool)

@@ -1,9 +1,10 @@
 ﻿[CmdletBinding()]
 param(
-    [ValidateSet('Verify','Windows','Receiver','All')]
+    [ValidateSet('Verify','Windows','Receiver','WindowsReceiver','All')]
     [string]$Target = 'Verify',
     [ValidatePattern('^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
-    [string]$WindowsVersion = '0.2.3'
+    [string]$WindowsVersion = (Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\VERSION') -Raw).Trim(),
+    [string]$WindowsReceiverPlayerZip
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,7 +82,12 @@ function Test-WindowsHost {
         ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
         $iss = Join-Path $project 'host\installer\ScreenBridge.iss'
         if ($iscc -and (Test-Path -LiteralPath $iss -PathType Leaf)) {
-            Invoke-Tool $iscc @("/DAppVersion=$WindowsVersion", "/DSourceExe=$portableExe", "/DOutputDir=$publish", $iss)
+            $setupStage = Join-Path $build 'windows-setup-stage'
+            Invoke-Tool $dotnet @('publish', $hostProject, '-c', $configuration, '-r', 'win-x64', '--self-contained', 'true',
+                '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
+                '-p:DebugType=None', "-p:ScreenBridgePairingHelper=$pairing", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj-setup", '-o', $setupStage)
+            $setupExe = Join-Path $setupStage 'ScreenBridge.exe'
+            Invoke-Tool $iscc @("/DAppVersion=$WindowsVersion", "/DSourceExe=$setupExe", "/DSetupAssetsDir=$assets", "/DOutputDir=$publish", $iss)
             Get-Sha256Info (Join-Path $publish "ScreenBridge-$WindowsVersion-Setup-x64.exe")
         } else {
             Write-Verbose 'ISCC.exe (Inno Setup 6) 未安装，已跳过 Setup 安装向导构建。'
@@ -126,6 +132,44 @@ function Test-Receiver {
     }
 }
 
+function Build-WindowsReceiver {
+    $go = Find-Tool $goId
+    $dotnet = Find-Tool $dotnetId
+    $agent = Join-Path $build 'screenbridge-receiver-agent.exe'
+    $preview = Join-Path $build 'windows-receiver'
+    $projectFile = Join-Path $receiver 'windows\ScreenBridge.Receiver.csproj'
+    $platform = @{ GOOS = 'windows'; GOARCH = 'amd64'; GOAMD64 = 'v1'; CGO_ENABLED = '0' }
+    $previous = @{}
+    foreach ($variable in $platform.Keys) { $previous[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process') }
+    Push-Location -LiteralPath $receiver
+    try {
+        foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $platform[$variable], 'Process') }
+        Invoke-Tool $go @('build', '-buildvcs=false', '-trimpath', "-ldflags=-s -w -X main.agentVersion=$WindowsVersion-receiver-preview", '-o', $agent, '.')
+    } finally {
+        foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $previous[$variable], 'Process') }
+        Pop-Location
+    }
+    $arguments = @('build', $projectFile, '-c', $configuration, "-p:ArtifactsPath=$build\obj", "-p:Version=$WindowsVersion", "-p:ScreenBridgeReceiverAgent=$agent", '-o', $preview)
+    if ($WindowsReceiverPlayerZip) {
+        $playerPath = (Resolve-Path -LiteralPath $WindowsReceiverPlayerZip).Path
+        if ((Get-Sha256Info $playerPath).Hash -ne '6F91D268B41ED5CA8066D9D7578DC403B8DB190991FF48F00B1700465F8F7EBF') {
+            throw 'Moonlight portable v6.2.0 SHA-256 does not match the pinned archive.'
+        }
+        $arguments += "-p:ScreenBridgeReceiverPlayer=$playerPath"
+    }
+    if ($Target -ne 'Verify') {
+        $arguments[0] = 'publish'
+        $arguments += @('-r', 'win-x64', '--self-contained', 'true', '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
+            '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None')
+    }
+    Invoke-Tool $dotnet $arguments
+    if ($Target -ne 'Verify') {
+        $name = "ScreenBridge-Receiver-$WindowsVersion-Windows-x64-Preview.exe"
+        Rename-Item -LiteralPath (Join-Path $preview 'ScreenBridge.Receiver.exe') -NewName $name
+        Get-Sha256Info (Join-Path $preview $name)
+    }
+}
+
 $ensure = 'D:\Dev\Scripts\Ensure-DevEnv.ps1'
 if (-not (Test-Path -LiteralPath $ensure -PathType Leaf)) {
     Write-Verbose 'Ensure-DevEnv.ps1 不可用，使用清单中验证存在的固定工具。'
@@ -133,4 +177,5 @@ if (-not (Test-Path -LiteralPath $ensure -PathType Leaf)) {
 New-Item -ItemType Directory -Path $build -Force | Out-Null
 if ($Target -in 'Verify','Receiver','All') { Test-Receiver }
 if ($Target -in 'Verify','Windows','All') { Test-WindowsHost }
+if ($Target -in 'Verify','WindowsReceiver','All') { Build-WindowsReceiver }
 Write-Output $build

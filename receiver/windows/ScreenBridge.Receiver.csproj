@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>ScreenBridge.Receiver</AssemblyName>
+    <ApplicationIcon>../../host/ScreenBridge/ScreenBridge.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(ScreenBridgeReceiverAgent)" LogicalName="ScreenBridge.Receiver.Agent" Condition="'$(ScreenBridgeReceiverAgent)' != ''" />
+    <EmbeddedResource Include="$(ScreenBridgeReceiverPlayer)" LogicalName="ScreenBridge.Receiver.Moonlight" Condition="'$(ScreenBridgeReceiverPlayer)' != ''" />
+  </ItemGroup>
+</Project>

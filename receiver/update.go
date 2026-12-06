@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"wyse-receiver/internal/controlcore"
 	"wyse-receiver/internal/updatesign"
 )
 
@@ -74,6 +75,9 @@ func (a *Agent) updateStatusDir() string {
 }
 
 func (a *Agent) updateSupported() bool {
+	if a.controlOnly {
+		return false
+	}
 	if a.updateApplyRunner != nil {
 		return true
 	}
@@ -85,6 +89,9 @@ func (a *Agent) updateSupported() bool {
 }
 
 func (a *Agent) hasBundledPlayer() bool {
+	if a.controlOnly {
+		return false
+	}
 	for _, p := range []string{"/usr/lib/screenbridge/moonlight-output", preservedOutputPlayer} {
 		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0100 != 0 {
 			return true
@@ -471,7 +478,7 @@ func (a *Agent) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Block immediate upgrade if another paired host actively holds the exclusive lease.
-	if a.lease.owner != "" && a.lease.owner != owner {
+	if a.lease.Owner != "" && a.lease.Owner != owner {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return
 	}
@@ -481,7 +488,7 @@ func (a *Agent) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jobID := hex.EncodeToString(randomBytes(12))
+	jobID := hex.EncodeToString(controlcore.RandomBytes(12))
 	staged.JobID = jobID
 	if b, err := json.MarshalIndent(staged, "", "  "); err == nil {
 		_ = atomicWriteMode(filepath.Join(a.updateStagingDir(), "manifest.json"), b, 0o644)
