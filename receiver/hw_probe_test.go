@@ -292,3 +292,69 @@ func TestTouchStreamEndpointDeliversNDJSONFrames(t *testing.T) {
 	}
 	cancelReq()
 }
+
+func TestPlayerEvidenceTelemetryParsing(t *testing.T) {
+	evWin := playerEvidence{width: 2560, height: 1440, windows: true}
+	// Capability error mentioning AV1 must NOT trigger false-positive AV1 codec telemetry.
+	evWin.observe("GPU doesn't support AV1 decoding")
+	evWin.observe("Video stream is 2560x1440x60 (format 0x400)")
+	evWin.observe("Received first video packet after 18 ms")
+	if !evWin.observe("Reinit context to 2560x1440, pix_fmt: d3d11") {
+		t.Fatal("expected Win64 playerEvidence to reach ready")
+	}
+	if evWin.codec != "HEVC 4:4:4" || evWin.decoder != "d3d11" {
+		t.Fatalf("unexpected Win64 telemetry: codec=%q decoder=%q", evWin.codec, evWin.decoder)
+	}
+
+	evLinux := playerEvidence{width: 1920, height: 1080, windows: false}
+	evLinux.observe("Video stream is 1920x1080x60 (format 0x1)")
+	evLinux.observe("Wyse pinned output ready")
+	if !evLinux.observe("Reinit context to 1920x1080, pix_fmt: vaapi") {
+		t.Fatal("expected Linux playerEvidence to reach ready")
+	}
+	if evLinux.codec != "H.264" || evLinux.decoder != "vaapi" {
+		t.Fatalf("unexpected Linux telemetry: codec=%q decoder=%q", evLinux.codec, evLinux.decoder)
+	}
+}
+
+func TestRefreshDoesNotBlockInfoDuringSlowDisplayProbe(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	a := &Agent{
+		stateDir: t.TempDir(),
+		dataDir:  t.TempDir(),
+		platformDisplays: func() []Display {
+			close(started)
+			<-release
+			return []Display{{Connector: "DP1", Active: true, Primary: true, Current: Mode{1920, 1080, 60}}}
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		a.refresh()
+	}()
+	<-started
+
+	// While refresh() is blocked inside slow display probing, GET /v1/info must respond immediately without waiting.
+	infoDone := make(chan int, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodGet, "/v1/info", nil)
+		a.handle(w, r)
+		infoDone <- w.Code
+	}()
+
+	select {
+	case code := <-infoDone:
+		if code != http.StatusOK {
+			t.Fatalf("expected 200 from /v1/info during slow probe, got %d", code)
+		}
+	case <-time.After(300 * time.Millisecond):
+		close(release)
+		t.Fatal("/v1/info was blocked by Agent.mu while refresh() probed displays")
+	}
+	close(release)
+	<-done
+}

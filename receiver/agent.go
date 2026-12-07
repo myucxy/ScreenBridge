@@ -123,6 +123,8 @@ func videoAddress(host string, port int) (string, bool) {
 
 type Agent struct {
 	mu                             sync.Mutex
+	displayIOMu                    sync.Mutex // strictly outer to mu: held only during xrandr/xset/sleep, never acquired while mu is held
+	displayCommitSeq               uint64     // incremented under mu on every topology commit to prevent stale probes from overwriting newer commits
 	saved                          Saved
 	status                         Status
 	stateDir, dataDir, fingerprint string
@@ -841,18 +843,119 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 	return nil
 }
 
+func (a *Agent) probeDisplaysUnlocked(platformFn func() []Display) []Display {
+	if platformFn != nil {
+		return platformFn()
+	}
+	return displaySnapshot()
+}
+
+// wakeAndRefreshReleasingMuLocked runs slow DPMS wake / 250ms settle / xrandr probing WITHOUT holding a.mu,
+// preserving the strict lock hierarchy (displayIOMu is only ever acquired while a.mu is released).
+// Also handles fresh display probing when already awake so callers never validate against stale topology.
+// Callers MUST re-verify lease, updating, hostDisplayOff, generation, and state invariants after this returns.
+func (a *Agent) wakeAndRefreshReleasingMuLocked(needWake bool) error {
+	wasAsleep := needWake && a.power.state == "standby"
+	run := a.power.run
+	manage := a.manageStandbyOutputs
+	platformFn := a.platformDisplays
+	a.mu.Unlock()
+
+	a.displayIOMu.Lock()
+	var wakeErr error
+	if wasAsleep && run != nil {
+		if _, err := run("dpms", "force", "on"); err != nil {
+			wakeErr = err
+		} else if manage {
+			time.Sleep(250 * time.Millisecond)
+		}
+	}
+	var fresh []Display
+	if wakeErr == nil {
+		fresh = a.probeDisplaysUnlocked(platformFn)
+	}
+
+	a.mu.Lock()
+	defer a.displayIOMu.Unlock()
+	if wakeErr != nil {
+		log.Printf("display wake: %v", wakeErr)
+		return wakeErr
+	}
+	if wasAsleep && !a.hostDisplayOff(time.Now()) {
+		a.power.state = "on"
+		a.power.failures = 0
+	}
+	if !a.hostDisplayOff(time.Now()) {
+		a.power.idleFrom = time.Now()
+		a.power.sleepAt = time.Time{}
+	}
+	a.applyDisplaysLocked(fresh)
+	return nil
+}
+
 func (a *Agent) refresh() {
+	// Hold displayIOMu across the probe + commit (strictly outer to a.mu) so two probes never
+	// commit out of order, while keeping a.mu unlocked during slow xrandr / xset subprocesses.
+	a.displayIOMu.Lock()
+	defer a.displayIOMu.Unlock()
+
+	a.mu.Lock()
+	inStandby := a.power.state == "standby"
+	manage := a.manageStandbyOutputs
+	platformFn := a.platformDisplays
+	powerRun := a.power.run
+	needProbe := !inStandby || manage
+	seqBefore := a.displayCommitSeq
+	a.mu.Unlock()
+
+	var probed []Display
+	if needProbe {
+		probed = a.probeDisplaysUnlocked(platformFn)
+	}
+	var standbyMonitorOn bool
+	if inStandby && powerRun != nil {
+		if status, err := powerRun("q"); err == nil && strings.Contains(status, "Monitor is On") {
+			standbyMonitorOn = true
+		}
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.power.state != "standby" {
-		a.refreshOutputsLocked()
-	} else if a.manageStandbyOutputs {
-		displays := displaySnapshot()
-		if a.noteHotplugLocked(displays) {
-			_ = a.wakeDisplayLocked()
-		} else {
-			a.checkOutputsLocked(displays)
-			a.updateDisplaysLocked(displays)
+	stale := a.displayCommitSeq != seqBefore
+	if !stale {
+		if inStandby && standbyMonitorOn && a.power.state == "standby" && !a.hostDisplayOff(time.Now()) {
+			a.power.state = "on"
+			a.power.idleFrom = time.Now()
+		}
+		if a.power.state != "standby" {
+			if needProbe {
+				a.applyDisplaysLocked(probed)
+			}
+		} else if a.manageStandbyOutputs {
+			if a.noteHotplugLocked(probed) && !a.hostDisplayOff(time.Now()) {
+				// Wake from standby on hotplug while releasing a.mu (keeping displayIOMu held).
+				run := a.power.run
+				a.mu.Unlock()
+				var wakeErr error
+				if run != nil {
+					_, wakeErr = run("dpms", "force", "on")
+				}
+				if wakeErr == nil {
+					time.Sleep(250 * time.Millisecond)
+					probed = a.probeDisplaysUnlocked(platformFn)
+				}
+				a.mu.Lock()
+				if wakeErr == nil && !a.hostDisplayOff(time.Now()) {
+					a.power.state = "on"
+					a.power.failures = 0
+					a.power.idleFrom = time.Now()
+					a.power.sleepAt = time.Time{}
+					a.applyDisplaysLocked(probed)
+				}
+			} else {
+				a.checkOutputsLocked(probed)
+				a.updateDisplaysLocked(probed)
+			}
 		}
 	}
 	a.updatePowerLocked()
@@ -866,6 +969,7 @@ func (a *Agent) refresh() {
 }
 
 func (a *Agent) updateDisplaysLocked(displays []Display) {
+	a.displayCommitSeq++
 	if a.manageStandbyOutputs {
 		a.numberDisplaysLocked(displays)
 	}

@@ -30,6 +30,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     string? _receiver;
     string? _platform;
     bool _supportsQualityModes;
+    int? _hardwareMaxBitrateKbps;
     long _lastResponse;
     int _growthRequested;
     bool _refreshAfterUnlock;
@@ -240,7 +241,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             .Where(executable => File.Exists(executable)).ToArray();
     }
 
-    internal async Task Connect(BoxClient client, BoxStatus status, ReceiverPreferences preferences, bool exactModes=false,CancellationToken cancellation=default,string? platform=null,bool supportsQualityModes=false,bool deferTrim=false)
+    internal async Task Connect(BoxClient client, BoxStatus status, ReceiverPreferences preferences, bool exactModes=false,CancellationToken cancellation=default,string? platform=null,bool supportsQualityModes=false,bool deferTrim=false,int? hardwareMaxBitrateKbps=null)
     {
         var sources = await ReadSources(requireFresh: true);
         var outputs = preferences.Eligible(status);
@@ -260,6 +261,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         _receiver = status.DeviceId;
         _platform = platform ?? _platform;
         _supportsQualityModes = supportsQualityModes;
+        _hardwareMaxBitrateKbps = hardwareMaxBitrateKbps;
         _lastResponse = Environment.TickCount64;
         var reservedElsewhere=reservations.Required(status.DeviceId,0);
         var staging=IncludeRunning(preferences,status,sources.Virtual.Length-reservedElsewhere);
@@ -382,7 +384,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var qualityMode = _supportsQualityModes
             ? StreamingPerformanceStore.ToProfileHint(StreamingPerformanceStore.Read(settings))
             : null;
-        var plan = DisplayLayoutPlan.Create(displays, sources.Virtual, bindings, sources.Primary, _preferences.Experimental, _exactModes, qualityMode, _platform);
+        var plan = DisplayLayoutPlan.Create(displays, sources.Virtual, bindings, sources.Primary, _preferences.Experimental, _exactModes, qualityMode, _platform, _hardwareMaxBitrateKbps);
         var routes = plan.Routes.ToDictionary(route => route.Connector, StringComparer.Ordinal);
         var reported = (status.Outputs ?? []).GroupBy(output => output.Connector, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);

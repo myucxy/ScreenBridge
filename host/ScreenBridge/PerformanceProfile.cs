@@ -88,11 +88,11 @@ static class SunshineConfigBuilder
         string? certFile = null,
         string? logFile = null)
     {
-        var (minFpsTarget, fecPercentage, nvencTwoPass) = mode switch
+        var (minFpsTarget, fecPercentage, nvencTwoPass, qsvPreset, amdQuality) = mode switch
         {
-            StreamingPerformanceMode.LowLatency => (15, 10, "disabled"),
-            StreamingPerformanceMode.SharpText => (10, 20, "quarter_res"),
-            _ => (10, 20, "quarter_res")
+            StreamingPerformanceMode.LowLatency => (15, 10, "disabled", "veryfast", "speed"),
+            StreamingPerformanceMode.SharpText => (10, 20, "quarter_res", "medium", "balanced"),
+            _ => (10, 20, "quarter_res", "medium", "balanced")
         };
 
         var lines = new List<string>
@@ -122,6 +122,8 @@ static class SunshineConfigBuilder
             $"minimum_fps_target = {minFpsTarget}",
             $"fec_percentage = {fecPercentage}",
             $"nvenc_twopass = {nvencTwoPass}",
+            $"qsv_preset = {qsvPreset}",
+            $"amd_quality = {amdQuality}",
             "stream_audio = disabled",
             "keyboard = disabled",
             "mouse = disabled",

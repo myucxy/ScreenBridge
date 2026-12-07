@@ -1412,7 +1412,7 @@ sealed partial class MainWindow : Form
             }
             SetStatus(()=>Text("正在启动所选显示器的串流。","Starting streams for the selected displays."));
             var receiverInfo=_receiverInfo.GetValueOrDefault(client.Address.ToString());
-            await controller.Connect(client,ready,preferences,exact,cancellation,receiverInfo?.Platform,receiverInfo?.QualityModes==true,deferTrim:skipTrim);
+            await controller.Connect(client,ready,preferences,exact,cancellation,receiverInfo?.Platform,receiverInfo?.QualityModes==true,deferTrim:skipTrim,hardwareMaxBitrateKbps:receiverInfo?.Hardware?.MaxBitrateKbps);
         }
         finally { _reservations.TrackEnabled(existing); if(!skipTrim)_reservations.Trim(); }
     }

@@ -27,7 +27,8 @@ public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, 
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
     HardwareProfileInfo? Hardware=null, bool TouchStream=false);
-public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
+public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
+    string? Codec = null, string? Decoder = null, long ConnectMs = 0);
 public sealed record VideoPairing(string VideoPin);
 
 public static class Profiles

@@ -29,21 +29,68 @@ static class DisplayLayoutPlan
         return new Profile(mode.Width,mode.Height,fps,bitrate,qualityMode);
     }
 
-    internal static IReadOnlyList<Route> ApplyAggregateBitrateBudget(IReadOnlyList<Route> routes, string? platform)
+    internal static IReadOnlyList<Route> ApplyAggregateBitrateBudget(IReadOnlyList<Route> routes, string? platform, int? hardwareMaxBitrateKbps = null)
     {
-        if (routes.Count <= 1 || StringComparer.OrdinalIgnoreCase.Equals(platform, "windows"))
+        if (routes.Count == 0 || StringComparer.OrdinalIgnoreCase.Equals(platform, "windows"))
             return routes;
         var budget = StringComparer.OrdinalIgnoreCase.Equals(platform, "android")
             ? AndroidMaxBitrateKbps
-            : WyseAggregateBitrateKbps;
+            : hardwareMaxBitrateKbps is > 0 ? hardwareMaxBitrateKbps.Value : WyseAggregateBitrateKbps;
+        if (routes.Count == 1)
+        {
+            var single = routes[0];
+            if (single.Profile.BitrateKbps <= budget) return routes;
+            return [single with { Profile = single.Profile with { BitrateKbps = Math.Max(8000, budget) } }];
+        }
         var total = routes.Sum(r => r.Profile.BitrateKbps);
         if (total <= budget) return routes;
-        var scale = (double)budget / total;
-        return routes.Select(r =>
+
+        // Iterative water-filling respects the 8 Mbps per-route floor while strictly honoring the aggregate budget.
+        var assigned = new int[routes.Count];
+        var fixedFloor = new bool[routes.Count];
+        var remainingBudget = budget;
+        while (true)
         {
-            var scaled = Math.Clamp((int)Math.Round(r.Profile.BitrateKbps * scale), 8000, r.Profile.BitrateKbps);
-            return r with { Profile = r.Profile with { BitrateKbps = scaled } };
-        }).ToArray();
+            var freeIndices = new List<int>(routes.Count);
+            var freeSum = 0;
+            for (var i = 0; i < routes.Count; i++)
+            {
+                if (!fixedFloor[i])
+                {
+                    freeIndices.Add(i);
+                    freeSum += routes[i].Profile.BitrateKbps;
+                }
+            }
+            if (freeIndices.Count == 0 || freeSum == 0) break;
+            var hitFloor = false;
+            var scale = (double)Math.Max(0, remainingBudget) / freeSum;
+            foreach (var i in freeIndices)
+            {
+                var proposed = (int)Math.Round(routes[i].Profile.BitrateKbps * scale);
+                if (proposed <= 8000)
+                {
+                    assigned[i] = 8000;
+                    fixedFloor[i] = true;
+                    remainingBudget -= 8000;
+                    hitFloor = true;
+                }
+            }
+            if (!hitFloor)
+            {
+                var allocated = 0;
+                for (var idx = 0; idx < freeIndices.Count; idx++)
+                {
+                    var i = freeIndices[idx];
+                    var val = idx == freeIndices.Count - 1
+                        ? Math.Clamp(remainingBudget - allocated, 8000, routes[i].Profile.BitrateKbps)
+                        : Math.Clamp((int)Math.Round(routes[i].Profile.BitrateKbps * scale), 8000, routes[i].Profile.BitrateKbps);
+                    assigned[i] = val;
+                    allocated += val;
+                }
+                break;
+            }
+        }
+        return routes.Select((r, i) => r with { Profile = r.Profile with { BitrateKbps = Math.Clamp(assigned[i], 8000, r.Profile.BitrateKbps) } }).ToArray();
     }
 
     internal static Binding[] FollowDisplayIdentities(IEnumerable<Binding> saved, DisplayInfo[] displays)
@@ -102,7 +149,7 @@ static class DisplayLayoutPlan
     // Explicit monitor paths identify virtual screens even when Windows renumbers DISPLAY names.
     internal static Result Create(IEnumerable<DisplayInfo> outputs, IEnumerable<VirtualDisplay> virtualDisplays,
         IEnumerable<Binding> bindings, Guid primaryCaptureId, bool experimental = false, bool exact = false,
-        string? qualityMode = null, string? platform = null)
+        string? qualityMode = null, string? platform = null, int? hardwareMaxBitrateKbps = null)
     {
         var byConnector = outputs.Where(output => !string.IsNullOrWhiteSpace(output.Connector))
             .ToLookup(output => output.Connector, StringComparer.Ordinal);
@@ -149,6 +196,6 @@ static class DisplayLayoutPlan
             }
             routes.Add(new Route(sink.Connector, sink.EdidSha256, source.CaptureId, profile, (int)port));
         }
-        return new Result(ApplyAggregateBitrateBudget(routes, platform), unavailable.ToArray());
+        return new Result(ApplyAggregateBitrateBudget(routes, platform, hardwareMaxBitrateKbps), unavailable.ToArray());
     }
 }

@@ -1333,13 +1333,16 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             Require(cfg.Contains("stream_audio = disabled") && cfg.Contains("keyboard = disabled") && cfg.Contains("mouse = disabled"), "Isolated input/audio invariants must hold");
         }
         var llCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.LowLatency);
-        Require(llCfg.Contains("fec_percentage = 10") && llCfg.Contains("nvenc_twopass = disabled") && llCfg.Contains("minimum_fps_target = 15"),
+        Require(llCfg.Contains("fec_percentage = 10") && llCfg.Contains("nvenc_twopass = disabled") &&
+                llCfg.Contains("qsv_preset = veryfast") && llCfg.Contains("amd_quality = speed") &&
+                llCfg.Contains("minimum_fps_target = 15"),
             "LowLatency Sunshine config values mismatch");
         var balCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.Balanced);
-        Require(balCfg.Contains("fec_percentage = 20") && llCfg != balCfg && balCfg.Contains("minimum_fps_target = 10"),
+        Require(balCfg.Contains("fec_percentage = 20") && llCfg != balCfg && balCfg.Contains("minimum_fps_target = 10") &&
+                balCfg.Contains("qsv_preset = medium") && balCfg.Contains("amd_quality = balanced"),
             "Balanced Sunshine config values mismatch");
 
-        // Aggregate bitrate budget: Wyse dual 1080p60 (20+20=40 Mbps) must scale down to <= 32 Mbps; Android caps at 20 Mbps; Win64 keeps 80 Mbps
+        // Aggregate bitrate budget: Wyse dual 1080p60 (20+20=40 Mbps) must scale down to <= 32 Mbps; modern Debian (80 Mbps) & Win64 keep 40 Mbps; Android caps at 20 Mbps
         var android4k = DisplayLayoutPlan.ExactProfile(new DisplayInfo("ANDROID1", 150, 70, new Mode(1920, 1080, 60), [new Mode(1920, 1080, 60)], Active: true), qualityMode: null, platform: "android");
         Require(android4k is { BitrateKbps: <= 20000 }, "Android bitrate must cap at 20 Mbps");
         var r1 = new DisplayLayoutPlan.Route("DP1", "e1", Guid.NewGuid(), new Profile(1920, 1080, 60, 20000), 48989);
@@ -1348,6 +1351,15 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
         Require(wyseBudgeted.Sum(r => r.Profile.BitrateKbps) <= DisplayLayoutPlan.WyseAggregateBitrateKbps &&
                 wyseBudgeted.All(r => r.Profile.BitrateKbps == 16000),
             "Wyse dual-display aggregate bitrate budget failed");
+        var modernDebianBudgeted = DisplayLayoutPlan.ApplyAggregateBitrateBudget([r1, r2], "linux", hardwareMaxBitrateKbps: 80000);
+        Require(modernDebianBudgeted.Sum(r => r.Profile.BitrateKbps) == 40000,
+            "Modern Debian GPU reporting 80 Mbps must not be capped to Wyse 32 Mbps budget");
+        var rBig = new DisplayLayoutPlan.Route("DP1", "e1", Guid.NewGuid(), new Profile(3840, 2160, 60, 40000), 48989);
+        var rSmall = new DisplayLayoutPlan.Route("DP3", "e2", Guid.NewGuid(), new Profile(1280, 720, 60, 8000), 49021);
+        var waterfilled = DisplayLayoutPlan.ApplyAggregateBitrateBudget([rBig, rSmall], "linux", hardwareMaxBitrateKbps: 20000);
+        Require(waterfilled[0].Profile.BitrateKbps == 12000 && waterfilled[1].Profile.BitrateKbps == 8000 &&
+                waterfilled.Sum(r => r.Profile.BitrateKbps) == 20000,
+            "Water-filling bitrate budget must strictly honor 20 Mbps cap alongside 8 Mbps floor");
         var winBudgeted = DisplayLayoutPlan.ApplyAggregateBitrateBudget([r1, r2], "windows");
         Require(winBudgeted.Sum(r => r.Profile.BitrateKbps) == 40000, "Win64 routes must not be capped by Wyse aggregate budget");
 

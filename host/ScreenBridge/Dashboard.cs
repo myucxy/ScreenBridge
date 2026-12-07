@@ -1335,13 +1335,44 @@ sealed partial class MainWindow
         var output=current is null?null:targetStatus?.Outputs?.FirstOrDefault(item=>item.Connector==display.Connector);
         var native=display.Native??display.Preferred;
         string Describe(Mode? mode)=>mode is {Width:>0,Height:>0}?$"{mode.Width} × {mode.Height} · {mode.Rate:0.##} Hz":UiLanguage.Text("未读取","Unavailable");
+        var info=targetAddr is not null?_receiverInfo.GetValueOrDefault(targetAddr):null;
         var profile=output?.StreamProfile;
         var dpi=profile is not null?Profiles.RecommendDpi(display,profile):null;
+        var streamDesc=profile is null
+            ? UiLanguage.Text("未连接","Not streaming")
+            : $"{profile.Width} × {profile.Height} · {profile.Fps} Hz · {profile.BitrateKbps / 1000.0:0.#} Mbps";
         var text=$"{targetAddr}  ·  {UiLanguage.Text("显示器","Display")} {display.Number} · {display.Connector}\n\n"+
             $"{UiLanguage.Text("EDID 原生分辨率","EDID native resolution")}    {Describe(native)}\n"+
             $"{UiLanguage.Text("实际输出","Current output")}    {Describe(display.Active?display.Current:null)}\n"+
             $"{UiLanguage.Text("Windows 虚拟屏","Windows virtual display")}    {Describe(targetCtrl.ReadWindowsMode(display.Connector))}\n"+
-            $"{UiLanguage.Text("串流模式","Stream mode")}    {Describe(profile is null?null:new Mode(profile.Width,profile.Height,profile.Fps))}";
+            $"{UiLanguage.Text("串流模式","Stream mode")}    {streamDesc}";
+        if(output is not null&&(!string.IsNullOrWhiteSpace(output.Codec)||!string.IsNullOrWhiteSpace(output.Decoder)||output.ConnectMs>0))
+        {
+            var decodeParts=new List<string>();
+            if(!string.IsNullOrWhiteSpace(output.Codec))decodeParts.Add(output.Codec);
+            if(!string.IsNullOrWhiteSpace(output.Decoder))decodeParts.Add(output.Decoder);
+            if(output.ConnectMs>0)decodeParts.Add(UiLanguage.Text($"就绪 {output.ConnectMs} ms",$"ready {output.ConnectMs} ms"));
+            text+=$"\n{UiLanguage.Text("实际编解码","Active decode")}    {string.Join(" · ",decodeParts)}";
+        }
+        if(info?.Hardware is { } hw)
+        {
+            var hwParts=new List<string>();
+            if(!hw.HardwareDecode) hwParts.Add(UiLanguage.Text("软件解码回退","Software decode fallback"));
+            else if(!string.IsNullOrWhiteSpace(hw.VaapiDriver)) hwParts.Add($"VA-API {hw.VaapiDriver}");
+            else if(!string.IsNullOrWhiteSpace(hw.Vendor)) hwParts.Add(hw.Vendor);
+            if(hw.Codecs is { Length: > 0 }) hwParts.Add(string.Join("/", hw.Codecs));
+            if(hw.MaxBitrateKbps>0) hwParts.Add($"≤ {hw.MaxBitrateKbps / 1000} Mbps");
+            if(!string.IsNullOrWhiteSpace(hw.Model)) hwParts.Add(hw.Model);
+            if(hwParts.Count>0)
+                text+=$"\n{UiLanguage.Text("接收端硬件","Receiver hardware")}    {string.Join(" · ",hwParts)}";
+        }
+        if(info?.TouchReturn==true)
+        {
+            var touchMode=info.TouchStream
+                ? UiLanguage.Text("持久 TLS 流式触控","Persistent TLS touch stream")
+                : UiLanguage.Text("长轮询触控","Long-poll touch");
+            text+=$"\n{UiLanguage.Text("触控回传","Touch return")}    {touchMode}";
+        }
         if(targetStatus?.PlaybackSupported==false)
             text+="\n\n"+PlaybackExplanation(targetStatus);
         if(display.Active&&native is not null&&(display.Current.Width!=native.Width||display.Current.Height!=native.Height))

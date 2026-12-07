@@ -35,6 +35,9 @@ type outputStatus struct {
 	State     string   `json:"state"`
 	Profile   *Profile `json:"stream_profile,omitempty"`
 	LastError string   `json:"last_error,omitempty"`
+	Codec     string   `json:"codec,omitempty"`
+	Decoder   string   `json:"decoder,omitempty"`
+	ConnectMs int64    `json:"connect_ms,omitempty"`
 }
 
 type outputSession struct {
@@ -47,6 +50,7 @@ type outputSession struct {
 	restorePairing func()
 	playerPID      int
 	fallbackCompat bool
+	startedAt      time.Time
 }
 
 func validQualityMode(mode string) bool {
@@ -165,6 +169,7 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 		session.restorePairing = nil
 	}
 	session.State, session.LastError, session.Profile = "waiting_host", code, nil
+	session.Codec, session.Decoder, session.ConnectMs = "", "", 0
 }
 
 func (a *Agent) clearOutputsLocked() {
@@ -318,9 +323,16 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 	session := &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
 		request:      in, display: display, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
+		startedAt:    time.Now(),
 	}
 	if !pairing {
-		session.Profile = &in.Profile
+		effectiveProfile := in.Profile
+		if a.platformPlayer == "" {
+			if hwMax := a.effectiveHardwareProfile().MaxBitrateKbps; hwMax > 0 && effectiveProfile.Bitrate > hwMax {
+				effectiveProfile.Bitrate = hwMax
+			}
+		}
+		session.Profile = &effectiveProfile
 		if a.platformPlayer != "" {
 			session.playerPID = cmd.Process.Pid
 		}
@@ -351,9 +363,19 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 				a.mu.Unlock()
 			}
 			if !pairing && evidence.observe(line) {
+				elapsedMs := max(int64(1), time.Since(session.startedAt).Milliseconds())
 				a.mu.Lock()
 				if a.outputs[in.Connector] == session && session.State == "starting" {
 					session.State = "rendering_unverified"
+					if evidence.codec != "" {
+						session.Codec = evidence.codec
+					} else if fallbackCompat || (a.platformPlayer == "" && !a.effectiveHardwareProfile().HasCodec("HEVC")) {
+						session.Codec = "H.264"
+					}
+					if evidence.decoder != "" {
+						session.Decoder = evidence.decoder
+					}
+					session.ConnectMs = elapsedMs
 					if session.timer != nil {
 						session.timer.Stop()
 						session.timer = nil
@@ -503,26 +525,88 @@ func matchesDecodedFrameSize(line string, expectedWidth, expectedHeight int) boo
 	return true
 }
 
+var videoStreamFormatPattern = regexp.MustCompile(`Video stream is \d+x\d+x\d+ \(format 0x([0-9a-fA-F]+)\)`)
+
+func codecFromMoonlightFormat(format uint64) string {
+	switch format {
+	case 0x0001:
+		return "H.264"
+	case 0x0002:
+		return "H.264 4:4:4"
+	case 0x0100:
+		return "HEVC"
+	case 0x0200:
+		return "HEVC 10-bit"
+	case 0x0400:
+		return "HEVC 4:4:4"
+	case 0x0800:
+		return "HEVC 10-bit 4:4:4"
+	case 0x1000:
+		return "AV1"
+	case 0x2000:
+		return "AV1 10-bit"
+	case 0x4000:
+		return "AV1 4:4:4"
+	case 0x8000:
+		return "AV1 10-bit 4:4:4"
+	default:
+		return ""
+	}
+}
+
+func decoderFromReinitLine(line string) string {
+	switch {
+	case strings.Contains(line, "pix_fmt: vaapi"):
+		return "vaapi"
+	case strings.Contains(line, "pix_fmt: d3d11"):
+		return "d3d11"
+	case strings.Contains(line, "pix_fmt: dxva2_vld"):
+		return "dxva2"
+	case strings.Contains(line, "pix_fmt: vulkan"):
+		return "vulkan"
+	case strings.Contains(line, "pix_fmt: yuv420p") || strings.Contains(line, "pix_fmt: yuv444p"):
+		return "software"
+	default:
+		return ""
+	}
+}
+
 type playerEvidence struct {
 	width, height      int
 	windows            bool
 	softwareOK         bool
 	positioned, frames bool
+	codec, decoder     string
 }
 
 func (e *playerEvidence) observe(line string) bool {
+	// Parse negotiated codec strictly from Moonlight's authoritative session.cpp format line
+	// ("Video stream is WxHxFPS (format 0x...)") so capability/error logs never cause false positives.
+	if m := videoStreamFormatPattern.FindStringSubmatch(line); m != nil {
+		if fmtVal, err := strconv.ParseUint(m[1], 16, 64); err == nil {
+			if name := codecFromMoonlightFormat(fmtVal); name != "" {
+				e.codec = name
+			}
+		}
+	}
 	if e.windows {
 		// Stock Moonlight does not report presentation on a particular monitor.
 		// A live packet plus the expected hardware decode format is provisional.
 		e.positioned = e.positioned || strings.Contains(line, "Received first video packet after ")
-		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) && (strings.Contains(line, "pix_fmt: d3d11") ||
-			strings.Contains(line, "pix_fmt: dxva2_vld") || strings.Contains(line, "pix_fmt: vulkan")) {
-			e.frames = true
+		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) {
+			if dec := decoderFromReinitLine(line); dec == "d3d11" || dec == "dxva2" || dec == "vulkan" {
+				e.decoder = dec
+				e.frames = true
+			}
 		}
 	} else {
 		e.positioned = e.positioned || strings.Contains(line, "Wyse pinned output ready")
-		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) && (e.softwareOK || strings.Contains(line, "pix_fmt: vaapi")) {
-			e.frames = true
+		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) {
+			dec := decoderFromReinitLine(line)
+			if dec == "vaapi" || (e.softwareOK && dec != "") {
+				e.decoder = dec
+				e.frames = true
+			}
 		}
 	}
 	return e.positioned && e.frames
@@ -615,11 +699,35 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
-	if err := a.wakeDisplayLocked(); err != nil {
+	leaseID := a.lease.ID
+	leaseOwner := a.lease.Owner
+	// Always perform a fresh display probe (and DPMS wake if in standby) outside a.mu so stale
+	// cached bindings are rejected without blocking control/touch traffic on xrandr/xset.
+	if err := a.wakeAndRefreshReleasingMuLocked(true); err != nil {
 		fail(w, 503, "DISPLAY_WAKE_FAILED")
 		return
 	}
-	a.refreshOutputsLocked()
+	// Re-verify all admission invariants after releasing a.mu during display wake/probe.
+	if a.updating {
+		fail(w, 409, "UPDATE_IN_PROGRESS")
+		return
+	}
+	if a.lease.Owner != leaseOwner || a.lease.ID != leaseID || a.lease.Expired(time.Now()) {
+		fail(w, 409, "SESSION_EXPIRED")
+		return
+	}
+	if a.hostDisplayOff(time.Now()) {
+		fail(w, 409, "HOST_DISPLAY_ASLEEP")
+		return
+	}
+	if a.proc != nil {
+		fail(w, 409, "PLAYER_BUSY")
+		return
+	}
+	if a.isConnectorBusyByCastLocked(in.Connector) {
+		fail(w, 409, "CAST_IN_USE")
+		return
+	}
 	if a.controlOnly && !a.supportsOutputSessions() {
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
@@ -685,8 +793,11 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 }
 
 func (a *Agent) refreshOutputsLocked() {
+	a.applyDisplaysLocked(a.probeDisplaysUnlocked(a.platformDisplays))
+}
+
+func (a *Agent) applyDisplaysLocked(displays []Display) {
 	if a.platformDisplays != nil {
-		displays := a.platformDisplays()
 		if a.platformPlayer != "" && (len(displays) != 1 || !displays[0].Primary) {
 			a.checkOutputsLocked(nil)
 		} else {
@@ -695,7 +806,6 @@ func (a *Agent) refreshOutputsLocked() {
 		a.updateDisplaysLocked(displays)
 		return
 	}
-	displays := displaySnapshot()
 	if a.manageStandbyOutputs {
 		if a.noteHotplugLocked(displays) && a.power.state == "on" {
 			a.power.idleFrom = time.Now()
