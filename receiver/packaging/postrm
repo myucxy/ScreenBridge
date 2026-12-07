@@ -1,6 +1,17 @@
 #!/bin/sh
 set -eu
 
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    # Restore default logind power-key handling when ScreenBridge receiver is removed.
+    if [ -f /etc/systemd/logind.conf.d/60-screenbridge-powerkey.conf ] && \
+       grep -q 'ScreenBridge' /etc/systemd/logind.conf.d/60-screenbridge-powerkey.conf 2>/dev/null; then
+        rm -f /etc/systemd/logind.conf.d/60-screenbridge-powerkey.conf
+        if [ -d /run/systemd/system ]; then
+            systemctl reload systemd-logind >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
 if [ "$1" = "purge" ]; then
     # Remove only an unmodified stock legacy Intel Xorg snippet; preserve admin-edited files.
     if [ -f /etc/X11/xorg.conf.d/90-wyse3040-intel.conf ] && \

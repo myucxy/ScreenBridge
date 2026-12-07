@@ -243,7 +243,7 @@ if(args is ["--dashboard-playback-blocked",var blockedPairing, var blockedScreen
                 }
             }
             catch(Exception error) {failure=error;}
-            finally {window.Close();}
+            finally {window.ForceCloseForTest();}
         };
         Application.Run(window);
     }
@@ -321,7 +321,7 @@ if(args is ["--dashboard-readonly",var pairingPath,var screenshotPath])
             Console.WriteLine("Passed live dashboard, saved plan, settings pages, English layout and dark Windows title bar. No stream was started.");
         }
         catch(Exception error) { failure=error; }
-        finally { window.Close(); }
+        finally { window.ForceCloseForTest(); }
     };
     try { Application.Run(window); }
     finally
@@ -575,7 +575,7 @@ if((args.Length is 1 or 2)&&args[0]=="--managed-window-cycle")
                 completion.TrySetResult();
             }
             catch(Exception error) { completion.TrySetException(error); }
-            finally { window.Close(); }
+            finally { window.ForceCloseForTest(); }
         };
         Application.Run(window);
     });
@@ -1433,10 +1433,47 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
         var afterRevoke = File.ReadAllText(dualState);
         Require(!afterRevoke.Contains($"ScreenBridge {dualDev}") && !afterRevoke.Contains($"Wyse {dualDev}") && afterRevoke.Contains("Other Client"),
             "RevokeOfflinePairings must remove both ScreenBridge and legacy Wyse certs while preserving others");
+
+        // v0.4.0: Setup-x64.exe installer-only release selection, per-output occupied display filtering, and OUTPUT_IN_USE error message
+        var v040ReleaseJson = """
+            [
+              {
+                "tag_name": "v0.4.0",
+                "name": "v0.4.0",
+                "body": "Installer only release",
+                "html_url": "https://github.com/myucxy/ScreenBridge/releases/tag/v0.4.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-12-07T00:00:00Z",
+                "assets": [
+                  { "name": "ScreenBridge-0.4.0-Setup-x64.exe", "browser_download_url": "https://github.com/myucxy/ScreenBridge/releases/download/v0.4.0/ScreenBridge-0.4.0-Setup-x64.exe", "size": 50000000 },
+                  { "name": "screenbridge-receiver_0.4.0-1_amd64.deb", "browser_download_url": "https://github.com/myucxy/ScreenBridge/releases/download/v0.4.0/screenbridge-receiver_0.4.0-1_amd64.deb", "size": 7000000 },
+                  { "name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/myucxy/ScreenBridge/releases/download/v0.4.0/SHA256SUMS.txt", "size": 512 },
+                  { "name": "SHA256SUMS.txt.sig", "browser_download_url": "https://github.com/myucxy/ScreenBridge/releases/download/v0.4.0/SHA256SUMS.txt.sig", "size": 64 }
+                ]
+              }
+            ]
+            """;
+        using var v040Doc = JsonDocument.Parse(v040ReleaseJson);
+        var parsedV040 = UpdateService.ParseReleasesJson(v040Doc.RootElement);
+        Require(parsedV040.Length == 1 && parsedV040[0].WindowsAsset?.Name == "ScreenBridge-0.4.0-Setup-x64.exe",
+            "v0.4.0 ParseReleasesJson must select Setup-x64.exe installer asset");
+
+        var sharedDisp1 = new DisplayInfo("DP1", 527, 296, new Mode(1920, 1080, 60), [new Mode(1920, 1080, 60)], Active: true, Primary: true, EdidSha256: "edid-a", Number: 1);
+        var sharedDisp2 = new DisplayInfo("DP2", 527, 296, new Mode(1920, 1080, 60), [new Mode(1920, 1080, 60)], Active: true, Primary: false, EdidSha256: "edid-b", Number: 2);
+        var sharedStatus = new BoxStatus("dev-shared", 1, "waiting_host", sharedDisp1, null, null, null, true, null, "outputs",
+            Displays: [sharedDisp1, sharedDisp2],
+            Outputs: [new OutputStatus("DP1", "in_use", Occupied: true)],
+            Usage: "shared");
+        var eligibleShared = new ReceiverPreferences().Eligible(sharedStatus);
+        Require(eligibleShared.Length == 1 && eligibleShared[0].Connector == "DP2",
+            "ReceiverPreferences.Eligible must exclude outputs occupied by another host while keeping free sibling displays");
+        Require(UiLanguage.Error("OUTPUT_IN_USE").Length > 0 && !UiLanguage.Error("OUTPUT_IN_USE").Contains("OUTPUT_IN_USE"),
+            "UiLanguage.Error must provide localized message for OUTPUT_IN_USE");
     }
     finally { perfDir.Delete(recursive: true); }
 
-    Console.WriteLine("Passed: performance profiles, Sunshine security invariants, Wyse/Android bitrate budget, topology cache, canvas zoom, cached release hydration, and dual cert revocation.");
+    Console.WriteLine("Passed: performance profiles, Sunshine security invariants, Wyse/Android bitrate budget, topology cache, canvas zoom, cached release hydration, dual cert revocation, and v0.4.0 multi-host/installer checks.");
 }
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");

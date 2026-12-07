@@ -11,13 +11,14 @@ public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps,
     [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? QualityMode = null);
 public sealed record Mode(int Width, int Height, double Rate);
 public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mode Current, Mode[]? Modes,
-    Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false);
+    Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false,bool Sleeping=false);
 public sealed record ExternalCastInfo(string Protocol, string Connector, string State, string? Title = null, long StartedAt = 0);
 public sealed record CastCapabilityInfo(bool Airplay = false, bool Dlna = false, bool Available = false, string? Target = null, string? Reason = null);
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
     string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
     string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null,
-    bool? PlaybackSupported=null, string[]? PlaybackBlockers=null, ExternalCastInfo? ExternalCast=null, CastCapabilityInfo? Cast=null);
+    bool? PlaybackSupported=null, string[]? PlaybackBlockers=null, ExternalCastInfo? ExternalCast=null, CastCapabilityInfo? Cast=null,
+    int PerOutputMaxBitrateKbps=0);
 public sealed record StagedUpdateInfo(string Version, string Asset, string Sha256, string StagedAt, string Source, string? JobId = null);
 public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
 public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);
@@ -26,9 +27,9 @@ public sealed record HardwareProfileInfo(string? Vendor = null, string? VaapiDri
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
-    HardwareProfileInfo? Hardware=null, bool TouchStream=false);
+    HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
-    string? Codec = null, string? Decoder = null, long ConnectMs = 0);
+    string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false);
 public sealed record VideoPairing(string VideoPin);
 
 public static class Profiles
@@ -61,7 +62,7 @@ public sealed class BoxClient : IDisposable
     readonly string _token;
     readonly object _leaseLock=new();
     Lease? _lease;
-    sealed record Lease(string Id,CancellationTokenSource Stop);
+    sealed record Lease(string Id,CancellationTokenSource Stop,bool Shared);
     const string LeaseHeader="X-ScreenBridge-Lease";
     internal System.Net.IPAddress Address { get; }
     internal string Fingerprint { get; }
@@ -87,13 +88,15 @@ public sealed class BoxClient : IDisposable
             if(current is System.Security.Authentication.AuthenticationException)return true;
         return false;
     }
-    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null)
+    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null,bool includeSharing=true)
     {
         using var request=new HttpRequestMessage(method,path);
         if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
         request.Headers.Add("X-ScreenBridge-Client","3");
         string? lease;
-        lock(_leaseLock)lease=leaseOverride??_lease?.Id;
+        bool leaseShared;
+        lock(_leaseLock){ lease=leaseOverride??_lease?.Id; leaseShared=_lease?.Shared??true; }
+        if(includeSharing&&leaseShared) request.Headers.Add("X-ScreenBridge-Sharing","per-output");
         if(lease is not null)request.Headers.Add(LeaseHeader,lease);
         if(payload!=null) request.Content=JsonContent.Create(payload, options:Json);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
@@ -156,6 +159,7 @@ public sealed class BoxClient : IDisposable
         using var request=new HttpRequestMessage(HttpMethod.Post,"/v3/update/stage");
         if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
         request.Headers.Add("X-ScreenBridge-Client","3");
+        request.Headers.Add("X-ScreenBridge-Sharing","per-output");
         request.Headers.Add("X-ScreenBridge-Update-Asset",assetName);
         if(!string.IsNullOrWhiteSpace(version))request.Headers.Add("X-ScreenBridge-Update-Version",version);
         request.Headers.Add("X-ScreenBridge-Update-Sums",Convert.ToBase64String(sumsBytes));
@@ -255,29 +259,33 @@ public sealed class BoxClient : IDisposable
         }
     }
 
-    internal async Task AcquireLease(CancellationToken cancellation)
+    internal async Task AcquireLease(CancellationToken cancellation,bool shared=true)
     {
         cancellation.ThrowIfCancellationRequested();
-        string? existing;
-        lock(_leaseLock)existing=_lease?.Id;
+        Lease? existing;
+        lock(_leaseLock)existing=_lease;
         using var timeout=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        if(existing is not null && existing.Shared == shared)
+        {
+            await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/keepalive",cancellation:timeout.Token,leaseOverride:existing.Id,includeSharing:existing.Shared);
+            return;
+        }
         if(existing is not null)
         {
-            await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/keepalive",cancellation:timeout.Token,leaseOverride:existing);
-            return;
+            await ReleaseLease(timeout.Token).ConfigureAwait(false);
         }
         var id=Convert.ToHexString(RandomNumberGenerator.GetBytes(24)).ToLowerInvariant();
         try
         {
-            var data=await Send<Dictionary<string,string>>(HttpMethod.Post,"/v3/lease/acquire",new {id},timeout.Token);
+            var data=await Send<Dictionary<string,string>>(HttpMethod.Post,"/v3/lease/acquire",new {id},timeout.Token,includeSharing:shared);
             if(!data.TryGetValue("lease",out var acknowledged)||acknowledged!=id)throw new BoxRequestException("SESSION_EXPIRED");
             cancellation.ThrowIfCancellationRequested();
         }
         catch(Exception error) when(error is not BoxRequestException {Code:"RECEIVER_IN_USE" or "AUTH_EXPIRED"})
         {
             using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(2));
-            try { await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/release",cancellation:cleanup.Token,leaseOverride:id); }
+            try { await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/release",cancellation:cleanup.Token,leaseOverride:id,includeSharing:shared); }
             catch(Exception cleanupError) when(cleanupError is HttpRequestException or OperationCanceledException or IOException or InvalidOperationException or JsonException) { }
             throw;
         }
@@ -286,7 +294,7 @@ public sealed class BoxClient : IDisposable
         {
             if(_lease?.Id==id)return;
             _lease?.Stop.Cancel();
-            _lease=newLease=new(id,new CancellationTokenSource());
+            _lease=newLease=new(id,new CancellationTokenSource(),shared);
         }
         _=KeepLeaseAlive(newLease);
     }
@@ -303,7 +311,7 @@ public sealed class BoxClient : IDisposable
                 deadline.CancelAfter(TimeSpan.FromSeconds(3));
                 try
                 {
-                    await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/keepalive",cancellation:deadline.Token,leaseOverride:lease.Id).ConfigureAwait(false);
+                    await Send<Dictionary<string,bool>>(HttpMethod.Post,"/v3/lease/keepalive",cancellation:deadline.Token,leaseOverride:lease.Id,includeSharing:lease.Shared).ConfigureAwait(false);
                     alive.Restart();
                 }
                 catch(BoxRequestException error) when(error.Code is "SESSION_EXPIRED" or "RECEIVER_IN_USE" or "AUTH_EXPIRED") { break; }

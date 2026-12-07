@@ -71,10 +71,9 @@ func androidProfile(profile Profile) bool {
 		profile.Width*profile.Height <= 1920*1080 && profile.FPS >= 24 && profile.FPS <= 60
 }
 
-func (a *Agent) startAndroidOutputLocked(in outputRequest, display Display, pin string) error {
+func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputRequest, display Display, pin string) error {
 	p := a.androidPlayback
-	peer, err := netip.ParseAddr(a.hostAddressLocked())
-	owner := a.lease.Owner
+	peer, err := netip.ParseAddr(peerAddr)
 	if err != nil || !peer.Unmap().Is4() || len(owner) != 64 || p.request.ID != "" {
 		return errors.New("Android playback requires an active IPv4 lease and an idle player")
 	}
@@ -102,6 +101,7 @@ func (a *Agent) startAndroidOutputLocked(in outputRequest, display Display, pin 
 	}
 	a.outputs[in.Connector] = &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state, Profile: profile},
+		owner:        owner, peer: peer.Unmap().String(),
 		request:      in, display: display, done: done,
 		cancel: func() {
 			if p.request.ID == request.ID {

@@ -480,7 +480,8 @@ sealed class UpdateService : IDisposable
             var tag = item.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
             if (tag.Length == 0) continue;
             var cleanVer = tag.TrimStart('v', 'V');
-            var expectedWindowsSender = $"ScreenBridge-{cleanVer}-Windows-x64.exe";
+            var expectedWindowsSetup = $"ScreenBridge-{cleanVer}-Setup-x64.exe";
+            var expectedWindowsPortable = $"ScreenBridge-{cleanVer}-Windows-x64.exe";
             var expectedWindowsReceiver = $"ScreenBridge-Receiver-{cleanVer}-Windows-x64-Preview.exe";
             var expectedAndroidReceiver = $"ScreenBridge-Receiver-{cleanVer}-Android-arm64.apk";
             var name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? tag : tag;
@@ -490,7 +491,7 @@ sealed class UpdateService : IDisposable
             var prerelease = item.TryGetProperty("prerelease", out var preEl) && preEl.GetBoolean();
             var published = item.TryGetProperty("published_at", out var pubEl) && pubEl.TryGetDateTimeOffset(out var dt)
                 ? dt : DateTimeOffset.MinValue;
-            ReleaseAssetInfo? win = null, deb = null, sums = null, sig = null, winRecv = null, androidRecv = null;
+            ReleaseAssetInfo? winSetup = null, winPortable = null, deb = null, sums = null, sig = null, winRecv = null, androidRecv = null;
             if (item.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
                 foreach (var a in assets.EnumerateArray())
@@ -502,12 +503,14 @@ sealed class UpdateService : IDisposable
                     var info = new ReleaseAssetInfo(aName, aUrl, aSize);
                     if (aName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sums = info;
                     else if (aName.Equals("SHA256SUMS.txt.sig", StringComparison.OrdinalIgnoreCase)) sig = info;
-                    else if (aName.Equals(expectedWindowsSender, StringComparison.OrdinalIgnoreCase)) win = info;
+                    else if (aName.Equals(expectedWindowsSetup, StringComparison.OrdinalIgnoreCase)) winSetup = info;
+                    else if (aName.Equals(expectedWindowsPortable, StringComparison.OrdinalIgnoreCase)) winPortable = info;
                     else if (aName.Equals(expectedWindowsReceiver, StringComparison.OrdinalIgnoreCase)) winRecv = info;
                     else if (aName.Equals(expectedAndroidReceiver, StringComparison.OrdinalIgnoreCase)) androidRecv = info;
                     else if ((aName.StartsWith("screenbridge-receiver_", StringComparison.OrdinalIgnoreCase) || aName.StartsWith("wyse-3040-receiver_", StringComparison.OrdinalIgnoreCase)) && aName.EndsWith("_amd64.deb", StringComparison.OrdinalIgnoreCase)) deb = info;
                 }
             }
+            var win = winSetup ?? winPortable;
             list.Add(new ReleaseInfo(tag, name, body, htmlUrl, prerelease, published, win, deb, sums, sig, winRecv, androidRecv));
         }
         return [.. list];
@@ -765,15 +768,35 @@ static class SelfUpdateManager
         var currentExe = Environment.ProcessPath ?? throw new InvalidOperationException("Cannot locate current executable path.");
         if (!File.Exists(pending.FilePath))
             throw new FileNotFoundException(Text("暂存的新版本安装包不存在。", "Staged update binary is missing."), pending.FilePath);
-        // Re-verify SHA-256 right before launching to close pre-launch TOCTOU window.
-        if (!string.Equals(ComputeSha256(pending.FilePath), pending.Sha256, StringComparison.OrdinalIgnoreCase))
+        // Hold a read-only lock (FileShare.Read denies concurrent writes/renames/deletes on Windows)
+        // across SHA-256 verification and Process.Start to eliminate the pre-launch TOCTOU window.
+        using var lockedBinary = new FileStream(pending.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        var actualHash = Convert.ToHexString(SHA256.HashData(lockedBinary)).ToLowerInvariant();
+        if (!string.Equals(actualHash, pending.Sha256, StringComparison.OrdinalIgnoreCase))
             throw new InvalidOperationException(Text("暂存安装包校验失败，已拒绝启动更新。", "Staged update binary failed SHA-256 verification."));
 
         var eventName = $"Local\\ScreenBridge-SelfUpdate-{Guid.NewGuid():N}";
         var gate = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
         try
         {
-            var needsElevation = !CanWriteDirectory(Path.GetDirectoryName(currentExe) ?? ".");
+            var installDir = Path.GetDirectoryName(currentExe) ?? ".";
+            if (pending.AssetName.EndsWith("-Setup-x64.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                // Run the verified Inno Setup installer silently over the current install directory.
+                var args = $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR=\"{installDir}\"";
+                if (relaunch) args += " /RELAUNCH";
+                var setupStart = new ProcessStartInfo(pending.FilePath)
+                {
+                    Arguments = args,
+                    UseShellExecute = !CanWriteDirectory(installDir),
+                    Verb = !CanWriteDirectory(installDir) ? "runas" : "",
+                    CreateNoWindow = true
+                };
+                if (Process.Start(setupStart) is null)
+                    throw new InvalidOperationException(Text("无法启动安装更新程序。", "Could not start the setup updater."));
+                return gate;
+            }
+            var needsElevation = !CanWriteDirectory(installDir);
             var start = new ProcessStartInfo(pending.FilePath)
             {
                 Arguments = $"\"{ApplySwitch}\" \"{eventName}\" \"{currentExe}\" \"{pending.FilePath}\" \"{pending.Sha256}\" \"{(relaunch ? "1" : "0")}\" \"{(needsElevation ? "1" : "0")}\"",

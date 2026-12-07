@@ -6,51 +6,59 @@
 
 ### 本版变更与验证范围
 
-- **Debian 通用接收端正式更名与硬件自动探测（当前以 Dell Wyse 3040 为主要测试与适配机型）。**
-  - **软件包更名与无缝迁移**：Debian 安装包正式更名为 `screenbridge-receiver_@VERSION@-1_amd64.deb`（声明 `Replaces/Breaks/Provides: wyse-3040-receiver`），已升级至 `v0.2.16` 的旧设备可直接免 SSH 在线平滑改名升级；保留旧命令符号链接与已有配对目录兼容，控制端界面标签统一由 `Wyse` 更新为 `Debian`。
-  - **自动探测 GPU / VA-API 与解码能力**：启动时自动探测 Intel `iHD` / AMD `radeonsi` / Intel `i965` 或软件解码回退，现代 Debian 主机支持 HEVC 自适应协商与单次 H.264 自动回退；Dell Wyse 3040（CherryView）自动锁定 `i965 + H.264 + 32 Mbps`；将硬件驱动依赖放宽至 `Recommends`，仅在 CherryView / Wyse 3040 上按需部署 Intel DDX 配置，确保非 Intel Debian 主机安全开箱即用。
-- **Linux 直触屏自动适配与持久 TLS 触控流（`POST /v3/touch/stream`）。**
-  - 自动探测 Debian 直触式触摸屏（要求 `INPUT_PROP_DIRECT` 并通过最小权限 udev 规则仅放行触屏节点，零键盘/触控板越权），支持多点触控 120 Hz MOVE 合并、`SYN_DROPPED` 断流安全取消与非阻塞退出；无触屏设备零后台开销。
-  - 新增能力协商的持久 TLS NDJSON 触控流通道（`touch_stream`），显著降低 Android / Win64 / Linux 触控回传延迟，旧版接收端自动回退长轮询（`/v3/touch/poll`）。
-- **控制端三大体验与极致流畅升级。**
-  - **控制端零卡顿重构**：彻底清除 WinForms UI 线程上的同步命名管道阻塞、重复 Win32 显示器枚举、同步配置读盘与 2 秒轮询重绘风暴；断开操作全异步化且保证虚拟屏预订回收线程安全；触控注入授权强制使用非缓存实时拓扑并显式拒绝与主屏重叠。
-  - **显示布局画布缩放平移与防弹回**：新增鼠标滚轮以指针为锚点缩放（`40%–250%`）、空白/中键自由平移、浮动缩放条（`− / % / + / 适配`）、指针贴边自动平移退焦与实时松手落点虚线预览，彻底解决小窗口拖拽撞边失效弹回问题。
-  - **更新页即开即下与逐设备接收端更新**：启动与打开设置即刻水合已校验缓存，检测到新版本后无需再点「检查更新」直接亮出「下载新版 vX.Y.Z」按钮；接收端更新区重构为全部已配对设备逐台卡片，按 Debian OTA / Win64 / Android 分别展示版本对比与对应更新操作。
+- **多主机按屏共享与单屏独立息屏（Debian 与 Win64 双端功能完全一致）。**
+  - **多台控制端并发共享同一接收端**：当接收端接入多块显示器时，多台已配对的 Windows 控制端（如 PC A 与 PC B）可通过 `X-ScreenBridge-Sharing: per-output` 并发连接同一接收端的不同物理屏幕（如 A 用屏幕 1、B 用屏幕 2）；已占用的显示器在另一台电脑上标记为「其他主机使用中」且不可勾选，后端强制校验归属并拒绝越权抢占或停止（`409 OUTPUT_IN_USE`），同时严格隐藏其他主机的 IP 与流配置；任一主机断开或租约超时仅释放其自身占用的屏幕，互不干扰；镜像/传统单屏模式仍严格使用独占租约。
+  - **单屏独立息屏而不影响兄弟屏**：多主机共享期间，若仅某台主机锁屏或息屏，接收端先停止该主机画面并建立单屏休眠占位，Debian 按「DRM 绑定 I2C 总线精确 DDC/CI → 基于实时快照的原子 `xrandr --off`（保留全部未休眠兄弟屏几何与刷新率）→ 纯黑遮罩」三级策略独立息屏，Win64 提供同款单屏纯黑遮罩，同时屏蔽 AirPlay / DLNA 抢占；仅当全部已连接主机均息屏时才触发整机 DPMS 待机。
+  - **Win64 接收端多屏完整同步**：取消 Win64 单屏限制，支持多显示器全屏待机覆盖与按目标显示器坐标精确落位验证后再揭示 Moonlight 无边框窗口，彻底同步 Debian 接收端体验。
+- **接收端右下角版本信息与点击下载升级（Debian + Win64 双端支持）。**
+  - 待机页右下角常驻显示当前版本与平台标识；后台自动探测最新已签名 GitHub Release 后，高亮展示可点击的升级入口：
+    - **Debian 接收端**：点击后自动下载并执行 Ed25519 + SHA-256 验签；空闲时直接触发 `screenbridge-apply-now.service` 在线应用升级，有活跃会话或投屏时安全暂存供下次重启自动升级。
+    - **Win64 接收端**：点击下载并验签新版本后，点击直接执行二次锁定校验并一键重启切换至新版本（自动继承原有启动参数）。
+- **实体电源键交互与 5 秒电源菜单 OSD（Debian + Win64 双端支持）。**
+  - **Debian 接收端**：部署最小权限 `logind` 配置（`HandlePowerKey=ignore` / `HandlePowerKeyLongPress=ignore`，卸载包时自动还原）、仅放行只读 ACPI 电源键节点的 udev 规则（`0440` + `KEY_POWER` 能力位核验，绝不触碰键盘）以及窄化 `sudoers` 白名单（仅允许 `systemctl reboot` / `poweroff`）。息屏状态下短按（`< 600ms`）唤醒屏幕；亮屏时稍长按（`≥ 600ms`）调出「重启设备 / 关闭电源 / 取消」OSD 菜单，短按切换并重置 5 秒倒计时、长按（`≥ 700ms`）确认、5 秒无操作自动关闭；亦支持鼠标/触控点击右上角电源按钮打开。
+  - **Win64 接收端**：因 Windows 内核不向用户态暴露实体电源键按下时长，提供完全同款的 5 秒电源菜单 OSD，可通过右上角「电源」按钮或全局快捷键 `Ctrl+Alt+Shift+P`（串流中亦可唤出）打开，支持方向键/点击切换与确认，执行重启电脑、关闭电脑或退出接收端。
+- **控制端关闭到托盘与仅保留安装版发布。**
+  - 点击控制端窗口右上角 `×` 时不再直接退出，而是隐藏至系统托盘并在后台保持连接与服务运行（首次提示托盘说明），仅通过托盘右键「退出」、更新重启或 Windows 关机才真正退出。
+  - 自 `v0.4.0` 起停止发布 Windows 单文件绿色版（`ScreenBridge-*-Windows-x64.exe`），仅发布官方安装版 `ScreenBridge-@VERSION@-Setup-x64.exe`，应用内自更新升级为校验后只读锁定启动 `Setup-x64.exe /VERYSILENT /RELAUNCH`（并以 `runasoriginaluser` 还原原桌面用户身份拉起）。
+  - **从 `v0.3.0` 升级说明**：由于旧版 `v0.3.0` 客户端内置更新器仅识别已移除的单文件绿色版，首次从 `v0.3.0` 升级至 `v0.4.0` 请手动下载并运行 `ScreenBridge-@VERSION@-Setup-x64.exe`；安装 `v0.4.0` 后，后续版本将自动通过安装版静默自更新。
 - **验证范围**。
-  - 已通过全量 Go 单元测试（含硬件自动探测、目录向后兼容、Linux evdev 多点触控/120 Hz 合并/`SYN_DROPPED`、持久 TLS 触控流测试）、Linux `amd64`/`arm64` 交叉编译与 `screenbridge-receiver` `.deb` 打包验证、Windows 控制端全量单元测试（含画布缩放、缓存水合、双证书吊销、UI 自动化布局测试）、Win64 接收端编译，以及 Codex 高级模型独立代码审查（全部 7 项 High 与 14 项 Medium 问题已逐项修复并复测通过）。
+  - 已通过全量 Go 单元测试（含多主机并发按屏共享、归属隔离、单屏独立息屏与整机 DPMS 切换、传统独占租约兼容、电源键状态机与 `evdev` 解析、Linux 发布包 Ed25519 验签测试）、Linux `amd64` 交叉编译与 `screenbridge-receiver` `.deb` 打包检查、Windows 控制端与 Win64 接收端全量 `.NET 10` 编译与单元测试（0 警告 0 错误），以及 Codex 高级模型独立代码审查（全部 7 项 High 及关键 Medium/Low 发现均已修复并复测通过）。
 
 ### 下载
 
-- **Windows 发送端安装版（推荐）** `ScreenBridge-@VERSION@-Setup-x64.exe`：内置 `{app}\deps\`（Sunshine + 签名版 MttVDD 虚拟显示驱动），首次安装自动部署驱动、采集服务与局域网防火墙，支持自定义路径、快捷方式与开机自启。
-- **Windows 绿色发送端** `ScreenBridge-@VERSION@-Windows-x64.exe`：单文件离线一体包，内置 .NET 运行时、Sunshine 与虚拟显示驱动（亦用于应用内一键自更新）。
-- **Win64 绿色接收端预览** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，支持 HEVC / 4:4:4 文字锐利协商、持久 TLS 触控流与无边框全屏切换。
+- **Windows 发送端安装版** `ScreenBridge-@VERSION@-Setup-x64.exe`：唯一官方 Windows 控制端安装包，内置 `{app}\deps\`（Sunshine + 签名版 MttVDD 虚拟显示驱动），首次安装自动部署驱动、采集服务与局域网防火墙，支持自定义路径、快捷方式、开机自启与后续应用内静默自更新。
+- **Win64 绿色接收端** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`：内置 Moonlight Qt 6.2.0，支持多显示器并发共享、单屏纯黑休眠、HEVC / 4:4:4 协商、右下角版本与一键升级、全局快捷键电源菜单 OSD 与持久 TLS 触控流。
 - **Android ARM64 接收端** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`：适用于 Android 9 及以上版本，内置 Moonlight Android v12.2、最新帧呈现防排队、120 Hz 触控合批与持久 TLS 触控流。
-- **Debian 13 amd64 通用接收端** `@DEBIAN_ASSET@`：支持自动探测 GPU 硬解与直触屏的 Debian 13 通用接收端（当前以 Dell Wyse 3040 为主要测试与适配机型），内置免 SSH 远程升级、修补版 Moonlight 与 AirPlay / DLNA 多屏空闲优先投屏。
+- **Debian 13 amd64 通用接收端** `@DEBIAN_ASSET@`：支持多主机按屏共享、单屏独立息屏、实体电源键唤醒与 5 秒电源菜单 OSD、右下角版本与点击升级、GPU 硬解与直触屏自动探测（当前以 Dell Wyse 3040 为主要测试与适配机型），内置免 SSH 远程升级与 AirPlay / DLNA 空闲优先投屏。
 
 ## English
 
 ### Changes and verification scope
 
-- **Generic Debian 13 receiver rename & hardware auto-probe (Dell Wyse 3040 as primary tested reference device).**
-  - **Package rename & seamless migration**: Official Debian package renamed to `screenbridge-receiver_@VERSION@-1_amd64.deb` (`Replaces/Breaks/Provides: wyse-3040-receiver`), enabling SSH-free OTA rename upgrades from `v0.2.16`. Preserves legacy command symlinks and existing paired config directories; host UI platform tags updated from `Wyse` to `Debian`.
-  - **Automatic GPU / VA-API & codec probing**: Automatically probes Intel `iHD`, AMD `radeonsi`, Intel `i965`, or software decode fallback across render nodes. Modern Debian GPUs negotiate HEVC with single-attempt H.264 fallback; Dell Wyse 3040 (CherryView) locks `i965 + H.264 + 32 Mbps`. Hardware-specific drivers and `xinput` are relaxed to `Recommends`, and the legacy Intel DDX Xorg snippet is installed conditionally only on CherryView/Wyse 3040 hardware.
-- **Linux direct touchscreen auto-adaptation & persistent TLS touch stream (`POST /v3/touch/stream`).**
-  - Auto-detects unambiguous direct touchscreens (`INPUT_PROP_DIRECT` + `ABS_MT_*`) using a minimal udev rule scoped strictly to `ID_INPUT_TOUCHSCREEN=1` (never keyboards/touchpads), with non-blocking evdev reads, `SYN_DROPPED` gesture cancellation, tracking-ID contact lifecycle, and 120 Hz MOVE coalescing. Zero overhead when no touchscreen is attached.
-  - Adds capability-negotiated persistent TLS NDJSON touch streaming (`touch_stream`) over the existing pinned TLS control channel with bounded write deadlines and 64 KiB line caps, automatically falling back to `/v3/touch/poll` on older receivers.
-- **Windows Host UX & zero-stutter performance overhaul.**
-  - **Eliminated UI-thread stalls**: Replaced synchronous named-pipe status/stop calls with generation-guarded async probes and `StopAsync()`, added generation-invalidated Win32 display snapshot caching (while enforcing uncached fresh topology checks for touch authorization), added write-invalidated config/shortcut caches, enabled `DisplayGrid` double-buffering, and added fingerprint diffing to skip redundant 2-second poll redraws.
-  - **Display layout canvas zoom, pan & edge-drag fix**: Added cursor-anchored mouse-wheel zoom (`40%–250%`), blank-area/middle-button pan, floating zoom HUD (`− / % / + / Fit`), pointer-proximity edge auto-pan with cursor-anchored zoom-out, and live ghost drop preview.
-  - **Instant download button & per-receiver update cards**: Hydrates validated cached release metadata immediately on startup/open so detected updates show `Download vX.Y.Z` without an extra click, and redesigns receiver updates into per-device cards tailored to Debian OTA, Win64, and Android receivers.
+- **Multi-host per-output sharing & per-display independent sleep (full Debian and Win64 parity).**
+  - **Concurrent multi-PC sharing on one receiver**: When multiple displays are attached to a receiver, multiple paired Windows hosts (e.g., PC A and PC B) can simultaneously stream to different physical monitors using `X-ScreenBridge-Sharing: per-output`. Occupied displays are shown as "In use by another PC" (unchecked and disabled) on sibling hosts, backend ownership checks reject preemption or cross-host stops (`409 OUTPUT_IN_USE`), and peer IPs/profiles are strictly redacted. Disconnecting or lease expiration cleans up only that host's outputs. Mirror/legacy v1 playback remains strictly exclusive.
+  - **Per-display independent sleep**: When one host sleeps while another remains active, the receiver stops only the sleeping host's streams and holds a connector reservation. Debian uses a 3-tier strategy (DRM I2C-bus-verified DDC/CI → fresh-snapshot atomic `xrandr --off` preserving sibling geometry/refresh → pure-black overlay) while Win64 uses per-display blackout covers; AirPlay/DLNA casting is blocked from claiming sleeping outputs. Whole-machine DPMS standby triggers only when all connected hosts are asleep.
+  - **Win64 receiver multi-display parity**: Lifts the single-display preview restriction on Win64, adding multi-monitor standby covers and verified per-monitor placement of borderless Moonlight windows before reveal.
+- **Receiver bottom-right version display & click-to-upgrade (Debian + Win64).**
+  - Always displays current version and platform in the bottom-right corner and highlights a clickable upgrade badge when a newer Ed25519-signed GitHub Release is detected:
+    - **Debian**: Downloads and verifies Ed25519 + SHA-256 on click, applying immediately via `screenbridge-apply-now.service` when idle or staging cleanly for next reboot when active hosts/casts exist.
+    - **Win64**: Downloads and verifies the new receiver EXE, then performs a locked SHA-256 re-verification and one-click relaunch preserving original command-line arguments.
+- **Physical power button interaction & 5-second Power Menu OSD (Debian + Win64).**
+  - **Debian**: Ships minimal `logind` drop-in (`HandlePowerKey=ignore`, `HandlePowerKeyLongPress=ignore`, restored on package removal), read-only `0440` udev rules restricted to ACPI power buttons verified by `KEY_POWER` capability bits (never keyboards), and narrow `sudoers` allowlist (`systemctl reboot` / `poweroff`). Short press (`< 600ms`) wakes a sleeping screen; hold (`>= 600ms`) opens the `Reboot / Power Off / Cancel` OSD; short press cycles options and resets the 5-second auto-close timer; hold (`>= 700ms`) confirms. Also accessible via the top-right Power button.
+  - **Win64**: Because Windows does not expose physical power-button hold durations to user-mode Win32 apps, Win64 provides a matching 5-second Power Menu OSD (`Reboot / Power Off / Exit Receiver / Cancel`) accessible via the top-right Power button or global hotkey `Ctrl+Alt+Shift+P` (including during active playback).
+- **Host close-to-tray & installer-only Windows sender releases.**
+  - Clicking `×` on the Windows Host main window minimizes to the system tray instead of exiting (with a one-time notification); exiting occurs only via Tray Exit, update restart, or Windows shutdown (properly resetting if shutdown is canceled).
+  - Starting with `v0.4.0`, the portable single-file sender (`ScreenBridge-*-Windows-x64.exe`) is discontinued in favor of `ScreenBridge-@VERSION@-Setup-x64.exe`. In-app self-update holds a write-blocking file lock across SHA-256 verification and silent installer launch (`/VERYSILENT /RELAUNCH`) with `runasoriginaluser` relaunch.
+  - **Upgrading from `v0.3.0`**: Existing `v0.3.0` hosts only detect the retired portable filename; download and run `ScreenBridge-@VERSION@-Setup-x64.exe` once manually to upgrade to `v0.4.0`, after which future releases self-update automatically via the installer.
 - **Verification scope.**
-  - Verified with full Go unit tests (hardware probe, backward-compatible state dirs, Linux evdev MT/coalescing/`SYN_DROPPED`, persistent TLS touch stream), Linux `amd64`/`arm64` cross-builds and `.deb` packaging, full Windows host unit tests, Win64 receiver build, and independent Codex high-model code review (all 7 High and 14 Medium findings resolved and re-verified).
+  - Verified with full Go unit tests (multi-host per-output sharing, privacy redaction, per-display independent sleep & global DPMS fallback, legacy exclusive compatibility, power-key state machine & evdev parser, Linux release Ed25519 verification), Linux `amd64` cross-compile and `.deb` packaging verification, full `.NET 10` Host and Win64 Receiver builds and unit tests (0 warnings, 0 errors), and independent Codex high-model code review (all 7 High and key Medium/Low findings resolved and re-verified).
 
 ### Downloads
 
-- **Windows sender installer (recommended)** `ScreenBridge-@VERSION@-Setup-x64.exe`: Bundles `{app}\deps\` (Sunshine + signed MttVDD virtual display driver), automatically prepares the driver, capture service, and LAN firewall on first install, and supports custom install directory, shortcuts, and sign-in autostart.
-- **Portable Windows sender** `ScreenBridge-@VERSION@-Windows-x64.exe`: Self-contained all-in-one executable bundling .NET runtime, Sunshine, and virtual display driver (also used by in-app self-update).
-- **Portable Win64 receiver preview** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 with HEVC / 4:4:4 negotiation, persistent TLS touch stream, and borderless fullscreen reveal.
+- **Windows sender installer** `ScreenBridge-@VERSION@-Setup-x64.exe`: Official Windows Host installer bundling `{app}\deps\` (Sunshine + signed MttVDD virtual display driver), automated driver/service/firewall setup, shortcuts, autostart, and silent in-app self-updates.
+- **Portable Win64 receiver** `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe`: Bundles Moonlight Qt 6.2.0 with multi-display per-output sharing, per-display blackout sleep, HEVC / 4:4:4 negotiation, bottom-right version & one-click upgrade, global-hotkey Power Menu OSD, and persistent TLS touch stream.
 - **Android ARM64 receiver** `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk`: Requires Android 9 or later, includes Moonlight Android v12.2, latest-frame presentation, 120 Hz touch coalescing, and persistent TLS touch stream.
-- **Debian 13 amd64 generic receiver** `@DEBIAN_ASSET@`: Generic Debian 13 receiver with GPU/VA-API & touchscreen auto-probe (Dell Wyse 3040 as primary tested device), SSH-free OTA updates, patched Moonlight player, and AirPlay / Android DLNA idle-first casting support.
+- **Debian 13 amd64 generic receiver** `@DEBIAN_ASSET@`: Generic Debian 13 receiver with multi-host per-output sharing, per-display independent sleep, physical power button wake & 5-second Power Menu OSD, bottom-right click-to-upgrade, GPU/VA-API & touchscreen auto-probe (Dell Wyse 3040 as primary tested device), SSH-free OTA updates, and AirPlay / Android DLNA idle-first casting.
 
 ## 校验与上游源码 · Verification and upstream source
 

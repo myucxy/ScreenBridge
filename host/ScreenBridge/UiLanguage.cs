@@ -35,6 +35,7 @@ public static class UiLanguage
         "PAIR_RECEIVER_UNAVAILABLE" => Text("无法连接接收端。请检查 IP 地址和局域网。", "Could not reach the receiver. Check its IP address and the local network."),
         "PAIR_LIMIT_REACHED" => Text("接收端已达到配对数量上限，请先解除一个旧配对。", "The receiver has reached its paired-computer limit. Remove a pairing first."),
         "RECEIVER_IN_USE" => Text("接收端使用中，另一台电脑正在连接或扩展屏幕。", "Receiver in use. Another computer is connecting or extending its displays."),
+        "OUTPUT_IN_USE" => Text("该显示器正被另一台电脑使用，请改选其他空闲显示器。", "This display is in use by another computer. Select another available display."),
         "SESSION_EXPIRED" => Text("连接已释放，请重新连接。", "This connection was released. Connect again."),
         "PAIR_RATE_LIMITED" => Text("尝试次数过多或连接码已过期，请等待新连接码。", "Too many attempts or the code has expired. Wait for a new code."),
         "ALREADY_PAIRED" => Text("接收端已绑定主机。", "The receiver is already paired."),

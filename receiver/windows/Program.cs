@@ -12,8 +12,18 @@ static class Program
     [STAThread]
     static void Main(string[] args)
     {
-        using var instance = new Mutex(true, @"Local\ScreenBridge-Receiver-Preview", out var first);
-        if (!first) return;
+        using var instance = new Mutex(false, @"Local\ScreenBridge-Receiver-Preview");
+        var acquired = false;
+        var relaunching = args.Contains("--relaunch");
+        try
+        {
+            acquired = instance.WaitOne(relaunching ? 12000 : 0, false);
+        }
+        catch (AbandonedMutexException)
+        {
+            acquired = true;
+        }
+        if (!acquired) return;
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         ApplicationConfiguration.Initialize();
         var defaultRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenBridge Receiver Preview");
@@ -41,7 +51,8 @@ static class Program
                 { playerError = error.Message; }
             }
             using var agent = new ReceiverAgent(root, lan, player, windowed);
-            using var window = new StandbyWindow(agent, root, lan, windowed, playerError);
+            var forwardArgs = args.Where(a => !string.Equals(a, "--relaunch", StringComparison.OrdinalIgnoreCase)).ToArray();
+            using var window = new StandbyWindow(agent, root, lan, windowed, playerError, forwardArgs);
             Application.Run(window);
         }
         catch (Exception error)

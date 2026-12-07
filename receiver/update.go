@@ -30,7 +30,7 @@ const (
 )
 
 // Injected at build time via -ldflags "-X main.agentVersion=...".
-var agentVersion = "0.2.12-1"
+var agentVersion = "0.4.0-1"
 
 type StagedUpdateInfo struct {
 	Version  string `json:"version"`
@@ -478,21 +478,34 @@ func (a *Agent) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		fail(w, 501, "UPDATE_UNSUPPORTED")
 		return
 	}
-	// Block immediate upgrade if another paired host actively holds the exclusive lease.
-	if a.lease.Owner != "" && a.lease.Owner != owner {
+	// Block immediate upgrade if another paired host actively holds a lease.
+	if a.hasOtherLeaseLocked(owner) {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return
 	}
-	staged := a.readStagedUpdate()
-	if staged == nil {
+	jobID, stagedVersion, ok := a.startStagedApplyLocked(owner)
+	if !ok {
 		fail(w, 409, "NO_STAGED_UPDATE")
 		return
+	}
+	reply(w, 202, map[string]any{"ok": true, "job_id": jobID, "version": stagedVersion})
+}
+
+func (a *Agent) startStagedApplyLocked(owner string) (string, string, bool) {
+	staged := a.readStagedUpdate()
+	if staged == nil {
+		return "", "", false
 	}
 
 	jobID := hex.EncodeToString(controlcore.RandomBytes(12))
 	staged.JobID = jobID
-	if b, err := json.MarshalIndent(staged, "", "  "); err == nil {
-		_ = atomicWriteMode(filepath.Join(a.updateStagingDir(), "manifest.json"), b, 0o644)
+	manifestBytes, err := json.MarshalIndent(staged, "", "  ")
+	if err != nil {
+		return "", "", false
+	}
+	if err := atomicWriteMode(filepath.Join(a.updateStagingDir(), "manifest.json"), manifestBytes, 0o644); err != nil {
+		log.Printf("persist update job manifest failed: %v", err)
+		return "", "", false
 	}
 
 	// Lock out any competing lease/stream attempts while upgrade runs,
@@ -500,7 +513,9 @@ func (a *Agent) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 	a.updating = true
 	a.clearOutputsLocked()
 	a.stopLocked("waiting_host")
-	a.saveResumeReservationLocked(owner)
+	if owner != "" {
+		a.saveResumeReservationLocked(owner)
+	}
 	a.publishLocked()
 
 	runner := a.updateApplyRunner
@@ -510,18 +525,23 @@ func (a *Agent) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 			return cmd.Run()
 		}
 	}
-	reply(w, 202, map[string]any{"ok": true, "job_id": jobID, "version": staged.Version})
 
 	go func() {
-		// Brief yield so the 202 HTTP response flushes before systemd triggers the upgrade/reload.
-		time.Sleep(150 * time.Millisecond)
-		if err := runner(); err != nil {
-			log.Printf("trigger receiver update failed: %v", err)
+		clearFailure := func() {
 			a.mu.Lock()
 			a.updating = false
 			a.clearResumeReservationLocked()
+			if a.receiverDownload.State == "applying" {
+				a.receiverDownload.State = "failed"
+			}
 			a.publishLocked()
 			a.mu.Unlock()
+		}
+		// Brief yield so any 202 HTTP response flushes before systemd triggers the upgrade/reload.
+		time.Sleep(150 * time.Millisecond)
+		if err := runner(); err != nil {
+			log.Printf("trigger receiver update failed: %v", err)
+			clearFailure()
 			return
 		}
 		// Watchdog: if apply-update fails without reloading this agent, clear a.updating once last-update.json reports failure (or timeout).
@@ -531,19 +551,12 @@ func (a *Agent) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 			last := a.readLastUpdate()
 			if last != nil && last.JobID == jobID && last.Status != "" {
 				if last.Status != "ok" {
-					a.mu.Lock()
-					a.updating = false
-					a.clearResumeReservationLocked()
-					a.publishLocked()
-					a.mu.Unlock()
+					clearFailure()
 				}
 				return
 			}
 		}
-		a.mu.Lock()
-		a.updating = false
-		a.clearResumeReservationLocked()
-		a.publishLocked()
-		a.mu.Unlock()
+		clearFailure()
 	}()
+	return jobID, staged.Version, true
 }

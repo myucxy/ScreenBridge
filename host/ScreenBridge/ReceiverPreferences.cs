@@ -22,7 +22,11 @@ sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool Resum
 {
     internal DisplayInfo[] Eligible(BoxStatus status)
     {
-        var connected=(status.Displays??[]).Where(display=>display.Modes is {Length:>0}).ToArray();
+        var occupied = (status.Outputs ?? [])
+            .Where(o => o.Occupied || StringComparer.Ordinal.Equals(o.State, "in_use"))
+            .Select(o => o.Connector)
+            .ToHashSet(StringComparer.Ordinal);
+        var connected=(status.Displays??[]).Where(display=>display.Modes is {Length:>0} && !occupied.Contains(display.Connector)).ToArray();
         if(Selected is null)return connected;
         var selected=Selected.Select(selection=>selection.Resolve(connected)).OfType<DisplayInfo>().ToHashSet();
         return connected.Where(selected.Contains).ToArray();

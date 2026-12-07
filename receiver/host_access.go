@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -16,8 +17,119 @@ import (
 
 const leaseHeader = "X-ScreenBridge-Lease"
 const clientProtocolHeader = "X-ScreenBridge-Client"
+const sharingHeader = "X-ScreenBridge-Sharing"
 
 func (a *Agent) pairedLocked() bool { return a.saved.TokenHash != "" || len(a.saved.Paired) != 0 }
+
+func (a *Agent) perOutputSharingEnabled() bool {
+	return !a.controlOnly || a.platformPlayer != ""
+}
+
+func (a *Agent) isSharedRequest(r *http.Request) bool {
+	return r != nil && a.perOutputSharingEnabled() && strings.EqualFold(strings.TrimSpace(r.Header.Get(sharingHeader)), "per-output")
+}
+
+func (a *Agent) hasAnyLeaseLocked() bool {
+	return a.lease.Owner != "" || len(a.leases) > 0
+}
+
+func (a *Agent) hasOtherLeaseLocked(owner string) bool {
+	if a.lease.Owner != "" && a.lease.Owner != owner {
+		return true
+	}
+	for k := range a.leases {
+		if k != owner {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) leaseForOwnerLocked(owner string) *controlcore.Lease {
+	if owner == "" {
+		return nil
+	}
+	if l, ok := a.leases[owner]; ok && l != nil && l.Owner == owner {
+		return l
+	}
+	if a.lease.Owner == owner {
+		return &a.lease
+	}
+	return nil
+}
+
+func (a *Agent) peerForOwnerLocked(owner string) string {
+	if l := a.leaseForOwnerLocked(owner); l != nil && l.Peer != "" {
+		return l.Peer
+	}
+	return a.hostAddressLocked()
+}
+
+func (a *Agent) isOwnerDisplayOffLocked(owner string, now time.Time) bool {
+	if owner != "" {
+		if until, ok := a.hostSleeps[owner]; ok && now.Before(until) {
+			return true
+		}
+		if a.lease.Owner == owner && now.Before(a.hostSleepUntil) {
+			return true
+		}
+		return false
+	}
+	return now.Before(a.hostSleepUntil)
+}
+
+func (a *Agent) hasAnyActiveHostSleepLocked(now time.Time) bool {
+	if now.Before(a.hostSleepUntil) {
+		return true
+	}
+	for _, until := range a.hostSleeps {
+		if now.Before(until) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) hasOtherAwakeHostLocked(owner string, now time.Time) bool {
+	if a.externalCast != nil {
+		return true
+	}
+	if a.lease.Owner != "" && a.lease.Owner != owner && !now.Before(a.hostSleepUntil) {
+		return true
+	}
+	for other := range a.leases {
+		if other == owner {
+			continue
+		}
+		if until, ok := a.hostSleeps[other]; !ok || !now.Before(until) {
+			return true
+		}
+	}
+	for _, session := range a.outputs {
+		if session != nil && session.cancel != nil && session.owner != owner {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *Agent) allLeasesSleepingLocked(now time.Time) bool {
+	if a.externalCast != nil {
+		return false
+	}
+	if a.lease.Owner != "" {
+		return now.Before(a.hostSleepUntil)
+	}
+	if len(a.leases) == 0 {
+		return now.Before(a.hostSleepUntil)
+	}
+	for owner := range a.leases {
+		if until, ok := a.hostSleeps[owner]; !ok || !now.Before(until) {
+			return false
+		}
+	}
+	return true
+}
 
 func (a *Agent) authenticateLocked(r *http.Request) (string, bool) {
 	token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -36,17 +148,154 @@ func (a *Agent) authenticateLocked(r *http.Request) (string, bool) {
 }
 
 func (a *Agent) statusForLocked(owner string) Status {
+	return a.statusForRequestLocked(owner, false)
+}
+
+func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 	s := a.snapshotLocked()
+	now := time.Now()
 	s.Usage = "idle"
-	if a.lease.Owner == "" {
+	if !a.hasAnyLeaseLocked() {
 		s.Host = ""
+		return s
 	}
+	// Exclusive legacy lease active.
 	if a.lease.Owner != "" {
 		s.Usage = "busy"
 		if a.lease.Owner == owner {
 			s.Usage = "owned"
 		} else {
 			s.Host, s.Profile, s.Outputs, s.RequestID, s.LastError, s.Layout = "", nil, nil, "", "", ""
+		}
+		return s
+	}
+	// Shared per-output leases active (len(a.leases) > 0).
+	if !sharedClient {
+		if l := a.leases[owner]; l != nil && len(a.leases) == 1 {
+			s.Usage = "owned"
+			s.Host = l.Peer
+			if a.isOwnerDisplayOffLocked(owner, now) {
+				s.HostDisplay = "off"
+			} else {
+				s.HostDisplay = ""
+			}
+			return s
+		}
+		s.Usage = "busy"
+		s.Host, s.Profile, s.Outputs, s.RequestID, s.LastError, s.Layout = "", nil, nil, "", "", ""
+		return s
+	}
+
+	// Shared client view: own outputs in full, other hosts' active/sleeping outputs sanitized as occupied.
+	outputs := make([]outputStatus, 0, len(a.outputs)+len(a.sleepingOutputs))
+	occupiedByOther := make(map[string]bool)
+	otherActiveStreams := 0
+	ownHasOutput := false
+	seenConn := make(map[string]bool)
+
+	for conn, session := range a.outputs {
+		if session == nil {
+			continue
+		}
+		if session.owner == owner {
+			st := session.outputStatus
+			st.Occupied = false
+			outputs = append(outputs, st)
+			seenConn[conn] = true
+			if session.cancel != nil {
+				ownHasOutput = true
+			}
+		} else if session.cancel != nil {
+			outputs = append(outputs, outputStatus{
+				Connector: conn,
+				State:     "in_use",
+				Occupied:  true,
+			})
+			seenConn[conn] = true
+			occupiedByOther[conn] = true
+			otherActiveStreams++
+		}
+	}
+	for conn, sleep := range a.sleepingOutputs {
+		if sleep == nil || sleep.Owner == owner {
+			continue
+		}
+		occupiedByOther[conn] = true
+		if !seenConn[conn] {
+			outputs = append(outputs, outputStatus{
+				Connector: conn,
+				State:     "in_use",
+				Occupied:  true,
+			})
+			seenConn[conn] = true
+		}
+	}
+	slices.SortFunc(outputs, func(l, r outputStatus) int { return strings.Compare(l.Connector, r.Connector) })
+	s.Outputs = outputs
+
+	if l := a.leases[owner]; l != nil {
+		s.Host = l.Peer
+	} else {
+		s.Host = ""
+		s.Profile, s.RequestID, s.LastError = nil, "", ""
+	}
+	if a.isOwnerDisplayOffLocked(owner, now) {
+		s.HostDisplay = "off"
+	} else {
+		s.HostDisplay = ""
+	}
+
+	// Recompute overall State strictly from owner's own outputs so another host's stream does not mislead this host.
+	if s.Layout == "outputs" {
+		s.State = "waiting_host"
+		if a.saved.Paused && !ownHasOutput {
+			s.State = "paused"
+		}
+		for _, state := range []string{"streaming", "rendering_unverified", "starting", "video_pairing"} {
+			if slices.ContainsFunc(s.Outputs, func(o outputStatus) bool { return !o.Occupied && o.State == state }) {
+				s.State = state
+				break
+			}
+		}
+	}
+
+	activeDisplaySet := make(map[string]bool, len(s.Displays))
+	for _, d := range s.Displays {
+		if d.Active && !d.LinkBad {
+			activeDisplaySet[d.Connector] = true
+		}
+	}
+	occupiedActiveCount := 0
+	for conn := range occupiedByOther {
+		if activeDisplaySet[conn] {
+			occupiedActiveCount++
+		}
+	}
+	ownLease := a.leases[owner] != nil
+	if ownLease {
+		// Always report "owned" to an authenticated lease holder so host poll loops never mistake
+		// a coexisting second host for lease loss; occupied sibling outputs are marked per-connector.
+		s.Usage = "owned"
+	} else if len(activeDisplaySet) > 0 && occupiedActiveCount >= len(activeDisplaySet) {
+		s.Usage = "busy"
+	} else {
+		s.Usage = "shared"
+	}
+
+	if !a.controlOnly && otherActiveStreams > 0 {
+		if hwMax := a.effectiveHardwareProfile().MaxBitrateKbps; hwMax > 0 {
+			ownActiveStreams := 0
+			for _, o := range s.Outputs {
+				if !o.Occupied && o.State != "waiting_host" && o.State != "paused" {
+					ownActiveStreams++
+				}
+			}
+			totalStreams := otherActiveStreams + max(1, ownActiveStreams)
+			perOutput := hwMax / totalStreams
+			if perOutput < 8000 {
+				perOutput = 8000
+			}
+			s.PerOutputMaxBitrateKbps = perOutput
 		}
 	}
 	return s
@@ -56,22 +305,58 @@ func (a *Agent) hostAddressLocked() string {
 	if a.lease.Owner != "" {
 		return a.lease.Peer
 	}
+	if len(a.leases) == 1 {
+		for _, l := range a.leases {
+			if l != nil {
+				return l.Peer
+			}
+		}
+	}
 	return a.saved.Host
 }
 
 func (a *Agent) releaseLeaseLocked() {
 	a.clearOutputsLocked()
+	a.wakeOwnerOutputsLocked("")
 	a.stopLocked("waiting_host")
 	a.lease = controlcore.Lease{}
+	a.leases = nil
 	a.hostSleepUntil = time.Time{}
+	a.hostSleeps = nil
 	a.updatePowerLocked()
 	a.publishLocked()
+}
+
+func (a *Agent) releaseOwnerLeaseLocked(owner string) {
+	if owner == "" {
+		return
+	}
+	if _, ok := a.leases[owner]; ok {
+		a.clearOwnerOutputsLocked(owner)
+		a.wakeOwnerOutputsLocked(owner)
+		delete(a.hostSleeps, owner)
+		delete(a.leases, owner)
+		if len(a.leases) == 0 {
+			a.leases = nil
+			a.hostSleepUntil = time.Time{}
+			if a.proc == nil && !a.hasOutputPlayersLocked() && a.status.Layout == "outputs" {
+				a.status.Layout = ""
+				a.status.State = "waiting_host"
+			}
+		}
+		a.updatePowerLocked()
+		a.publishLocked()
+		return
+	}
+	if a.lease.Owner == owner {
+		a.releaseLeaseLocked()
+	}
 }
 
 func (a *Agent) allowIdleSettingLocked(r *http.Request) bool {
 	a.expireLeaseLocked(time.Now())
 	owner, _ := a.authenticateLocked(r)
-	return a.lease.Owner == "" && owner != "" && r.Header.Get(leaseHeader) == ""
+	return !a.hasAnyLeaseLocked() && owner != "" && r.Header.Get(leaseHeader) == ""
 }
 
 func (a *Agent) videoRootLocked(owner string) string {
@@ -88,7 +373,7 @@ func (a *Agent) unpairHostLocked(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.expireLeaseLocked(time.Now())
-	if a.lease.Owner == owner && !a.allowControlLocked(w, r, false, false) {
+	if a.leaseForOwnerLocked(owner) != nil && !a.allowControlLocked(w, r, false, false) {
 		return
 	}
 	videoPath := a.videoRootLocked(owner)
@@ -106,8 +391,8 @@ func (a *Agent) unpairHostLocked(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "SAVE_FAILED")
 		return
 	}
-	if a.lease.Owner == owner {
-		a.releaseLeaseLocked()
+	if a.leaseForOwnerLocked(owner) != nil {
+		a.releaseOwnerLeaseLocked(owner)
 	}
 	if !a.pairedLocked() {
 		a.status.State = "unpaired"
@@ -122,6 +407,29 @@ func (a *Agent) unpairHostLocked(w http.ResponseWriter, r *http.Request) {
 func (a *Agent) expireLeaseLocked(now time.Time) {
 	if a.lease.Expired(now) {
 		a.releaseLeaseLocked()
+	}
+	if len(a.leases) > 0 {
+		var expired []string
+		for owner, l := range a.leases {
+			if l == nil || l.Expired(now) {
+				expired = append(expired, owner)
+			}
+		}
+		for _, owner := range expired {
+			a.releaseOwnerLeaseLocked(owner)
+		}
+	}
+	if len(a.hostSleeps) > 0 {
+		var woke []string
+		for owner, until := range a.hostSleeps {
+			if !now.Before(until) {
+				woke = append(woke, owner)
+			}
+		}
+		for _, owner := range woke {
+			delete(a.hostSleeps, owner)
+			a.wakeOwnerOutputsLocked(owner)
+		}
 	}
 }
 
@@ -153,8 +461,27 @@ func (a *Agent) allowControlLocked(w http.ResponseWriter, r *http.Request, legac
 		fail(w, 409, "RECEIVER_IN_USE")
 		return false
 	}
+	// Check shared per-output lease first when this owner holds one in a.leases.
+	if l := a.leases[owner]; l != nil {
+		id := r.Header.Get(leaseHeader)
+		if l.Matches(owner, requestPeer(r), id, false) {
+			l.Touch(now)
+			return true
+		}
+		fail(w, 409, "SESSION_EXPIRED")
+		return false
+	}
 	if a.lease.Owner != "" && a.lease.Owner != owner {
 		fail(w, 409, "RECEIVER_IN_USE")
+		return false
+	}
+	if len(a.leases) > 0 {
+		// Another host holds a shared lease while this caller does not hold one.
+		if !a.isSharedRequest(r) {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return false
+		}
+		fail(w, 409, "SESSION_EXPIRED")
 		return false
 	}
 	if a.lease.Owner == "" && legacy && r.Header.Get(leaseHeader) == "" {
@@ -182,17 +509,17 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 	if r.Context().Err() != nil {
 		return
 	}
+	owner, _ := a.authenticateLocked(r)
 	if route != "POST /v3/lease/acquire" {
 		if !a.allowControlLocked(w, r, false, false) {
 			return
 		}
 		if route == "POST /v3/lease/release" {
-			a.releaseLeaseLocked()
+			a.releaseOwnerLeaseLocked(owner)
 		}
 		reply(w, 200, map[string]bool{"ok": true})
 		return
 	}
-	owner, _ := a.authenticateLocked(r)
 	if owner == "" {
 		fail(w, 401, "AUTH_EXPIRED")
 		return
@@ -215,6 +542,51 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 	if !shortpair.ValidHex(id, 48) {
 		fail(w, 422, "INVALID_REQUEST")
 		return
+	}
+	if a.isSharedRequest(r) {
+		// Shared per-output lease cannot coexist with a legacy exclusive lease or legacy single-stream player.
+		if (a.lease.Owner != "" && a.lease.Owner != owner) || a.proc != nil {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return
+		}
+		// Require matching peer and lease ID before migrating a live exclusive lease to shared mode.
+		if a.lease.Owner == owner {
+			if !a.lease.Matches(owner, peer, id, false) {
+				fail(w, 409, "RECEIVER_IN_USE")
+				return
+			}
+			a.lease = controlcore.Lease{}
+		}
+		if a.leases == nil {
+			a.leases = make(map[string]*controlcore.Lease)
+		}
+		l := a.leases[owner]
+		if l == nil {
+			l = &controlcore.Lease{}
+			a.leases[owner] = l
+		}
+		if !l.Acquire(owner, peer, id, now, true) {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return
+		}
+		if a.resumeReserve.Owner == owner {
+			a.clearResumeReservationLocked()
+		}
+		a.publishLocked()
+		reply(w, 200, map[string]string{"lease": l.ID})
+		return
+	}
+	// Legacy / exclusive lease acquire: cannot preempt another owner's shared lease.
+	if a.hasOtherLeaseLocked(owner) {
+		fail(w, 409, "RECEIVER_IN_USE")
+		return
+	}
+	if existing, ok := a.leases[owner]; ok {
+		if !existing.Matches(owner, peer, id, false) {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return
+		}
+		delete(a.leases, owner)
 	}
 	if !a.lease.Acquire(owner, peer, id, now, true) {
 		fail(w, 409, "RECEIVER_IN_USE")

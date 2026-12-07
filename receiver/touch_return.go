@@ -42,6 +42,7 @@ type touchTarget struct {
 type touchGrant struct {
 	touchTarget
 	session  *outputSession
+	owner    string
 	leaseID  string
 	until    time.Time
 	queuedAt time.Time
@@ -59,16 +60,22 @@ func (a *Agent) touchCapable() bool {
 
 func (a *Agent) activeTouchGrantLocked(now time.Time) *touchGrant {
 	g := a.touchGrant
-	if g == nil || !now.Before(g.until) || a.lease.ID != g.leaseID || a.lease.Expired(now) ||
-		!a.hostSleepUntil.IsZero() || a.touchOutputLocked(g.session.request.Connector, g.session.request.VideoPort) != g.session {
+	if g == nil || !now.Before(g.until) {
+		return nil
+	}
+	lease := a.leaseForOwnerLocked(g.owner)
+	if lease == nil || lease.ID != g.leaseID || lease.Expired(now) ||
+		a.isOwnerDisplayOffLocked(g.owner, now) || a.touchOutputLocked(g.owner, g.session.request.Connector, g.session.request.VideoPort) != g.session {
 		return nil
 	}
 	return g
 }
 
-func (a *Agent) touchOutputLocked(connector string, port int) *outputSession {
+func (a *Agent) touchOutputLocked(owner, connector string, port int) *outputSession {
 	s := a.outputs[connector]
-	if !a.touchCapable() || !a.lease.Explicit || s == nil || s.cancel == nil || s.Profile == nil || s.request.VideoPort != port ||
+	lease := a.leaseForOwnerLocked(owner)
+	if !a.touchCapable() || lease == nil || !lease.Explicit || s == nil || s.cancel == nil || s.Profile == nil || s.request.VideoPort != port ||
+		(s.owner != "" && s.owner != owner) ||
 		s.request.Generation != a.status.Generation || len(a.status.Displays) != 1 || !a.status.Displays[0].Active ||
 		a.status.Displays[0].Connector != connector {
 		return nil
@@ -120,13 +127,14 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "AUTH_EXPIRED")
 		return
 	}
-	if !a.lease.Explicit || a.lease.Expired(now) || !a.lease.Matches(owner, requestPeer(r), r.Header.Get(leaseHeader), false) {
+	lease := a.leaseForOwnerLocked(owner)
+	if lease == nil || !lease.Explicit || lease.Expired(now) || !lease.Matches(owner, requestPeer(r), r.Header.Get(leaseHeader), false) {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "SESSION_EXPIRED")
 		return
 	}
-	s := a.touchOutputLocked(in.Connector, in.Port)
-	if s == nil || !a.hostSleepUntil.IsZero() {
+	s := a.touchOutputLocked(owner, in.Connector, in.Port)
+	if s == nil || a.isOwnerDisplayOffLocked(owner, now) {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
 		return
@@ -136,7 +144,7 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 		a.clearTouchLocked()
 		g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)),
 			PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
-			leaseID: a.lease.ID, changed: make(chan struct{})}
+			owner: owner, leaseID: lease.ID, changed: make(chan struct{})}
 		a.touchGrant = g
 	}
 	if g.polling {
@@ -213,13 +221,14 @@ func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusUnauthorized, "AUTH_EXPIRED")
 		return
 	}
-	if !a.lease.Explicit || a.lease.Expired(now) || !a.lease.Matches(owner, requestPeer(r), r.Header.Get(leaseHeader), false) {
+	lease := a.leaseForOwnerLocked(owner)
+	if lease == nil || !lease.Explicit || lease.Expired(now) || !lease.Matches(owner, requestPeer(r), r.Header.Get(leaseHeader), false) {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "SESSION_EXPIRED")
 		return
 	}
-	s := a.touchOutputLocked(in.Connector, in.Port)
-	if s == nil || !a.hostSleepUntil.IsZero() {
+	s := a.touchOutputLocked(owner, in.Connector, in.Port)
+	if s == nil || a.isOwnerDisplayOffLocked(owner, now) {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
 		return
@@ -229,7 +238,7 @@ func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
 		a.clearTouchLocked()
 		g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)),
 			PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
-			leaseID: a.lease.ID, changed: make(chan struct{})}
+			owner: owner, leaseID: lease.ID, changed: make(chan struct{})}
 		a.touchGrant = g
 	}
 	if g.polling {
@@ -362,11 +371,16 @@ func (a *Agent) readLocalCommands(ctx context.Context, source io.Reader) {
 	for scanner.Scan() {
 		var command struct {
 			touchFrame
-			Download string `json:"download_release"`
+			Download        string `json:"download_release"`
+			PowerMenuAction string `json:"power_menu_action"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &command) == nil {
 			if command.Download != "" {
 				a.startReceiverDownload(ctx, command.Download)
+			} else if command.PowerMenuAction != "" {
+				if a.powerKey != nil {
+					a.powerKey.HandleLocalAction(command.PowerMenuAction)
+				}
 			} else {
 				a.acceptTouchFrame(command.touchFrame, time.Now())
 			}

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -25,14 +26,19 @@ var receiverAssetName = regexp.MustCompile(`^ScreenBridge-Receiver-[0-9]+\.[0-9]
 var errReceiverDownloadExists = errors.New("receiver update destination already contains another file")
 
 type receiverRelease struct {
-	Tag      string `json:"tag"`
-	asset    string
-	checksum string
+	Tag       string `json:"tag"`
+	Asset     string `json:"asset,omitempty"`
+	Checksum  string `json:"checksum,omitempty"`
+	asset     string
+	checksum  string
+	sumsBytes []byte
+	sigBytes  []byte
 }
 
 type receiverDownload struct {
 	Tag   string `json:"tag"`
 	State string `json:"state"`
+	Path  string `json:"path,omitempty"`
 }
 
 func checkReceiverRelease(ctx context.Context, client *http.Client, current, platform string) (*receiverRelease, error) {
@@ -88,15 +94,6 @@ func validateReceiverRelease(tag, platform string, sums, sig []byte, key ed25519
 	if !stableReleaseTag.MatchString(tag) {
 		return nil, updatesign.ErrInvalidVersion
 	}
-	var suffix string
-	switch platform {
-	case "windows":
-		suffix = "-Windows-x64-Preview.exe"
-	case "android":
-		suffix = "-Android-arm64.apk"
-	default:
-		return nil, errors.New("unsupported receiver release platform")
-	}
 	if err := updatesign.VerifyPayload(sums, sig, []ed25519.PublicKey{key}); err != nil {
 		return nil, err
 	}
@@ -104,12 +101,110 @@ func validateReceiverRelease(tag, platform string, sums, sig []byte, key ed25519
 	if err != nil {
 		return nil, err
 	}
-	asset := "ScreenBridge-Receiver-" + tag[1:] + suffix
-	checksum, exists := entries[asset]
-	if !exists {
-		return nil, updatesign.ErrInvalidAsset
+	var candidates []string
+	switch platform {
+	case "windows":
+		candidates = []string{"ScreenBridge-Receiver-" + tag[1:] + "-Windows-x64-Preview.exe"}
+	case "android":
+		candidates = []string{"ScreenBridge-Receiver-" + tag[1:] + "-Android-arm64.apk"}
+	case "linux":
+		candidates = []string{
+			"screenbridge-receiver_" + tag[1:] + "-1_amd64.deb",
+			"wyse-3040-receiver_" + tag[1:] + "-1_amd64.deb",
+		}
+	default:
+		return nil, errors.New("unsupported receiver release platform")
 	}
-	return &receiverRelease{Tag: tag, asset: asset, checksum: checksum}, nil
+	for _, asset := range candidates {
+		if checksum, exists := entries[asset]; exists {
+			return &receiverRelease{
+				Tag:       tag,
+				Asset:     asset,
+				Checksum:  checksum,
+				asset:     asset,
+				checksum:  checksum,
+				sumsBytes: append([]byte(nil), sums...),
+				sigBytes:  append([]byte(nil), sig...),
+			}, nil
+		}
+	}
+	return nil, updatesign.ErrInvalidAsset
+}
+
+func (a *Agent) startLinuxSelfUpdate(ctx context.Context, tag string) {
+	a.mu.Lock()
+	release := a.receiverRelease
+	if release == nil || tag != release.Tag || a.updating || a.receiverDownload.State == "downloading" || a.receiverDownload.State == "applying" {
+		a.mu.Unlock()
+		return
+	}
+	if !a.updateSupported() || len(release.sumsBytes) == 0 || len(release.sigBytes) == 0 {
+		a.receiverDownload = receiverDownload{Tag: tag, State: "failed"}
+		a.publishLocked()
+		a.mu.Unlock()
+		return
+	}
+	relCopy := *release
+	a.receiverDownload = receiverDownload{Tag: tag, State: "downloading"}
+	a.publishLocked()
+	a.mu.Unlock()
+
+	go func() {
+		deadline, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+		client := a.updateHTTPClient
+		if client == nil {
+			client = receiverReleaseHTTPClient()
+			client.Timeout = 4 * time.Minute
+		}
+		debURL, err := updatesign.ReleaseDownloadURL(relCopy.Tag, relCopy.asset)
+		if err != nil {
+			a.setReceiverDownloadState(tag, "failed", "")
+			return
+		}
+		debBytes, err := updatesign.DownloadLimited(deadline, client, debURL, updatesign.MaxPackageBytes)
+		if err != nil {
+			a.setReceiverDownloadState(tag, "failed", "")
+			return
+		}
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.updating {
+			if a.receiverDownload.State == "downloading" {
+				a.receiverDownload = receiverDownload{Tag: tag, State: "failed"}
+				a.publishLocked()
+			}
+			return
+		}
+		if _, err := a.verifyAndStageUpdate(debBytes, relCopy.sumsBytes, relCopy.sigBytes, relCopy.asset, "", "local_ui"); err != nil {
+			a.receiverDownload = receiverDownload{Tag: tag, State: "failed"}
+			a.publishLocked()
+			return
+		}
+		if a.hasAnyLeaseLocked() || a.externalCast != nil {
+			// Another PC is actively connected or casting; keep staged cleanly for next reboot.
+			a.receiverDownload = receiverDownload{Tag: tag, State: "staged"}
+			a.publishLocked()
+			return
+		}
+		a.receiverDownload = receiverDownload{Tag: tag, State: "applying"}
+		_, _, ok := a.startStagedApplyLocked("")
+		if !ok {
+			a.receiverDownload = receiverDownload{Tag: tag, State: "failed"}
+			a.publishLocked()
+		}
+	}()
+}
+
+func (a *Agent) setReceiverDownloadState(tag, state, path string) {
+	a.mu.Lock()
+	if a.receiverRelease != nil && a.receiverRelease.Tag == tag {
+		a.receiverDownload = receiverDownload{Tag: tag, State: state, Path: path}
+	} else {
+		a.receiverDownload = receiverDownload{}
+	}
+	a.publishLocked()
+	a.mu.Unlock()
 }
 
 func (a *Agent) startReceiverDownload(ctx context.Context, tag string) {
@@ -119,7 +214,13 @@ func (a *Agent) startReceiverDownload(ctx context.Context, tag string) {
 	}
 	a.mu.Lock()
 	release := a.receiverRelease
-	if release == nil || tag != release.Tag || a.lease.Owner != "" || a.receiverDownload.State == "downloading" {
+	if release == nil || tag != release.Tag || a.receiverDownload.State == "downloading" {
+		a.mu.Unlock()
+		return
+	}
+	if a.hasAnyLeaseLocked() {
+		a.receiverDownload = receiverDownload{Tag: tag, State: "busy"}
+		a.publishLocked()
 		a.mu.Unlock()
 		return
 	}
@@ -132,20 +233,15 @@ func (a *Agent) startReceiverDownload(ctx context.Context, tag string) {
 		client := receiverReleaseHTTPClient()
 		client.Timeout = 5 * time.Minute
 		state := "ready"
+		finalPath := filepath.Join(dir, release.asset)
 		if err := downloadReceiverRelease(deadline, client, dir, *release); err != nil {
 			state = "failed"
+			finalPath = ""
 			if errors.Is(err, errReceiverDownloadExists) {
 				state = "conflict"
 			}
 		}
-		a.mu.Lock()
-		if a.receiverRelease != nil && a.receiverRelease.Tag == tag {
-			a.receiverDownload = receiverDownload{Tag: tag, State: state}
-		} else {
-			a.receiverDownload = receiverDownload{}
-		}
-		a.publishLocked()
-		a.mu.Unlock()
+		a.setReceiverDownloadState(tag, state, finalPath)
 	}()
 }
 
@@ -234,6 +330,8 @@ func (a *Agent) watchReceiverReleases(ctx context.Context, platform string) {
 		version = strings.TrimSuffix(agentVersion, "-receiver-preview")
 	case "android":
 		version = strings.TrimSuffix(agentVersion, "-android")
+	case "linux":
+		version = strings.SplitN(strings.TrimPrefix(agentVersion, "v"), "-", 2)[0]
 	default:
 		return
 	}
@@ -260,6 +358,59 @@ func (a *Agent) watchReceiverReleases(ctx context.Context, platform string) {
 			timer.Stop()
 			return
 		case <-timer.C:
+		}
+	}
+}
+
+// watchLocalCommandFile drains queued local UI command files under <stateDir>/local-cmds/
+// (plus legacy local-cmd.json) so rapid clicks never overwrite each other and no LAN listener is exposed.
+func (a *Agent) watchLocalCommandFile(ctx context.Context) {
+	queueDir := filepath.Join(a.stateDir, "local-cmds")
+	legacyPath := filepath.Join(a.stateDir, "local-cmd.json")
+	processFile := func(path string) {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return
+		}
+		_ = os.Remove(path)
+		if len(data) > 4096 {
+			return
+		}
+		var cmd struct {
+			Action  string `json:"action"`
+			Tag     string `json:"tag,omitempty"`
+			Command string `json:"command,omitempty"`
+		}
+		if json.Unmarshal(data, &cmd) != nil {
+			return
+		}
+		switch cmd.Action {
+		case "update":
+			if cmd.Tag != "" {
+				a.startLinuxSelfUpdate(ctx, cmd.Tag)
+			}
+		case "power_menu":
+			if a.powerKey != nil && cmd.Command != "" {
+				a.powerKey.HandleLocalAction(cmd.Command)
+			}
+		}
+	}
+	ticker := time.NewTicker(120 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if entries, err := os.ReadDir(queueDir); err == nil {
+				for _, entry := range entries {
+					if entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+						continue
+					}
+					processFile(filepath.Join(queueDir, entry.Name()))
+				}
+			}
+			processFile(legacyPath)
 		}
 	}
 }

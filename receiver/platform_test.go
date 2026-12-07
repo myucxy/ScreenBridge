@@ -44,21 +44,20 @@ func TestPlaybackPreviewRequiresSinglePrimaryOutput(t *testing.T) {
 	if !a.supportsOutputSessions() {
 		t.Fatal("single-display preview should advertise playback")
 	}
-	a.status.Displays = append(a.status.Displays, Display{Connector: "DISPLAY2", Active: true})
-	if a.supportsOutputSessions() {
-		t.Fatal("multi-display playback is not verified")
+	a.status.Displays = append(a.status.Displays, Display{Connector: "DISPLAY2", Active: true, Current: Mode{Width: 1920, Height: 1080, Rate: 60}})
+	if !a.supportsOutputSessions() {
+		t.Fatal("v0.4.0 multi-display Win64 receiver should advertise playback")
 	}
 	a.status.Displays[0].Current = Mode{Width: 3840, Height: 2160, Rate: 59}
 	a.status.Displays = a.status.Displays[:1]
 	if !a.supportsOutputSessions() {
 		t.Fatal("4K single-display preview should advertise playback")
 	}
-	a.status.Displays = append(a.status.Displays, Display{Connector: "DISPLAY2", Active: true})
+	a.status.Displays = append(a.status.Displays, Display{Connector: "DISPLAY2", Active: true, Current: Mode{Width: 5120, Height: 2880, Rate: 60}})
 	a.status.Displays[0].Current = Mode{Width: 5120, Height: 2880, Rate: 60}
 	status := a.snapshotLocked()
 	if status.PlaybackSupported == nil || *status.PlaybackSupported || len(status.Displays) != 2 ||
-		!strings.Contains(strings.Join(status.PlaybackBlockers, ","), "PREVIEW_RESOLUTION_UNSUPPORTED") ||
-		!strings.Contains(strings.Join(status.PlaybackBlockers, ","), "PREVIEW_SINGLE_DISPLAY_REQUIRED") {
+		!strings.Contains(strings.Join(status.PlaybackBlockers, ","), "PREVIEW_RESOLUTION_UNSUPPORTED") {
 		t.Fatalf("playback restrictions hid display inventory or omitted a cause: %+v", status)
 	}
 	a.status.Displays = a.status.Displays[:1]

@@ -72,12 +72,7 @@ function Test-WindowsHost {
     Invoke-Tool $dotnet @((Join-Path $testOutput 'ScreenBridge.Tests.dll'))
     if ($Target -in 'Windows','All') {
         $publish = Join-Path $build 'windows'
-        Invoke-Tool $dotnet @('publish', $hostProject, '-c', $configuration, '-r', 'win-x64', '--self-contained', 'true',
-            '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-            '-p:DebugType=None', "-p:WyseSetupAssets=$assets", "-p:ScreenBridgePairingHelper=$pairing", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj", '-o', $publish)
-        $portableExe = Join-Path $publish "ScreenBridge-$WindowsVersion-Windows-x64.exe"
-        Rename-Item -LiteralPath (Join-Path $publish 'ScreenBridge.exe') -NewName "ScreenBridge-$WindowsVersion-Windows-x64.exe"
-        Get-Sha256Info $portableExe
+        New-Item -ItemType Directory -Path $publish -Force | Out-Null
         $iscc = @(
             (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
@@ -93,7 +88,7 @@ function Test-WindowsHost {
             Invoke-Tool $iscc @("/DAppVersion=$WindowsVersion", "/DSourceExe=$setupExe", "/DSetupAssetsDir=$assets", "/DOutputDir=$publish", $iss)
             Get-Sha256Info (Join-Path $publish "ScreenBridge-$WindowsVersion-Setup-x64.exe")
         } else {
-            Write-Verbose 'ISCC.exe (Inno Setup 6) 未安装，已跳过 Setup 安装向导构建。'
+            throw 'ISCC.exe (Inno Setup 6) 未安装，无法构建 Setup 安装包。'
         }
     }
 }

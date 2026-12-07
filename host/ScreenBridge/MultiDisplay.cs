@@ -384,7 +384,13 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var qualityMode = _supportsQualityModes
             ? StreamingPerformanceStore.ToProfileHint(StreamingPerformanceStore.Read(settings))
             : null;
-        var plan = DisplayLayoutPlan.Create(displays, sources.Virtual, bindings, sources.Primary, _preferences.Experimental, _exactModes, qualityMode, _platform, _hardwareMaxBitrateKbps);
+        var effectiveMaxBitrate = _hardwareMaxBitrateKbps;
+        if (status.PerOutputMaxBitrateKbps > 0)
+        {
+            var sharedBudget = status.PerOutputMaxBitrateKbps * Math.Max(1, displays.Length);
+            effectiveMaxBitrate = effectiveMaxBitrate is > 0 ? Math.Min(effectiveMaxBitrate.Value, sharedBudget) : sharedBudget;
+        }
+        var plan = DisplayLayoutPlan.Create(displays, sources.Virtual, bindings, sources.Primary, _preferences.Experimental, _exactModes, qualityMode, _platform, effectiveMaxBitrate);
         var routes = plan.Routes.ToDictionary(route => route.Connector, StringComparer.Ordinal);
         var reported = (status.Outputs ?? []).GroupBy(output => output.Connector, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);

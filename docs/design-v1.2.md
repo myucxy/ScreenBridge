@@ -882,3 +882,21 @@ Windows 首次需按手机和权限类别授权。Windows 主动在现有固定�
   - 新增 `receiver/touch_linux.go` 与 `touch_linux_logic.go`：基于 `INPUT_PROP_DIRECT` 与 `ABS_MT_*` 精确识别单台无歧义直触式触摸屏（严格排除触控板/键盘/鼠标），通过最小权限 udev 规则 `65-screenbridge-touch.rules` 仅授权 `ID_INPUT_TOUCHSCREEN=1` 节点，采用非阻塞 `SyscallConn.Control` 读取轴范围并支持 `SYN_DROPPED` 取消手势、按 `trackingID` 分配独立触点 ID 与 120 Hz MOVE 合并；无触屏设备零后台开销。
   - 新增能力协商的持久 TLS NDJSON 触控流 `POST /v3/touch/stream`（`/v1/info` 广告 `touch_stream`），复用固定公钥 TLS 与独占租约鉴权，服务端逐帧设置 2 秒写超时、客户端限制单行 64 KiB 上限，旧版接收端自动无缝回退 `POST /v3/touch/poll`。
 - **独立审查留档**：Codex 高级模型独立代码审查及全部 7 项 High + 14 项 Medium 问题修复核对记录留存于 `work/agy-review/20261207-v0.3.0-codex-code-review.md`；随后补齐 Intel QSV（`qsv_preset = veryfast/medium`）与 AMD AMF（`amd_quality = speed/balanced`）低延迟编码预设、Debian `displayIOMu → mu` 两级锁将 1 秒 `xrandr` / DPMS 唤醒与 `xset q` 移出 `Agent.mu`、基于 Moonlight `Video stream is … (format 0x…)` 权威格式与 `Reinit context` 日志的实时编解码/就绪耗时遥测、显示器详情区展示硬件规格与协商编解码、以及按接收端硬件上限注水法聚合码率预算，并完成第二轮 Codex 增量复核与全部 3 High + 4 Medium + 3 Low 项修复（留存于 `work/agy-review/20261207-v0.3.0-final-polish-codex-review.md`）。
+
+## 22. v0.4.0 多主机按屏共享、单屏独立息屏、电源键 OSD 与双端功能同步
+
+- **多主机按屏共享协议（`X-ScreenBridge-Sharing: per-output`）**：
+  - Debian 与 Win64 接收端通过 `/v1/info` 宣告 `per_output_sharing: true`（Android 保持单屏独占），支持多台已配对 Windows 控制端同时持有各自独立租约（`Agent.leases[owner]`）并分别占用同一接收端的不同物理输出口（如主机 A 占用 `DP1`、主机 B 占用 `DP2`）。
+  - 后端在 `/v2/output/pair`、`PUT /v2/output/apply`、`POST /v2/output/stop` 中严格校验输出口归属与休眠占位，禁止任何主机抢占或关闭他主正在使用的屏幕（返回 `409 OUTPUT_IN_USE`）；在 `/v1/status` 中对已持有租约的主机返回 `usage: "owned"`（确保轮询不误判失租），对未持租主机按空闲屏余量返回 `"shared"` 或 `"busy"`，并对他主占用口仅暴露脱敏占位（`{connector, state: "in_use", occupied: true}`），零 IP/流配置泄露；镜像与传统 v1 单屏接口仍强制独占租约。
+  - Windows 控制端 `ReceiverPreferences.Eligible` 自动跳过被他主占用的屏幕，统一显示器列表展示「其他主机使用中」且禁用勾选，同时允许勾选并连接同一接收端上的其他空闲屏幕。
+- **单屏独立息屏（`receiver/display_sleep.go`）**：
+  - 共享主机发送 `PUT /v2/display/host-power {"state":"off"}` 时，始终先停止该主机输出并建立按 `TransitionID` 串行保护的单屏休眠占位（防止后续其他主机唤醒整机 DPMS 时泄露已息屏主机桌面），并在 `busyStreamConnectorsLocked` 中屏蔽 AirPlay/DLNA 投屏抢占。
+  - Debian 采用三级自适应策略：① 通过 `/sys/class/drm/card*-<conn>/ddc` 精确解析 I2C 总线号并执行 `ddcutil --bus <N> setvcp D6 04`；② 从实时 `xrandr` 快照构建排除全部休眠口的原子 `xrandr --off` 命令并校验兄弟屏坐标与刷新率，异常立即回滚；③ 纯黑窗口遮罩（`sleeping_connectors`）。Win64 同步采用单屏纯黑遮罩。仅当全部已连接主机均息屏时才进入整机 DPMS 待机。
+- **接收端右下角版本信息、点击升级与电源键 5 秒 OSD（Debian + Win64 同步）**：
+  - Debian `receiver_release.go` 扩展支持 `linux` 平台 Signed Release 检测，待机页右下角常驻显示版本号并在发现新版本时提供点击升级（经 Ed25519 + SHA-256 验签后，空闲且无投屏时触发 `screenbridge-apply-now.service` 立即升级，有活跃会话时安全暂存至下次重启升级）；本地 UI 指令通过 `<stateDir>/local-cmds/` 队列文件投递，避免快速点击覆盖。
+  - Debian 新增 `powerKeyStateMachine`（`power_key_logic.go` + `power_key_linux.go`）与最小权限系统集成：`/etc/systemd/logind.conf.d/60-screenbridge-powerkey.conf`（卸载自动清理并 reload）、仅放行只读 `0440` ACPI 电源键节点并校验 `KEY_POWER` 能力位的 udev 规则（绝不放行键盘）、以及仅允许 `systemctl reboot` / `poweroff` 的 `sudoers` 条目。支持息屏短按（`< 600ms`）唤醒、亮屏稍长按（`≥ 600ms`）呼出 5 秒 OSD 菜单、短按切换并重置计时、长按（`≥ 700ms`）确认与 5 秒自动关闭。
+  - Win64 接收端（`receiver/windows/`）取消单屏限制，实现多屏独立待机封面、按目标显示器坐标放置并校验后再揭示 Moonlight 无边框窗口、右下角版本与锁定二次校验一键重启升级（传递原启动参数与 12 秒互斥量交接）、以及全局快捷键 `Ctrl+Alt+Shift+P` / 按钮呼出的同款 5 秒电源菜单 OSD。
+- **Windows 控制端关闭到托盘与仅保留安装版发布**：
+  - 控制端主窗口关闭按钮（`X`）拦截 `CloseReason.UserClosing` 并隐藏至系统托盘（妥善处理 `WM_ENDSESSION` 取消关机复位），仅托盘右键「退出」、更新重启或系统关机才真正退出。
+  - 停止发布单文件绿色版（`ScreenBridge-*-Windows-x64.exe`），仅发布 `ScreenBridge-<ver>-Setup-x64.exe`；自更新器持只读共享锁（`FileShare.Read`）跨越 SHA-256 校验与进程启动消除 TOCTOU，Inno Setup 静默 `/RELAUNCH` 入口声明 `runasoriginaluser` 确保以原桌面用户身份恢复 DPAPI 配对数据。
+- **独立审查留档**：Codex 高级模型独立代码审查留存于 `work/agy-review/20261207-v0.4.0-codex-code-review.md`，全部 7 项 High 与关键 Medium/Low 问题（包括双主机 `Usage="owned"` 防误判失租、v1 独占隔离、DRM I2C 总线精确 DDC、休眠唤醒竞态补偿、休眠防泄屏、Win64 放置校验后再揭幕、以及安装器只读锁防 TOCTOU + `runasoriginaluser`）均已完成修复并通过全量 Go + `.NET 10` 验证。

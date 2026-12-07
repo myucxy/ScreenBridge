@@ -65,29 +65,31 @@ type Display struct {
 	Number     int    `json:"number,omitempty"`
 	LinkBad    bool   `json:"link_bad,omitempty"`
 	SharedEDID bool   `json:"shared_edid,omitempty"`
+	Sleeping   bool   `json:"sleeping,omitempty"`
 }
 type Status struct {
-	DeviceID          string            `json:"device_id"`
-	Generation        uint64            `json:"display_generation"`
-	State             string            `json:"state"`
-	Display           Display           `json:"display"`
-	Displays          []Display         `json:"displays"`
-	Profile           *Profile          `json:"stream_profile,omitempty"`
-	LastError         string            `json:"last_error,omitempty"`
-	Host              string            `json:"host,omitempty"`
-	Paired            bool              `json:"paired"`
-	RequestID         string            `json:"request_id,omitempty"`
-	Layout            string            `json:"layout,omitempty"`
-	PowerState        string            `json:"power_state,omitempty"`
-	IdleSeconds       *int              `json:"idle_seconds,omitempty"`
-	SleepAt           int64             `json:"sleep_at,omitempty"`
-	Outputs           []outputStatus    `json:"outputs,omitempty"`
-	HostDisplay       string            `json:"host_display,omitempty"`
-	Usage             string            `json:"usage,omitempty"`
-	PlaybackSupported *bool             `json:"playback_supported,omitempty"`
-	PlaybackBlockers  []string          `json:"playback_blockers,omitempty"`
-	ExternalCast      *CastStatus       `json:"external_cast,omitempty"`
-	Cast              *CastCapabilities `json:"cast,omitempty"`
+	DeviceID                string            `json:"device_id"`
+	Generation              uint64            `json:"display_generation"`
+	State                   string            `json:"state"`
+	Display                 Display           `json:"display"`
+	Displays                []Display         `json:"displays"`
+	Profile                 *Profile          `json:"stream_profile,omitempty"`
+	LastError               string            `json:"last_error,omitempty"`
+	Host                    string            `json:"host,omitempty"`
+	Paired                  bool              `json:"paired"`
+	RequestID               string            `json:"request_id,omitempty"`
+	Layout                  string            `json:"layout,omitempty"`
+	PowerState              string            `json:"power_state,omitempty"`
+	IdleSeconds             *int              `json:"idle_seconds,omitempty"`
+	SleepAt                 int64             `json:"sleep_at,omitempty"`
+	Outputs                 []outputStatus    `json:"outputs,omitempty"`
+	HostDisplay             string            `json:"host_display,omitempty"`
+	Usage                   string            `json:"usage,omitempty"`
+	PerOutputMaxBitrateKbps int               `json:"per_output_max_bitrate_kbps,omitempty"`
+	PlaybackSupported       *bool             `json:"playback_supported,omitempty"`
+	PlaybackBlockers        []string          `json:"playback_blockers,omitempty"`
+	ExternalCast            *CastStatus       `json:"external_cast,omitempty"`
+	Cast                    *CastCapabilities `json:"cast,omitempty"`
 }
 type Saved struct {
 	DeviceID      string          `json:"device_id"`
@@ -130,6 +132,7 @@ type Agent struct {
 	stateDir, dataDir, fingerprint string
 	pairing                        controlcore.Pairing
 	lease                          controlcore.Lease
+	leases                         map[string]*controlcore.Lease
 	controlOnly                    bool
 	platformDisplays               func() []Display
 	platformPlaybackBlocker        string
@@ -155,6 +158,9 @@ type Agent struct {
 	manageStandbyOutputs           bool
 	outputs                        map[string]*outputSession
 	hostSleepUntil                 time.Time
+	hostSleeps                     map[string]time.Time
+	sleepingOutputs                map[string]*sleepingOutput
+	sleepSeq                       uint64
 	logMu                          sync.Mutex
 	updating                       bool
 	resumeReserve                  updateResumeReservation
@@ -170,6 +176,8 @@ type Agent struct {
 	cast                           *castManager
 	externalCast                   *CastStatus
 	hwProfile                      *HardwareProfile
+	powerKey                       *powerKeyManager
+	powerMenu                      *PowerMenuState
 }
 
 func (a *Agent) effectiveHardwareProfile() HardwareProfile {
@@ -431,6 +439,9 @@ func (a *Agent) busyStreamConnectorsLocked() map[string]bool {
 			busy[connector] = true
 		}
 	}
+	for connector := range a.sleepingOutputs {
+		busy[connector] = true
+	}
 	return busy
 }
 
@@ -526,15 +537,19 @@ func (a *Agent) idleSeconds() int {
 }
 
 func (a *Agent) updatePowerLocked() {
-	if a.hostDisplayOff(time.Now()) && a.power.run != nil && a.power.state != "unsupported" {
+	now := time.Now()
+	if a.hostDisplayOff(now) && a.power.run != nil && a.power.state != "unsupported" {
 		_ = a.power.sleep()
 		return
 	}
-	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && a.externalCast == nil && (a.status.State == "paused" || a.status.State == "waiting_host")
-	a.power.update(time.Now(), idle, a.idleSeconds())
+	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && len(a.sleepingOutputs) == 0 &&
+		a.externalCast == nil && !a.hasAnyActiveHostSleepLocked(now) && (a.status.State == "paused" || a.status.State == "waiting_host")
+	a.power.update(now, idle, a.idleSeconds())
 }
 
-func (a *Agent) hostDisplayOff(now time.Time) bool { return now.Before(a.hostSleepUntil) }
+func (a *Agent) hostDisplayOff(now time.Time) bool {
+	return a.hasAnyActiveHostSleepLocked(now) && a.allLeasesSleepingLocked(now)
+}
 
 func (a *Agent) appendPlayerLog(line string) {
 	if a.dataDir == "" {
@@ -571,30 +586,86 @@ func (a *Agent) wakeDisplayLocked() error {
 	}
 	return nil
 }
+type localPlayerInfo struct {
+	Connector string `json:"connector"`
+	PID       int    `json:"pid"`
+	X         int    `json:"x"`
+	Y         int    `json:"y"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	State     string `json:"state"`
+}
+
 func (a *Agent) publishLocked() {
 	snapshot := a.snapshotLocked()
 	if a.lease.Owner != "" {
 		snapshot.Usage = "busy"
+	} else if len(a.leases) > 1 {
+		snapshot.Usage = "shared"
+	} else if len(a.leases) == 1 {
+		snapshot.Usage = "busy"
 	}
 	playerPID := 0
+	var activePlayers []localPlayerInfo
 	for _, output := range a.outputs {
 		if output.cancel != nil && output.playerPID != 0 {
-			playerPID = output.playerPID
-			break
+			if playerPID == 0 {
+				playerPID = output.playerPID
+			}
+			activePlayers = append(activePlayers, localPlayerInfo{
+				Connector: output.Connector,
+				PID:       output.playerPID,
+				X:         output.display.X,
+				Y:         output.display.Y,
+				Width:     output.display.Current.Width,
+				Height:    output.display.Current.Height,
+				State:     output.State,
+			})
 		}
+	}
+	slices.SortFunc(activePlayers, func(l, r localPlayerInfo) int { return strings.Compare(l.Connector, r.Connector) })
+	platformName := runtime.GOOS
+	if !a.controlOnly {
+		platformName = "linux"
+	}
+	model := ""
+	if a.hwProfile != nil {
+		model = a.hwProfile.Model
 	}
 	local := struct {
 		Status
-		PIN          string            `json:"pin,omitempty"`
-		Fingerprint  string            `json:"fingerprint"`
-		Pairing      bool              `json:"pairing"`
-		StagedUpdate *StagedUpdateInfo `json:"staged_update,omitempty"`
-		Updating     bool              `json:"updating,omitempty"`
-		Release      *receiverRelease  `json:"receiver_release,omitempty"`
-		Download     receiverDownload  `json:"receiver_download"`
-		Touch        *touchTarget      `json:"touch_target,omitempty"`
-		PlayerPID    int               `json:"player_pid,omitempty"`
-	}{snapshot, "", a.fingerprint, true, a.readStagedUpdate(), a.updating, a.receiverRelease, a.receiverDownload, a.localTouchLocked(time.Now()), playerPID}
+		PIN                string            `json:"pin,omitempty"`
+		Fingerprint        string            `json:"fingerprint"`
+		Pairing            bool              `json:"pairing"`
+		CurrentVersion     string            `json:"current_version,omitempty"`
+		Platform           string            `json:"platform,omitempty"`
+		Model              string            `json:"model,omitempty"`
+		StagedUpdate       *StagedUpdateInfo `json:"staged_update,omitempty"`
+		Updating           bool              `json:"updating,omitempty"`
+		Release            *receiverRelease  `json:"receiver_release,omitempty"`
+		Download           receiverDownload  `json:"receiver_download"`
+		Touch              *touchTarget      `json:"touch_target,omitempty"`
+		PlayerPID          int               `json:"player_pid,omitempty"`
+		ActivePlayers      []localPlayerInfo `json:"active_players,omitempty"`
+		SleepingConnectors []string          `json:"sleeping_connectors,omitempty"`
+		PowerMenu          *PowerMenuState   `json:"power_menu,omitempty"`
+	}{
+		Status:             snapshot,
+		Fingerprint:        a.fingerprint,
+		Pairing:            true,
+		CurrentVersion:     agentVersion,
+		Platform:           platformName,
+		Model:              model,
+		StagedUpdate:       a.readStagedUpdate(),
+		Updating:           a.updating,
+		Release:            a.receiverRelease,
+		Download:           a.receiverDownload,
+		Touch:              a.localTouchLocked(time.Now()),
+		PlayerPID:          playerPID,
+		ActivePlayers:      activePlayers,
+		SleepingConnectors: a.sleepingConnectorsLocked(),
+		PowerMenu:          a.powerMenu,
+	}
 	local.PIN = a.pairing.Code(time.Now())
 	b, _ := json.Marshal(local)
 	if string(b) == a.lastLocal {
@@ -1035,7 +1106,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"pairing":             !a.pairedLocked(),
 			"alternate_streaming": true,
 			"output_streaming":    a.supportsOutputSessions(),
-			"host_display_power":  a.power.run != nil,
+			"per_output_sharing":  a.perOutputSharingEnabled(),
+			"host_display_power":  a.power.run != nil || a.platformPlayer != "",
 			"exact_output_modes":  true,
 			"quality_modes":       true,
 			"short_pairing":       true,
@@ -1091,7 +1163,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
 		!((a.platformPlayer != "" || a.androidPlayback != nil) &&
-			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll" || route == "POST /v3/touch/stream")) {
+			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll" || route == "POST /v3/touch/stream" || (a.platformPlayer != "" && route == "PUT /v2/display/host-power"))) {
 		a.mu.Lock()
 		authorized := a.auth(r)
 		a.mu.Unlock()
@@ -1111,7 +1183,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.pairedLocked() || a.lease.Owner != "" {
+		if a.pairedLocked() || a.hasAnyLeaseLocked() {
 			fail(w, 409, "ALREADY_PAIRED")
 			return
 		}
@@ -1172,7 +1244,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if owner == a.lease.Owner && requestPeer(r) == a.lease.Peer && legacy && !a.lease.Explicit && r.Header.Get(clientProtocolHeader) == "" {
 			a.lease.Touch(now)
 		}
-		snap := a.statusForLocked(owner)
+		snap := a.statusForRequestLocked(owner, a.isSharedRequest(r))
 		a.mu.Unlock()
 		reply(w, 200, snap)
 	case "PUT /v2/display/host-power":
@@ -1187,22 +1259,52 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, false, true) {
 			return
 		}
-		if a.power.run == nil || a.power.state == "unsupported" {
+		owner, _ := a.authenticateLocked(r)
+		shared := a.isSharedRequest(r)
+		canDPMS := a.power.run != nil && a.power.state != "unsupported"
+		if !canDPMS && a.platformPlayer == "" {
 			fail(w, 409, "POWER_UNAVAILABLE")
 			return
 		}
+		now := time.Now()
 		switch in.State {
 		case "off":
-			a.hostSleepUntil = time.Now().Add(75 * time.Second)
-			if err := a.power.sleep(); err != nil {
-				a.hostSleepUntil = time.Time{}
-				fail(w, 503, "POWER_UNAVAILABLE")
-				return
+			if a.leases[owner] != nil {
+				if a.hostSleeps == nil {
+					a.hostSleeps = make(map[string]time.Time)
+				}
+				a.hostSleeps[owner] = now.Add(75 * time.Second)
+				// Always establish per-connector sleep & stop this host's players FIRST so that
+				// if a second host later wakes global DPMS, this asleep host's desktop is never exposed.
+				a.sleepOwnerOutputsLocked(owner)
+				if !a.hasOtherAwakeHostLocked(owner, now) && canDPMS {
+					if err := a.power.sleep(); err != nil {
+						log.Printf("global DPMS sleep fallback after per-connector sleep: %v", err)
+					}
+				}
+			} else if canDPMS {
+				a.hostSleepUntil = now.Add(75 * time.Second)
+				if err := a.power.sleep(); err != nil {
+					a.hostSleepUntil = time.Time{}
+					fail(w, 503, "POWER_UNAVAILABLE")
+					return
+				}
+			} else {
+				// Win64 exclusive per-display blackout sleep.
+				if a.hostSleeps == nil {
+					a.hostSleeps = make(map[string]time.Time)
+				}
+				a.hostSleeps[owner] = now.Add(75 * time.Second)
+				a.sleepOwnerOutputsLocked(owner)
 			}
 		case "on":
-			wasOff := !a.hostSleepUntil.IsZero()
-			a.hostSleepUntil = time.Time{}
-			if wasOff || a.power.state == "standby" {
+			wasOff := a.isOwnerDisplayOffLocked(owner, now)
+			delete(a.hostSleeps, owner)
+			if a.lease.Owner == owner || !a.hasAnyLeaseLocked() {
+				a.hostSleepUntil = time.Time{}
+			}
+			a.wakeOwnerOutputsLocked(owner)
+			if canDPMS && (wasOff || a.power.state == "standby") {
 				if err := a.wakeDisplayLocked(); err != nil {
 					fail(w, 503, "DISPLAY_WAKE_FAILED")
 					return
@@ -1214,7 +1316,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.Owner))
+		reply(w, 200, a.statusForRequestLocked(owner, shared))
 	case "POST /v2/output/stop":
 		var in struct {
 			Connector string `json:"connector"`
@@ -1227,7 +1329,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, false, true) {
 			return
 		}
-		a.handleOutputStopLocked(w, in.Connector)
+		owner, _ := a.authenticateLocked(r)
+		a.handleOutputStopLocked(w, owner, a.isSharedRequest(r), in.Connector)
 	case "POST /v2/output/pair", "PUT /v2/output/apply":
 		var in outputRequest
 		if !readJSON(w, r, &in) {
@@ -1238,7 +1341,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, true, false) {
 			return
 		}
-		a.handleOutputLocked(w, in, route)
+		owner, _ := a.authenticateLocked(r)
+		a.handleOutputLocked(w, owner, a.isSharedRequest(r), in, route)
 	case "PUT /v1/display/power":
 		var in struct {
 			IdleSeconds *int `json:"idle_seconds"`
@@ -1275,14 +1379,20 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowIdleSettingLocked(r) && !a.allowControlLocked(w, r, false, true) {
 			return
 		}
-		a.hostSleepUntil = time.Time{}
+		owner, _ := a.authenticateLocked(r)
+		shared := a.isSharedRequest(r)
+		if !a.hasAnyLeaseLocked() || a.lease.Owner == owner {
+			a.hostSleepUntil = time.Time{}
+		}
+		delete(a.hostSleeps, owner)
+		a.wakeOwnerOutputsLocked(owner)
 		if err := a.wakeDisplayLocked(); err != nil {
 			fail(w, 503, "DISPLAY_WAKE_FAILED")
 			return
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.Owner))
+		reply(w, 200, a.statusForRequestLocked(owner, shared))
 	case "PUT /v1/host/presence":
 		var in struct {
 			State string `json:"state"`
@@ -1295,8 +1405,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, true, false) {
 			return
 		}
+		owner, _ := a.authenticateLocked(r)
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.Owner))
+		reply(w, 200, a.statusForRequestLocked(owner, a.isSharedRequest(r)))
 	case "POST /v1/video/pair":
 		var in struct {
 			VideoPort int `json:"video_port"`
@@ -1307,6 +1418,10 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if !a.allowControlLocked(w, r, true, false) {
+			return
+		}
+		if len(a.leases) > 0 {
+			fail(w, 409, "RECEIVER_IN_USE")
 			return
 		}
 		videoHost, ok := videoAddress(a.hostAddressLocked(), in.VideoPort)
@@ -1365,8 +1480,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, true, false) {
 			return
 		}
-		if a.hasOutputPlayersLocked() {
-			fail(w, 409, "PLAYER_BUSY")
+		if len(a.leases) > 0 || a.hasOutputPlayersLocked() {
+			fail(w, 409, "RECEIVER_IN_USE")
 			return
 		}
 		if a.externalCast != nil {
@@ -1478,7 +1593,27 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, false, true) {
 			return
 		}
+		owner, _ := a.authenticateLocked(r)
+		shared := a.isSharedRequest(r)
+		if a.leases[owner] != nil {
+			delete(a.hostSleeps, owner)
+			a.wakeOwnerOutputsLocked(owner)
+			a.clearOwnerOutputsLocked(owner)
+			if !a.hasOtherLeaseLocked(owner) {
+				a.saved.Paused = true
+				if e := a.persistLocked(); e != nil {
+					fail(w, 500, "SAVE_FAILED")
+					return
+				}
+				a.status.State = "paused"
+			}
+			a.updatePowerLocked()
+			a.publishLocked()
+			reply(w, 200, a.statusForRequestLocked(owner, shared))
+			return
+		}
 		a.hostSleepUntil = time.Time{}
+		a.wakeOwnerOutputsLocked("")
 		a.clearOutputsLocked()
 		a.stopLocked("paused")
 		if !a.lease.Explicit {
@@ -1491,7 +1626,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.Owner))
+		reply(w, 200, a.statusForRequestLocked(owner, shared))
 	case "POST /v3/update/fetch":
 		a.handleUpdateFetch(w, r)
 	case "POST /v3/update/stage":
@@ -1614,8 +1749,17 @@ func main() {
 		}()
 	}
 	a.refresh()
-	if a.controlOnly && !strings.HasPrefix(address, "127.0.0.1:") {
-		go a.watchReceiverReleases(ctx, runtime.GOOS)
+	if !a.controlOnly {
+		a.powerKey = newPowerKeyManager(a)
+		a.powerKey.Start(ctx)
+		go a.watchLocalCommandFile(ctx)
+	}
+	if !strings.HasPrefix(address, "127.0.0.1:") {
+		if a.controlOnly {
+			go a.watchReceiverReleases(ctx, runtime.GOOS)
+		} else {
+			go a.watchReceiverReleases(ctx, "linux")
+		}
 	}
 	refreshDone := make(chan struct{})
 	go func() {

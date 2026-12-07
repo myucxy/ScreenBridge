@@ -3,6 +3,8 @@ using System.Drawing.Drawing2D;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text.Json;
 using System.Diagnostics;
 using System.Text.RegularExpressions;
@@ -18,8 +20,15 @@ sealed class StandbyWindow : Form
     const Keys WindowShortcutModifiers = Keys.Control | Keys.Alt | Keys.Shift;
     const Keys MinimizeShortcut = WindowShortcutModifiers | Keys.M;
     const Keys ExitShortcut = WindowShortcutModifiers | Keys.Q;
+    const Keys PowerMenuShortcut = WindowShortcutModifiers | Keys.P;
+    const int PowerHotkeyId = 0x5342;
+    const int WmHotkey = 0x0312;
+    const uint ModAlt = 0x0001, ModControl = 0x0002, ModShift = 0x0004;
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] static extern bool RegisterHotKey(nint hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] static extern bool UnregisterHotKey(nint hWnd, int id);
     readonly ReceiverAgent agent;
     readonly bool lan;
+    readonly string[] relaunchForwardArgs;
     readonly string languagePath;
     bool chinese;
     readonly System.Windows.Forms.Timer timer = new() { Interval = 200 };
@@ -27,19 +36,30 @@ sealed class StandbyWindow : Form
     readonly TouchOverlay touchOverlay;
     readonly PairingCodeView pin = new() { Name = "PairingCode" };
     readonly ComboBox language = new() { Name = "Language", DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(24, 43, 68), ForeColor = Ink };
-    readonly LinkLabel updateLink = new() { AutoEllipsis = true, LinkColor = Accent, ActiveLinkColor = Ink, VisitedLinkColor = Accent, Visible = false, TextAlign = ContentAlignment.MiddleRight };
+    readonly Button powerButton = new() { Name = "PowerMenuButton", FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(20, 41, 66), ForeColor = Muted, Cursor = Cursors.Hand, TabStop = false };
+    readonly LinkLabel updateLink = new() { AutoEllipsis = true, LinkColor = Accent, ActiveLinkColor = Ink, VisitedLinkColor = Accent, Visible = false, TextAlign = ContentAlignment.MiddleRight, BackColor = Color.Transparent };
     static readonly Regex ReleaseTag = new(@"\Av(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z", RegexOptions.CultureInvariant);
     string? releaseTag;
+    string? releaseAsset;
+    string? releaseChecksum;
     string? releaseDownloadState;
+    string? releaseDownloadPath;
+    string currentVersion = "v0.4.0";
     readonly string? playerError;
     readonly Dictionary<(string Family, float Size, FontStyle Weight), Font> fonts = [];
+    readonly Dictionary<string, SecondaryStandbyWindow> secondaryWindows = new(StringComparer.OrdinalIgnoreCase);
+    readonly Dictionary<int, (nint Hwnd, Rectangle Bounds)> placedPlayers = [];
+    readonly HashSet<string> verifiedPlacedConnectors = new(StringComparer.OrdinalIgnoreCase);
     Font? languageFont;
     string[] addresses = [];
     DisplayRow[] outputs = [];
+    ActivePlayerRow[] activePlayers = [];
+    HashSet<string> sleepingConnectors = new(StringComparer.OrdinalIgnoreCase);
     string lastStatus = "";
     long lastPaintPage = -1;
     long nextNetworkCheck;
     int primaryDisplay;
+    string? primaryConnector;
     string? sessionState;
     bool available, busy, paired, playable;
     bool fullscreen;
@@ -47,13 +67,21 @@ sealed class StandbyWindow : Form
     bool showingPlayer;
     int playerPID;
     int visiblePlayerPID;
-    sealed record DisplayRow(int Number, string Port, int Width, int Height, double Refresh);
+    bool powerMenuVisible;
+    int powerMenuSelected;
+    long powerMenuExpiresTick;
+    PowerMenuOverlayForm? floatingPowerOsd;
 
-    internal StandbyWindow(ReceiverAgent agent, string root, bool lan, bool windowed, string? playerError)
+    internal sealed record DisplayRow(int Number, string Port, int Width, int Height, double Refresh, bool Primary, int X, int Y);
+    sealed record ActivePlayerRow(string Connector, int Pid, int X, int Y, int Width, int Height, string State);
+    static readonly string[] PowerMenuOptions = ["reboot", "poweroff", "exit", "cancel"];
+
+    internal StandbyWindow(ReceiverAgent agent, string root, bool lan, bool windowed, string? playerError, string[]? forwardArgs = null)
     {
         this.agent = agent;
         touchOverlay = new TouchOverlay(agent);
         this.lan = lan;
+        this.relaunchForwardArgs = forwardArgs ?? [];
         this.playerError = playerError;
         languagePath = Path.Combine(root, "language");
         chinese = CultureInfo.CurrentUICulture.TwoLetterISOLanguageName == "zh";
@@ -63,7 +91,7 @@ sealed class StandbyWindow : Form
             if (setting is "zh" or "en") chinese = setting == "zh";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
-        Text = T("屏桥接收端 · 开发预览", "ScreenBridge Receiver · Developer Preview");
+        Text = T("屏桥接收端 · Windows x64", "ScreenBridge Receiver · Windows x64");
         AutoScaleMode = AutoScaleMode.None;
         BackColor = Background;
         ForeColor = Ink;
@@ -82,53 +110,227 @@ sealed class StandbyWindow : Form
         language.SelectedIndexChanged += (_, _) =>
         {
             chinese = language.SelectedIndex == 0;
-            Text = T("屏桥接收端 · 开发预览", "ScreenBridge Receiver · Developer Preview");
+            Text = T("屏桥接收端 · Windows x64", "ScreenBridge Receiver · Windows x64");
             pin.AccessibleName = T("6 位配对码", "Six-digit pairing code");
             language.AccessibleName = T("界面语言", "Language");
+            powerButton.Text = T("电源", "Power");
             RefreshReleaseLink();
             try { File.WriteAllText(languagePath, chinese ? "zh" : "en"); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            SyncSecondaryWindows();
             Invalidate();
         };
-        updateLink.LinkClicked += (_, _) =>
-        {
-            if (releaseTag is null || busy) return;
-            if (releaseDownloadState is "ready" or "conflict")
-            {
-                try { Process.Start(new ProcessStartInfo(agent.DownloadDirectory) { UseShellExecute = true }); }
-                catch (System.ComponentModel.Win32Exception) { }
-                if (releaseDownloadState == "conflict") { releaseDownloadState = "failed"; RefreshReleaseLink(); }
-            }
-            else if (agent.QueueCommand(JsonSerializer.Serialize(new { download_release = releaseTag })))
-            {
-                releaseDownloadState = "downloading";
-                RefreshReleaseLink();
-            }
-        };
-        Controls.AddRange([pin, language, updateLink]);
+
+        powerButton.Text = T("电源", "Power");
+        powerButton.FlatAppearance.BorderColor = Color.FromArgb(43, 75, 105);
+        powerButton.FlatAppearance.BorderSize = 1;
+        powerButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(28, 62, 92);
+        powerButton.Click += (_, _) => OpenPowerMenu();
+
+        updateLink.LinkClicked += (_, _) => OnUpdateLinkClicked();
+        Controls.AddRange([pin, language, powerButton, updateLink]);
         if (!windowed) SetFullscreen(true);
-        timer.Tick += (_, _) => ReadStatus();
+        timer.Tick += (_, _) => { TickPowerMenu(); ReadStatus(); };
         pointerTimer.Tick += (_, _) => { UpdatePlaybackVisibility(); touchOverlay.Track(); };
         Shown += (_, _) => { ReadStatus(); timer.Start(); SyncPointerTimer(); };
         Resize += (_, _) => PlaceControls();
         DpiChanged += (_, _) => { PlaceControls(); Invalidate(); };
+        MouseDown += OnStandbyMouseDown;
         PlaceControls();
     }
 
     string T(string zh, string en) => chinese ? zh : en;
+
+    bool IsPrimarySleeping => primaryConnector is not null && sleepingConnectors.Contains(primaryConnector);
+
+    void OnUpdateLinkClicked()
+    {
+        if (releaseTag is null || busy || activePlayers.Length > 0) return;
+        if (releaseDownloadState == "ready" &&
+            !string.IsNullOrWhiteSpace(releaseAsset) &&
+            !string.IsNullOrWhiteSpace(releaseChecksum))
+        {
+            var expectedPath = Path.GetFullPath(Path.Combine(agent.DownloadDirectory, Path.GetFileName(releaseAsset)));
+            var downloadRoot = Path.GetFullPath(agent.DownloadDirectory).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (expectedPath.StartsWith(downloadRoot, StringComparison.OrdinalIgnoreCase) && File.Exists(expectedPath))
+            {
+                try
+                {
+                    // Lock read-only (FileShare.Read denies concurrent writes/deletes) across SHA-256 verification and launch.
+                    using var locked = new FileStream(expectedPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+                    var actualHash = Convert.ToHexString(SHA256.HashData(locked)).ToLowerInvariant();
+                    if (!CryptographicOperations.FixedTimeEquals(
+                            System.Text.Encoding.ASCII.GetBytes(actualHash),
+                            System.Text.Encoding.ASCII.GetBytes(releaseChecksum.ToLowerInvariant())))
+                    {
+                        releaseDownloadState = "failed";
+                        RefreshReleaseLink();
+                        return;
+                    }
+                    var psi = new ProcessStartInfo(expectedPath) { UseShellExecute = false };
+                    psi.ArgumentList.Add("--relaunch");
+                    foreach (var arg in relaunchForwardArgs) psi.ArgumentList.Add(arg);
+                    if (Process.Start(psi) is not null)
+                    {
+                        allowClose = true;
+                        Close();
+                        return;
+                    }
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    releaseDownloadState = "failed";
+                    RefreshReleaseLink();
+                    return;
+                }
+            }
+        }
+        if (releaseDownloadState is "ready" or "conflict")
+        {
+            try { Process.Start(new ProcessStartInfo(agent.DownloadDirectory) { UseShellExecute = true }); }
+            catch (System.ComponentModel.Win32Exception) { }
+            if (releaseDownloadState == "conflict") { releaseDownloadState = "failed"; RefreshReleaseLink(); }
+        }
+        else if (agent.QueueCommand(JsonSerializer.Serialize(new { download_release = releaseTag })))
+        {
+            releaseDownloadState = "downloading";
+            RefreshReleaseLink();
+        }
+    }
+
+    void OpenPowerMenu()
+    {
+        powerMenuVisible = true;
+        powerMenuSelected = 0;
+        powerMenuExpiresTick = Environment.TickCount64 + 5000;
+        SyncPowerMenuOverlay();
+        Invalidate();
+    }
+
+    void ClosePowerMenu()
+    {
+        if (!powerMenuVisible) return;
+        powerMenuVisible = false;
+        SyncPowerMenuOverlay();
+        Invalidate();
+    }
+
+    void CyclePowerMenu()
+    {
+        if (!powerMenuVisible)
+        {
+            OpenPowerMenu();
+            return;
+        }
+        powerMenuSelected = (powerMenuSelected + 1) % PowerMenuOptions.Length;
+        powerMenuExpiresTick = Environment.TickCount64 + 5000;
+        SyncPowerMenuOverlay();
+        Invalidate();
+    }
+
+    void ExecutePowerOption(string option)
+    {
+        ClosePowerMenu();
+        var shutdownExe = Path.Combine(Environment.SystemDirectory, "shutdown.exe");
+        switch (option)
+        {
+            case "reboot":
+                try { Process.Start(new ProcessStartInfo(shutdownExe, "/r /t 0") { CreateNoWindow = true, UseShellExecute = false }); }
+                catch (System.ComponentModel.Win32Exception) { }
+                break;
+            case "poweroff":
+                try { Process.Start(new ProcessStartInfo(shutdownExe, "/s /t 0") { CreateNoWindow = true, UseShellExecute = false }); }
+                catch (System.ComponentModel.Win32Exception) { }
+                break;
+            case "exit":
+                allowClose = true;
+                Close();
+                break;
+        }
+    }
+
+    void TickPowerMenu()
+    {
+        if (!powerMenuVisible) return;
+        if (Environment.TickCount64 >= powerMenuExpiresTick)
+        {
+            ClosePowerMenu();
+            return;
+        }
+        SyncPowerMenuOverlay();
+        Invalidate();
+    }
+
+    void SyncPowerMenuOverlay()
+    {
+        if (!powerMenuVisible || (!showingPlayer && Visible))
+        {
+            if (floatingPowerOsd is not null)
+            {
+                floatingPowerOsd.Close();
+                floatingPowerOsd.Dispose();
+                floatingPowerOsd = null;
+            }
+            return;
+        }
+        floatingPowerOsd ??= new PowerMenuOverlayForm(ExecutePowerOption, ClosePowerMenu);
+        var rem = (int)Math.Max(0, Math.Ceiling((powerMenuExpiresTick - Environment.TickCount64) / 1000.0));
+        floatingPowerOsd.UpdateState(chinese, powerMenuSelected, rem);
+        if (!floatingPowerOsd.Visible)
+        {
+            var area = Screen.FromControl(this).Bounds;
+            floatingPowerOsd.Location = new Point(area.Left + (area.Width - floatingPowerOsd.Width) / 2,
+                area.Top + (area.Height - floatingPowerOsd.Height) / 2);
+            floatingPowerOsd.Show();
+        }
+        floatingPowerOsd.BringToFront();
+    }
+
+    void OnStandbyMouseDown(object? sender, MouseEventArgs e)
+    {
+        if (!powerMenuVisible) return;
+        var rects = GetPowerMenuOptionRects();
+        for (var i = 0; i < rects.Length; i++)
+        {
+            if (rects[i].Contains(e.Location))
+            {
+                ExecutePowerOption(PowerMenuOptions[i]);
+                return;
+            }
+        }
+        ClosePowerMenu();
+    }
+
+    RectangleF[] GetPowerMenuOptionRects()
+    {
+        var scale = Math.Max(0.45f, Math.Min(ClientSize.Width / 1280f, ClientSize.Height / 720f));
+        var boxW = 440f * scale;
+        var boxH = 368f * scale;
+        var x0 = (ClientSize.Width - boxW) / 2f;
+        var y0 = (ClientSize.Height - boxH) / 2f;
+        var rowH = 50f * scale;
+        var gap = 10f * scale;
+        var startY = y0 + 106f * scale;
+        var padX = 32f * scale;
+        var rects = new RectangleF[PowerMenuOptions.Length];
+        for (var i = 0; i < PowerMenuOptions.Length; i++)
+            rects[i] = new RectangleF(x0 + padX, startY + i * (rowH + gap), boxW - padX * 2, rowH);
+        return rects;
+    }
 
     void RefreshReleaseLink()
     {
         updateLink.Text = releaseDownloadState switch
         {
             "downloading" => T($"正在下载 {releaseTag}…", $"Downloading {releaseTag}…"),
-            "ready" => T("已保存到程序目录 · 打开", "Saved next to this app · Open folder"),
-            "conflict" => T("请移走同名文件 · 打开目录", "Move the conflicting file · Open folder"),
-            "failed" => T("下载失败 · 重试", "Download failed · Retry"),
-            _ => T($"{releaseTag} 有更新 · 下载", $"{releaseTag} available · Download")
+            "ready" => T($"已验证 {releaseTag} · 点击重启升级", $"Verified {releaseTag} · Click to relaunch"),
+            "conflict" => T("请移走同名文件 · 打开目录", "Move conflicting file · Open folder"),
+            "busy" => T("连接使用中 · 空闲后可升级", "In use · Upgrade when idle"),
+            "failed" => T("下载失败 · 点击重试", "Download failed · Click to retry"),
+            _ => T($"新版本 {releaseTag} · 点击下载升级", $"New {releaseTag} · Click to upgrade")
         };
-        updateLink.Enabled = releaseDownloadState != "downloading";
-        updateLink.Visible = releaseTag is not null && !busy;
+        updateLink.Enabled = releaseDownloadState is not ("downloading" or "busy");
+        updateLink.Visible = releaseTag is not null && !busy && activePlayers.Length == 0 && !IsPrimarySleeping;
     }
 
     void ReadStatus()
@@ -141,10 +343,14 @@ sealed class StandbyWindow : Form
             available = false;
             sessionState = null;
             playerPID = 0;
+            activePlayers = [];
+            sleepingConnectors.Clear();
             releaseTag = null;
+            releaseDownloadPath = null;
             RefreshReleaseLink();
             pin.Text = "—";
             RestoreStandby();
+            CloseSecondaryWindows();
             SyncPointerTimer();
             Invalidate();
             return;
@@ -158,6 +364,7 @@ sealed class StandbyWindow : Form
             if (!addresses.SequenceEqual(current))
             {
                 addresses = current;
+                SyncSecondaryWindows();
                 Invalidate();
             }
         }
@@ -174,30 +381,99 @@ sealed class StandbyWindow : Form
             var details = json.RootElement;
             touchOverlay.SetTarget(details);
             available = true;
-            busy = details.TryGetProperty("usage", out var usage) && usage.GetString() == "busy";
-            var tag = details.TryGetProperty("receiver_release", out var release) && release.TryGetProperty("tag", out var valueTag) ? valueTag.GetString() : null;
-            releaseTag = tag is not null && ReleaseTag.IsMatch(tag) ? tag : null;
-            releaseDownloadState = releaseTag is not null && details.TryGetProperty("receiver_download", out var download) &&
-                download.TryGetProperty("tag", out var downloadTag) && downloadTag.GetString() == releaseTag &&
-                download.TryGetProperty("state", out var state) ? state.GetString() : null;
-            RefreshReleaseLink();
+            if (details.TryGetProperty("current_version", out var curVer) && !string.IsNullOrWhiteSpace(curVer.GetString()))
+            {
+                var raw = curVer.GetString()!.Split('-')[0];
+                currentVersion = raw.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? raw : $"v{raw}";
+            }
+            var usageStr = details.TryGetProperty("usage", out var usage) ? usage.GetString() : null;
+            busy = usageStr is "busy" or "shared";
+            releaseTag = null;
+            releaseAsset = null;
+            releaseChecksum = null;
+            if (details.TryGetProperty("receiver_release", out var release) && release.ValueKind == JsonValueKind.Object)
+            {
+                var tag = release.TryGetProperty("tag", out var valueTag) ? valueTag.GetString() : null;
+                if (tag is not null && ReleaseTag.IsMatch(tag))
+                {
+                    releaseTag = tag;
+                    releaseAsset = release.TryGetProperty("asset", out var aProp) ? aProp.GetString() : null;
+                    releaseChecksum = release.TryGetProperty("checksum", out var cProp) ? cProp.GetString() : null;
+                }
+            }
+            releaseDownloadState = null;
+            releaseDownloadPath = null;
+            if (releaseTag is not null && details.TryGetProperty("receiver_download", out var download) &&
+                download.TryGetProperty("tag", out var downloadTag) && downloadTag.GetString() == releaseTag)
+            {
+                releaseDownloadState = download.TryGetProperty("state", out var state) ? state.GetString() : null;
+                releaseDownloadPath = download.TryGetProperty("path", out var pathProp) ? pathProp.GetString() : null;
+            }
             paired = details.TryGetProperty("paired", out var pairing) && pairing.GetBoolean();
             sessionState = details.TryGetProperty("state", out var session) ? session.GetString() : null;
             playerPID = details.TryGetProperty("player_pid", out var process) && process.TryGetInt32(out var pid) ? pid : 0;
-            UpdatePlaybackVisibility();
-            SyncPointerTimer();
+
+            var nextPlayers = new List<ActivePlayerRow>();
+            if (details.TryGetProperty("active_players", out var playersProp) && playersProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var p in playersProp.EnumerateArray())
+                {
+                    var conn = p.TryGetProperty("connector", out var cp) ? cp.GetString() ?? "" : "";
+                    var pPid = p.TryGetProperty("pid", out var pp) && pp.TryGetInt32(out var pv) ? pv : 0;
+                    var px = p.TryGetProperty("x", out var xp) && xp.TryGetInt32(out var xv) ? xv : 0;
+                    var py = p.TryGetProperty("y", out var yp) && yp.TryGetInt32(out var yv) ? yv : 0;
+                    var pw = p.TryGetProperty("width", out var wp) && wp.TryGetInt32(out var wv) ? wv : 0;
+                    var ph = p.TryGetProperty("height", out var hp) && hp.TryGetInt32(out var hv) ? hv : 0;
+                    var pState = p.TryGetProperty("state", out var sp) ? sp.GetString() ?? "" : "";
+                    if (pPid > 0) nextPlayers.Add(new ActivePlayerRow(conn, pPid, px, py, pw, ph, pState));
+                }
+            }
+            activePlayers = [.. nextPlayers];
+
+            sleepingConnectors.Clear();
+            if (details.TryGetProperty("sleeping_connectors", out var sleepProp) && sleepProp.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in sleepProp.EnumerateArray())
+                {
+                    var conn = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(conn)) sleepingConnectors.Add(conn);
+                }
+            }
+
             playable = details.TryGetProperty("playback_supported", out var support) && support.GetBoolean();
             pin.Text = details.TryGetProperty("pin", out var value) && value.GetString() is { Length: 6 } code ? code : "—";
             outputs = details.TryGetProperty("displays", out var displays) && displays.ValueKind == JsonValueKind.Array
                 ? displays.EnumerateArray().Select(display =>
             {
                 var mode = display.GetProperty("current");
-                return new DisplayRow(display.TryGetProperty("number", out var number) ? number.GetInt32() : 0,
-                    display.GetProperty("connector").GetString() ?? "", mode.GetProperty("width").GetInt32(),
-                    mode.GetProperty("height").GetInt32(), mode.GetProperty("rate").GetDouble());
+                return new DisplayRow(
+                    display.TryGetProperty("number", out var number) ? number.GetInt32() : 0,
+                    display.GetProperty("connector").GetString() ?? "",
+                    mode.GetProperty("width").GetInt32(),
+                    mode.GetProperty("height").GetInt32(),
+                    mode.GetProperty("rate").GetDouble(),
+                    display.TryGetProperty("primary", out var isPrim) && isPrim.GetBoolean(),
+                    display.TryGetProperty("x", out var dx) ? dx.GetInt32() : 0,
+                    display.TryGetProperty("y", out var dy) ? dy.GetInt32() : 0);
             }).OrderBy(display => display.Number).ToArray() : [];
-            primaryDisplay = details.TryGetProperty("display", out var primary) && primary.TryGetProperty("number", out var primaryNumber)
-                ? primaryNumber.GetInt32() : 0;
+            var primRow = outputs.FirstOrDefault(o => o.Primary) ?? outputs.FirstOrDefault();
+            primaryDisplay = primRow?.Number ?? 0;
+            primaryConnector = primRow?.Port;
+            if (fullscreen && primRow is not null && primRow.Width >= 320 && primRow.Height >= 240)
+            {
+                var targetBounds = new Rectangle(primRow.X, primRow.Y, primRow.Width, primRow.Height);
+                if (Bounds != targetBounds) Bounds = targetBounds;
+            }
+
+            var primarySleeping = IsPrimarySleeping;
+            pin.Visible = !primarySleeping;
+            language.Visible = !primarySleeping;
+            powerButton.Visible = !primarySleeping;
+            RefreshReleaseLink();
+
+            UpdatePlaybackVisibility();
+            SyncSecondaryWindows();
+            SyncPointerTimer();
             lastStatus = content;
             Invalidate();
         }
@@ -207,7 +483,8 @@ sealed class StandbyWindow : Form
 
     void SyncPointerTimer()
     {
-        var active = agent.Running && (touchOverlay.HasTarget || sessionState is "starting" or "rendering_unverified" or "streaming");
+        var anyActivePlayer = activePlayers.Length > 0 || sessionState is "starting" or "rendering_unverified" or "streaming";
+        var active = agent.Running && (touchOverlay.HasTarget || anyActivePlayer);
         if (active && !pointerTimer.Enabled) pointerTimer.Start();
         else if (!active && pointerTimer.Enabled) pointerTimer.Stop();
     }
@@ -220,22 +497,103 @@ sealed class StandbyWindow : Form
         TopMost = fullscreen;
         Show();
         if (fullscreen) TouchOverlay.RaiseCover(Handle);
+        SyncPowerMenuOverlay();
     }
 
     void UpdatePlaybackVisibility()
     {
-        if (sessionState is not ("rendering_unverified" or "streaming"))
+        // Position every active Moonlight window onto its exact target monitor coordinates BEFORE revealing it.
+        var livePids = new HashSet<int>();
+        var nextVerified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        ActivePlayerRow? primaryActive = null;
+        foreach (var player in activePlayers)
+        {
+            if (player.State is not ("starting" or "rendering_unverified" or "streaming")) continue;
+            livePids.Add(player.Pid);
+            var hwnd = TouchOverlay.FindPlaybackWindow(player.Pid);
+            if (hwnd != 0 && player.Width >= 2 && player.Height >= 2)
+            {
+                var targetRect = new Rectangle(player.X, player.Y, player.Width, player.Height);
+                var placed = placedPlayers.TryGetValue(player.Pid, out var prev) && prev.Hwnd == hwnd && prev.Bounds == targetRect;
+                if (!placed)
+                {
+                    placed = TouchOverlay.PlacePlaybackWindow(hwnd, targetRect.X, targetRect.Y, targetRect.Width, targetRect.Height);
+                    if (placed) placedPlayers[player.Pid] = (hwnd, targetRect);
+                }
+                if (placed && player.State is ("rendering_unverified" or "streaming"))
+                {
+                    nextVerified.Add(player.Connector);
+                    if (primaryConnector is not null && string.Equals(player.Connector, primaryConnector, StringComparison.OrdinalIgnoreCase))
+                        primaryActive = player;
+                }
+            }
+        }
+        foreach (var stalePid in placedPlayers.Keys.Where(k => !livePids.Contains(k)).ToArray())
+            placedPlayers.Remove(stalePid);
+
+        if (!verifiedPlacedConnectors.SetEquals(nextVerified))
+        {
+            verifiedPlacedConnectors.Clear();
+            foreach (var c in nextVerified) verifiedPlacedConnectors.Add(c);
+            SyncSecondaryWindows();
+        }
+
+        // Determine if the primary monitor itself should reveal a verified-placed player window.
+        var primaryPid = primaryActive?.Pid ?? (activePlayers.Length == 0 && sessionState is ("rendering_unverified" or "streaming") ? playerPID : 0);
+        if (primaryPid <= 0)
         {
             RestoreStandby();
             return;
         }
-        if (showingPlayer && visiblePlayerPID == playerPID) return;
+        if (showingPlayer && visiblePlayerPID == primaryPid) return;
         RestoreStandby();
-        var window = TouchOverlay.FindPlaybackWindow(playerPID);
-        if (window == 0 || !TouchOverlay.RevealPlayback(Handle,window,fullscreen)) return;
+        var window = TouchOverlay.FindPlaybackWindow(primaryPid);
+        if (window == 0 || !TouchOverlay.RevealPlayback(Handle, window, fullscreen)) return;
         showingPlayer = true;
-        visiblePlayerPID = playerPID;
+        visiblePlayerPID = primaryPid;
         if (!fullscreen) Hide();
+        SyncPowerMenuOverlay();
+    }
+
+    void SyncSecondaryWindows()
+    {
+        if (!fullscreen)
+        {
+            CloseSecondaryWindows();
+            return;
+        }
+        // Only remove a secondary monitor cover AFTER Moonlight's SDL window is verified placed on that monitor.
+        var targets = outputs
+            .Where(o => !o.Primary && !string.IsNullOrWhiteSpace(o.Port) && !verifiedPlacedConnectors.Contains(o.Port))
+            .ToDictionary(o => o.Port, StringComparer.OrdinalIgnoreCase);
+
+        foreach (var obsolete in secondaryWindows.Keys.Where(k => !targets.ContainsKey(k)).ToArray())
+        {
+            secondaryWindows[obsolete].Close();
+            secondaryWindows[obsolete].Dispose();
+            secondaryWindows.Remove(obsolete);
+        }
+        foreach (var (connector, row) in targets)
+        {
+            if (!secondaryWindows.TryGetValue(connector, out var sec))
+            {
+                sec = new SecondaryStandbyWindow();
+                secondaryWindows[connector] = sec;
+            }
+            var sleeping = sleepingConnectors.Contains(connector);
+            sec.UpdateContent(row, pin.Text, addresses, chinese, currentVersion, sleeping);
+            if (!sec.Visible) sec.Show();
+        }
+    }
+
+    void CloseSecondaryWindows()
+    {
+        foreach (var sec in secondaryWindows.Values)
+        {
+            sec.Close();
+            sec.Dispose();
+        }
+        secondaryWindows.Clear();
     }
 
     string[] GetAddresses()
@@ -257,15 +615,12 @@ sealed class StandbyWindow : Form
     {
         var scale = Math.Max(0.01f, Math.Min(ClientSize.Width / 1280f, ClientSize.Height / 720f));
         var canvasLeft = (ClientSize.Width - 1280 * scale) / 2;
-        // The Wyse canvas has a centered 1040-unit content column with 120-unit margins.
         return (scale, canvasLeft + 120 * scale, (ClientSize.Height - 720 * scale) / 2);
     }
 
     void PlaceControls()
     {
         var (scale, left, top) = Canvas();
-        // Fill the full lower inner screen panel (Y=220..304 inside 180..310) so all 6 digits have generous
-        // top/bottom breathing room and never clip at any DPI (100%-250%) or text-scale setting.
         pin.SetBounds(
             (int)Math.Round(left + 796 * scale),
             (int)Math.Round(top + 220 * scale),
@@ -278,14 +633,21 @@ sealed class StandbyWindow : Form
             var old = languageFont;
             languageFont = new Font("Segoe UI", langFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
             language.Font = languageFont;
+            powerButton.Font = languageFont;
             old?.Dispose();
         }
         var langWidth = Math.Max(100, (int)Math.Round(150 * scale));
         var langRight = (int)Math.Round(left + 1040 * scale);
         language.SetBounds(langRight - langWidth, (int)Math.Round(top + 54 * scale), langWidth, language.Height);
+        var powerWidth = Math.Max(64, (int)Math.Round(84 * scale));
+        powerButton.SetBounds(language.Left - powerWidth - Math.Max(6, (int)Math.Round(10 * scale)),
+            language.Top, powerWidth, language.Height);
+
+        // Place upgrade link in the bottom-right footer right above the version badge.
         updateLink.Font = languageFont;
-        updateLink.SetBounds(langRight - Math.Max(112, (int)Math.Round(224 * scale)),
-            language.Bottom + Math.Max(2, (int)Math.Round(3 * scale)), Math.Max(112, (int)Math.Round(224 * scale)), language.Height);
+        var updateWidth = Math.Max(180, (int)Math.Round(390 * scale));
+        var updateHeight = Math.Max(22, (int)Math.Round(28 * scale));
+        updateLink.SetBounds(langRight - updateWidth, (int)Math.Round(top + 646 * scale), updateWidth, updateHeight);
     }
 
     protected override void OnPaint(PaintEventArgs args)
@@ -293,6 +655,13 @@ sealed class StandbyWindow : Form
         base.OnPaint(args);
         if (ClientSize.Width == 0 || ClientSize.Height == 0) return;
         var surface = args.Graphics;
+        if (IsPrimarySleeping)
+        {
+            using var black = new SolidBrush(Color.Black);
+            surface.FillRectangle(black, ClientRectangle);
+            if (powerMenuVisible) DrawPowerMenu(surface);
+            return;
+        }
         using (var background = new LinearGradientBrush(ClientRectangle, Color.FromArgb(11, 27, 48), Color.FromArgb(7, 16, 30), LinearGradientMode.Vertical))
             surface.FillRectangle(background, ClientRectangle);
         var (scale, left, top) = Canvas();
@@ -345,7 +714,7 @@ sealed class StandbyWindow : Form
         var badge = !available ? T("接收服务", "Receiver service") : busy ? T("使用中", "In use") :
             paired ? T("已配对", "Paired") : T("首次连接", "First connection");
         var hint = !agent.Running ? T("请检查本机 TCP 47995 是否被占用。", "Check whether local TCP port 47995 is already in use.") :
-            lan ? T("在 Windows 添加此接收端，输入右侧配对码。", "Add this receiver in ScreenBridge on Windows using the code on the right.") :
+            lan ? T("在 Windows 添加此接收端，输入右侧配对码。多显示器支持多主机共享。", "Add this receiver in ScreenBridge on Windows. Multiple displays support per-display sharing.") :
             T("本机联调模式仅允许本机连接。", "Loopback testing accepts connections from this computer only.");
         Box(0, 207, 7, 7, Accent);
         TextAt(badge, 18, 195, 680, 32, 19, Accent, FontStyle.Bold);
@@ -384,17 +753,71 @@ sealed class StandbyWindow : Form
 
         void ShortcutAt(string action, Keys shortcut, float x)
         {
-            TextAt(action, x, 600, 168, 36, 24, Ink);
-            TextAt($"Ctrl + Alt + Shift + {shortcut & Keys.KeyCode}", x + 180, 600, 320, 36, 24, Muted, mono: true);
+            TextAt(action, x, 600, 130, 32, 19, Ink);
+            TextAt($"Ctrl+Alt+Shift+{shortcut & Keys.KeyCode}", x + 132, 600, 210, 32, 18, Muted, mono: true);
         }
         ShortcutAt(T("最小化", "Minimize"), MinimizeShortcut, 0);
-        ShortcutAt(T("退出接收端", "Exit receiver"), ExitShortcut, 532);
+        ShortcutAt(T("电源菜单", "Power menu"), PowerMenuShortcut, 355);
+        ShortcutAt(T("退出接收端", "Exit"), ExitShortcut, 710);
 
-        Box(0, 642, 1040, 1, ColorTranslator.FromHtml("#27425d"));
+        Box(0, 640, 1040, 1, ColorTranslator.FromHtml("#27425d"));
         var status = playerError is not null ? T("播放器校验或准备失败", "Player setup failed verification") : playable
-            ? T("单屏播放预览 · H.264 硬解", "Single-display preview · H.264 hardware decoding") : T("配对预览 · 播放不可用", "Pairing preview · Playback unavailable");
-        TextAt(status, 0, 659, 800, 30, 17, Muted);
-        TextAt("Windows x64", 815, 659, 225, 30, 17, Muted, align: StringAlignment.Far);
+            ? T("多屏接收 · 多主机共享 · 硬件解码", "Multi-display receiver · Shared hosts · Hardware decode") : T("配对模式 · 播放不可用", "Pairing mode · Playback unavailable");
+        TextAt(status, 0, 658, 620, 30, 16, Muted);
+        var versionY = updateLink.Visible ? 677f : 658f;
+        var versionSize = updateLink.Visible ? 13.5f : 16f;
+        TextAt($"{currentVersion} · Windows x64", 650, versionY, 390, 26, versionSize, Muted, align: StringAlignment.Far);
+
+        surface.ResetTransform();
+        if (powerMenuVisible) DrawPowerMenu(surface);
+    }
+
+    void DrawPowerMenu(Graphics surface)
+    {
+        using var scrim = new SolidBrush(Color.FromArgb(185, 4, 10, 20));
+        surface.FillRectangle(scrim, ClientRectangle);
+        var scale = Math.Max(0.45f, Math.Min(ClientSize.Width / 1280f, ClientSize.Height / 720f));
+        var boxW = 440f * scale;
+        var boxH = 368f * scale;
+        var x0 = (ClientSize.Width - boxW) / 2f;
+        var y0 = (ClientSize.Height - boxH) / 2f;
+        using var panelBg = new SolidBrush(Color.FromArgb(16, 34, 56));
+        using var borderPen = new Pen(Accent, Math.Max(2f, 2f * scale));
+        surface.FillRectangle(panelBg, x0, y0, boxW, boxH);
+        surface.DrawRectangle(borderPen, x0, y0, boxW, boxH);
+
+        var rem = (int)Math.Max(0, Math.Ceiling((powerMenuExpiresTick - Environment.TickCount64) / 1000.0));
+        using var titleFont = new Font("Segoe UI", Math.Max(14f, 24f * scale), FontStyle.Bold, GraphicsUnit.Pixel);
+        using var subFont = new Font("Segoe UI", Math.Max(10f, 13.5f * scale), FontStyle.Regular, GraphicsUnit.Pixel);
+        using var optFont = new Font("Segoe UI", Math.Max(12f, 19f * scale), FontStyle.Regular, GraphicsUnit.Pixel);
+        using var optBold = new Font("Segoe UI", Math.Max(12f, 19f * scale), FontStyle.Bold, GraphicsUnit.Pixel);
+        using var inkBrush = new SolidBrush(Ink);
+        using var mutedBrush = new SolidBrush(Muted);
+        using var centerFmt = new StringFormat { Alignment = StringAlignment.Center };
+        using var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+
+        surface.DrawString(T("电源选项", "Power Options"), titleFont, inkBrush, new RectangleF(x0, y0 + 22f * scale, boxW, 34f * scale), centerFmt);
+        surface.DrawString(T($"方向键/点击切换 · Enter 确认 · {rem} 秒后自动关闭", $"Arrows/Click switch · Enter confirm · {rem}s"),
+            subFont, mutedBrush, new RectangleF(x0, y0 + 62f * scale, boxW, 24f * scale), centerFmt);
+
+        var rects = GetPowerMenuOptionRects();
+        for (var i = 0; i < PowerMenuOptions.Length; i++)
+        {
+            var sel = i == powerMenuSelected;
+            using var rowBg = new SolidBrush(sel ? Color.FromArgb(27, 69, 87) : Color.FromArgb(20, 41, 66));
+            using var rowBorder = new Pen(sel ? Accent : Color.FromArgb(43, 75, 105), sel ? Math.Max(2f, 2f * scale) : 1f);
+            surface.FillRectangle(rowBg, rects[i]);
+            surface.DrawRectangle(rowBorder, rects[i].X, rects[i].Y, rects[i].Width, rects[i].Height);
+            var label = PowerMenuOptions[i] switch
+            {
+                "reboot" => T("重启电脑", "Reboot"),
+                "poweroff" => T("关闭电脑", "Power Off"),
+                "exit" => T("退出接收端", "Exit Receiver"),
+                _ => T("取消", "Cancel")
+            };
+            var textRect = new RectangleF(rects[i].X + 16f * scale, rects[i].Y, rects[i].Width - 24f * scale, rects[i].Height);
+            surface.DrawString((sel ? "▶  " : "    ") + label, sel ? optBold : optFont, inkBrush, textRect, leftFmt);
+        }
     }
 
     void SetFullscreen(bool enabled)
@@ -411,14 +834,62 @@ sealed class StandbyWindow : Form
             Size = new Size(Math.Min(900, area.Width), Math.Min(540, area.Height));
             Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + (area.Height - Height) / 2);
         }
+        SyncSecondaryWindows();
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        RegisterHotKey(Handle, PowerHotkeyId, ModControl | ModAlt | ModShift, (uint)Keys.P);
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        UnregisterHotKey(Handle, PowerHotkeyId);
+        base.OnHandleDestroyed(e);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmHotkey && m.WParam.ToInt32() == PowerHotkeyId)
+        {
+            if (powerMenuVisible) CyclePowerMenu();
+            else OpenPowerMenu();
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
+        if (powerMenuVisible)
+        {
+            switch (keyData)
+            {
+                case Keys.Down:
+                case Keys.Tab:
+                case PowerMenuShortcut:
+                    CyclePowerMenu();
+                    return true;
+                case Keys.Up:
+                    powerMenuSelected = (powerMenuSelected - 1 + PowerMenuOptions.Length) % PowerMenuOptions.Length;
+                    powerMenuExpiresTick = Environment.TickCount64 + 5000;
+                    Invalidate();
+                    return true;
+                case Keys.Enter:
+                case Keys.Space:
+                    ExecutePowerOption(PowerMenuOptions[powerMenuSelected]);
+                    return true;
+                case Keys.Escape:
+                    ClosePowerMenu();
+                    return true;
+            }
+        }
         switch (keyData)
         {
             case WindowShortcutModifiers | Keys.F: SetFullscreen(!fullscreen); return true;
             case MinimizeShortcut: WindowState = FormWindowState.Minimized; return true;
+            case PowerMenuShortcut: OpenPowerMenu(); return true;
             case ExitShortcut: Close(); return true;
             default: return base.ProcessCmdKey(ref message, keyData);
         }
@@ -441,6 +912,8 @@ sealed class StandbyWindow : Form
         {
             timer.Dispose();
             pointerTimer.Dispose();
+            CloseSecondaryWindows();
+            floatingPowerOsd?.Dispose();
             touchOverlay.Suspend();
             touchOverlay.Dispose();
             languageFont?.Dispose();
@@ -449,9 +922,176 @@ sealed class StandbyWindow : Form
         base.Dispose(disposing);
     }
 
-    // Owner-drawn DPI-invariant pairing code view (keeps Label accessibility/Name="PairingCode"
-    // while painting via GDI+ GraphicsUnit.Pixel with automatic fit-to-bounds measurement so
-    // High-DPI 125%-250% or Windows Text Size scaling can never clip the bottom of the 6 digits).
+    sealed class SecondaryStandbyWindow : Form
+    {
+        DisplayRow? row;
+        string pinText = "—";
+        string[] ipList = [];
+        bool zh;
+        string ver = "v0.4.0";
+        bool sleeping;
+
+        internal SecondaryStandbyWindow()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            DoubleBuffered = true;
+            BackColor = Background;
+        }
+
+        internal void UpdateContent(DisplayRow display, string pin, string[] ips, bool chinese, string version, bool isSleeping)
+        {
+            var nextBounds = new Rectangle(display.X, display.Y, Math.Max(320, display.Width), Math.Max(240, display.Height));
+            if (Bounds != nextBounds) Bounds = nextBounds;
+            row = display;
+            pinText = pin;
+            ipList = ips;
+            zh = chinese;
+            ver = version;
+            sleeping = isSleeping;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            if (sleeping)
+            {
+                using var black = new SolidBrush(Color.Black);
+                g.FillRectangle(black, ClientRectangle);
+                return;
+            }
+            using (var bg = new LinearGradientBrush(ClientRectangle, Color.FromArgb(11, 27, 48), Color.FromArgb(7, 16, 30), LinearGradientMode.Vertical))
+                g.FillRectangle(bg, ClientRectangle);
+            var scale = Math.Max(0.35f, Math.Min(ClientSize.Width / 1280f, ClientSize.Height / 720f));
+            g.TranslateTransform((ClientSize.Width - 1040 * scale) / 2f, (ClientSize.Height - 720 * scale) / 2f);
+            g.ScaleTransform(scale, scale);
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+            using var titleFont = new Font("Segoe UI", 42f, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var subFont = new Font("Segoe UI", 20f, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var pinFont = new Font("Consolas", 42f, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var smallFont = new Font("Segoe UI", 16f, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var ink = new SolidBrush(Ink);
+            using var muted = new SolidBrush(Muted);
+            using var accent = new SolidBrush(Accent);
+            using var far = new StringFormat { Alignment = StringAlignment.Far };
+
+            var num = row?.Number ?? 2;
+            g.DrawString(zh ? "屏桥 · 扩展显示器" : "ScreenBridge · Display", titleFont, ink, 0, 210);
+            g.DrawString(zh ? $"显示器 {num} · {row?.Port}" : $"DISPLAY {num} · {row?.Port}", subFont, muted, new RectangleF(600, 56, 440, 32), far);
+            g.DrawString(zh ? "等待 Windows 主机连接此屏幕" : "Ready for a Windows host to connect", subFont, muted, 0, 286);
+            g.DrawString(zh ? $"配对码：{pinText}" : $"Pairing code: {pinText}", pinFont, accent, 0, 360);
+            var mode = row is not null ? $"{row.Width} × {row.Height}" + (row.Refresh > 0 ? $" · {row.Refresh:0.##} Hz" : "") : "";
+            var ip = ipList.FirstOrDefault() ?? "";
+            g.DrawString($"{ip}   {mode}", smallFont, muted, 0, 658);
+            g.DrawString($"{ver} · Windows x64", smallFont, muted, new RectangleF(640, 658, 400, 28), far);
+        }
+    }
+
+    sealed class PowerMenuOverlayForm : Form
+    {
+        readonly Action<string> onExecute;
+        readonly Action onClose;
+        bool zh = true;
+        int selected;
+        int remaining = 5;
+
+        internal PowerMenuOverlayForm(Action<string> onExecute, Action onClose)
+        {
+            this.onExecute = onExecute;
+            this.onClose = onClose;
+            FormBorderStyle = FormBorderStyle.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            KeyPreview = true;
+            DoubleBuffered = true;
+            Size = new Size(440, 368);
+            BackColor = Color.FromArgb(16, 34, 56);
+            MouseDown += (_, e) =>
+            {
+                for (var i = 0; i < PowerMenuOptions.Length; i++)
+                {
+                    var r = new Rectangle(32, 106 + i * 60, Width - 64, 50);
+                    if (r.Contains(e.Location)) { this.onExecute(PowerMenuOptions[i]); return; }
+                }
+                this.onClose();
+            };
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            switch (keyData)
+            {
+                case Keys.Down:
+                case Keys.Tab:
+                    selected = (selected + 1) % PowerMenuOptions.Length;
+                    Invalidate();
+                    return true;
+                case Keys.Up:
+                    selected = (selected - 1 + PowerMenuOptions.Length) % PowerMenuOptions.Length;
+                    Invalidate();
+                    return true;
+                case Keys.Enter:
+                case Keys.Space:
+                    onExecute(PowerMenuOptions[selected]);
+                    return true;
+                case Keys.Escape:
+                    onClose();
+                    return true;
+                default:
+                    return base.ProcessCmdKey(ref msg, keyData);
+            }
+        }
+
+        internal void UpdateState(bool chinese, int sel, int remSec)
+        {
+            zh = chinese;
+            selected = sel;
+            remaining = remSec;
+            Invalidate();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var g = e.Graphics;
+            using var border = new Pen(Accent, 2f);
+            g.DrawRectangle(border, 1, 1, Width - 2, Height - 2);
+            using var tf = new Font("Segoe UI", 24f, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var sf = new Font("Segoe UI", 13.5f, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var of = new Font("Segoe UI", 19f, FontStyle.Regular, GraphicsUnit.Pixel);
+            using var ob = new Font("Segoe UI", 19f, FontStyle.Bold, GraphicsUnit.Pixel);
+            using var ink = new SolidBrush(Ink);
+            using var muted = new SolidBrush(Muted);
+            using var center = new StringFormat { Alignment = StringAlignment.Center };
+            using var left = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
+            g.DrawString(zh ? "电源选项" : "Power Options", tf, ink, new RectangleF(0, 22, Width, 34), center);
+            g.DrawString(zh ? $"点击选择 · {remaining} 秒后自动关闭" : $"Click to choose · {remaining}s", sf, muted, new RectangleF(0, 62, Width, 24), center);
+            for (var i = 0; i < PowerMenuOptions.Length; i++)
+            {
+                var r = new Rectangle(32, 106 + i * 60, Width - 64, 50);
+                var isSel = i == selected;
+                using var bg = new SolidBrush(isSel ? Color.FromArgb(27, 69, 87) : Color.FromArgb(20, 41, 66));
+                using var pen = new Pen(isSel ? Accent : Color.FromArgb(43, 75, 105), isSel ? 2f : 1f);
+                g.FillRectangle(bg, r);
+                g.DrawRectangle(pen, r);
+                var label = PowerMenuOptions[i] switch
+                {
+                    "reboot" => zh ? "重启电脑" : "Reboot",
+                    "poweroff" => zh ? "关闭电脑" : "Power Off",
+                    "exit" => zh ? "退出接收端" : "Exit Receiver",
+                    _ => zh ? "取消" : "Cancel"
+                };
+                g.DrawString((isSel ? "▶  " : "    ") + label, isSel ? ob : of, ink, new Rectangle(r.X + 16, r.Y, r.Width - 24, r.Height), left);
+            }
+        }
+    }
+
     sealed class PairingCodeView : Label
     {
         float targetFontPixels = 44f;
@@ -505,7 +1145,6 @@ sealed class StandbyWindow : Form
             };
             format.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
 
-            // Measure and shrink proportionally if needed so every glyph fits inside bounds with margin.
             var font = new Font("Consolas", px, FontStyle.Bold, GraphicsUnit.Pixel);
             try
             {

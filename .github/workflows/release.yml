@@ -165,21 +165,7 @@ jobs:
             throw 'Missing bundled Windows setup payloads (assets/windows-setup/capture.zip and driver.zip).'
           }
           $setupAssets = Join-Path $PWD 'assets/windows-setup'
-          # 1. All-in-one portable single-file executable (embeds Sunshine + virtual display driver for standalone use & self-update)
-          $portableArgs = @(
-            'publish', 'host/ScreenBridge/ScreenBridge.csproj',
-            '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
-            '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
-            '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None',
-            "-p:WyseSetupAssets=$setupAssets",
-            "-p:ScreenBridgePairingHelper=$helper", "-p:Version=$env:VERSION", '-o', 'dist/windows'
-          )
-          dotnet @portableArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $portableExe = Join-Path $PWD "dist/windows/ScreenBridge-$env:VERSION-Windows-x64.exe"
-          Rename-Item -LiteralPath 'dist/windows/ScreenBridge.exe' -NewName "ScreenBridge-$env:VERSION-Windows-x64.exe"
-
-          # 2. Slim executable + {app}\deps\ (capture.zip + driver.zip) for Setup installer (zero payload duplication)
+          # Build slim executable + {app}\deps\ (capture.zip + driver.zip) for Setup installer (installer-only release).
           $setupStage = Join-Path $PWD 'work/windows-setup-stage'
           $setupArgs = @(
             'publish', 'host/ScreenBridge/ScreenBridge.csproj',
@@ -192,6 +178,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $setupExe = Join-Path $setupStage 'ScreenBridge.exe'
 
+          New-Item -ItemType Directory -Path 'dist/windows' -Force | Out-Null
           $iscc = @(
             (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
@@ -292,9 +279,9 @@ jobs:
             debs=(screenbridge-receiver_*_amd64.deb)
             exes=(*.exe)
             apks=(*.apk)
-            [[ "${#debs[@]}" == 1 && "${#exes[@]}" == 3 && "${#apks[@]}" == 1 ]]
+            [[ "${#debs[@]}" == 1 && "${#exes[@]}" == 2 && "${#apks[@]}" == 1 ]]
             echo "# min_capture_version: 2026.914.233613" > SHA256SUMS.txt
-            sha256sum -- "ScreenBridge-${VERSION}-Setup-x64.exe" "ScreenBridge-${VERSION}-Windows-x64.exe" \
+            sha256sum -- "ScreenBridge-${VERSION}-Setup-x64.exe" \
               "ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe" \
               "ScreenBridge-Receiver-${VERSION}-Android-arm64.apk" "${debs[0]}" >> SHA256SUMS.txt
             cat SHA256SUMS.txt
@@ -356,7 +343,7 @@ jobs:
           if [[ "${VERSION}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          ASSETS=("dist/ScreenBridge-${VERSION}-Setup-x64.exe" "dist/ScreenBridge-${VERSION}-Windows-x64.exe"
+          ASSETS=("dist/ScreenBridge-${VERSION}-Setup-x64.exe"
             "dist/ScreenBridge-Receiver-${VERSION}-Windows-x64-Preview.exe"
             "dist/ScreenBridge-Receiver-${VERSION}-Android-arm64.apk" "${debs[0]}"
             dist/SHA256SUMS.txt dist/SHA256SUMS.txt.sig)

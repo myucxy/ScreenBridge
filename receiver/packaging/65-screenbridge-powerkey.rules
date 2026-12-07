@@ -1,0 +1,3 @@
+# Grant ScreenBridge receiver session users read-only access ONLY to ACPI/platform
+# power button evdev nodes — never keyboards, mice, or touchpads.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="*Power Button*", ENV{ID_INPUT_KEYBOARD}!="1", GROUP="screenbridge-update", MODE="0440"

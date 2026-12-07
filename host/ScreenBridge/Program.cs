@@ -158,6 +158,8 @@ sealed partial class MainWindow : Form
     int _handledUnlockSequence;
     long _unlockGraceUntil;
     bool _cleanedUp;
+    bool _allowExit;
+    bool _trayCloseTipShown;
 
     readonly DisplayGrid _outputList=new(){Width=580,Height=156,AllowUserToAddRows=false,AllowUserToDeleteRows=false,
         AllowUserToResizeRows=false,RowHeadersVisible=false,SelectionMode=DataGridViewSelectionMode.FullRowSelect,
@@ -225,9 +227,24 @@ sealed partial class MainWindow : Form
         var trayConnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(!_userBusy)await Act(ConnectFromTray,userAction:true);});
         var trayDisconnect=_trayMenu.Items.Add("",null,async (_,_)=>{if(_connectCancellation is { } run)run.Cancel();else if(!_userBusy)await Act(DisconnectAllAsync,userAction:true);});
         var prepare=_trayMenu.Items.Add("",null,async (_,_)=>{Open();await Act(()=>PrepareWindows(SelectedLayout,installDriver:true),userAction:true);});
-        var exit=_trayMenu.Items.Add("",null,(_,_)=>{_tray.Visible=false;Application.Exit();});_tray.ContextMenuStrip=_trayMenu;
+        var exit=_trayMenu.Items.Add("",null,(_,_)=>{_allowExit=true;_tray.Visible=false;Application.Exit();});_tray.ContextMenuStrip=_trayMenu;
         _translate.Add(()=>{Text=_tray.Text=UiLanguage.Text("屏桥 · ScreenBridge","ScreenBridge");open.Text=UiLanguage.Text("打开","Open");trayConnect.Text=UiLanguage.Text("连接默认方案","Connect default plan");trayDisconnect.Text=UiLanguage.Text("断开","Disconnect");prepare.Text=UiLanguage.Text("一键准备 Windows","Prepare Windows");exit.Text=UiLanguage.Text("退出","Exit");UpdatePowerOptions();});
-        Resize+=(_,_)=>{if(WindowState==FormWindowState.Minimized)Hide();};
+        Resize+=(_,_)=>{if(WindowState==FormWindowState.Minimized){Hide();ShowInTaskbar=false;}};
+        FormClosing+=(_,e)=>{
+            if(e.CloseReason==CloseReason.UserClosing&&!_allowExit&&!_windowsShuttingDown)
+            {
+                e.Cancel=true;
+                Hide();
+                ShowInTaskbar=false;
+                if(!_trayCloseTipShown&&_tray.Visible)
+                {
+                    _trayCloseTipShown=true;
+                    _tray.ShowBalloonTip(2500,UiLanguage.Text("屏桥仍在后台运行","ScreenBridge is still running"),
+                        UiLanguage.Text("窗口已最小化到系统托盘，双击托盘图标可重新打开，右键可退出。","Minimized to the system tray. Double-click the tray icon to reopen, or right-click to exit."),
+                        ToolTipIcon.Info);
+                }
+            }
+        };
         FormClosed+=(_,_)=>CleanupResources();
         Shown+=async (_,_)=>await Act(async()=>{
             if(_launchHidden)Hide();
@@ -262,6 +279,12 @@ sealed partial class MainWindow : Form
     int VideoPort=>_capture.Available||SetupPayload.Bundled?ManagedCapture.VideoPort:0;
     void ApplyLanguage(){foreach(var translate in _translate)translate();UpdateOutputList();UpdateDpi();UpdateHostStatus();RefreshUpdateUi();_actionStatus.Text=_actionMessage?.Invoke()??"";_status.Text=_statusMessage?.Invoke()??"";}
     IPAddress? ReceiverAddress()=>_client?.Address;
+
+    internal void ForceCloseForTest()
+    {
+        _allowExit=true;
+        Close();
+    }
 
     protected override void OnHandleCreated(EventArgs e)
     {
@@ -314,7 +337,8 @@ sealed partial class MainWindow : Form
 
     protected override void WndProc(ref Message message)
     {
-        if(message.Msg is 0x0011 or 0x0016)_windowsShuttingDown=true;
+        if(message.Msg==0x0011)_windowsShuttingDown=true;
+        else if(message.Msg==0x0016)_windowsShuttingDown=message.WParam!=IntPtr.Zero;
         if(message.Msg is 0x007E or 0x0219)MultiDisplay.InvalidateTopologyCache();
         if (_windowsPower?.Process(message)==true && IsHandleCreated && !IsDisposed)
             BeginInvoke(new Action(async()=>{try{await ApplyWindowsPower();}catch{}}));
@@ -1218,7 +1242,8 @@ sealed partial class MainWindow : Form
         var success=false;
         try
         {
-            await client.AcquireLease(cancellation);
+            var useShared = SelectedLayout == "extend" && info.OutputStreaming && info.PerOutputSharing;
+            await client.AcquireLease(cancellation, shared: useShared);
             acquired=true;
             cancellation.ThrowIfCancellationRequested();
             await action();

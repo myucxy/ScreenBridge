@@ -50,6 +50,7 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(nint window,out uint pid);
     [DllImport("user32.dll",CharSet=CharSet.Unicode)] static extern int GetClassName(nint window,StringBuilder name,int capacity);
     [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool GetClientRect(nint window,out NativeRect bounds);
+    [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool GetWindowRect(nint window,out NativeRect bounds);
     [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool ClientToScreen(nint window,ref NativePoint point);
     [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool IsIconic(nint window);
     [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool IsWindowVisible(nint window);
@@ -137,6 +138,17 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
             return false;
         },0);
         return result;
+    }
+
+    internal static bool PlacePlaybackWindow(nint playback, int x, int y, int width, int height)
+    {
+        if (playback == 0 || width < 2 || height < 2) return false;
+        const uint SwpShowWindow = 0x0040;
+        if (!SetWindowPos(playback, 0, x, y, width, height, NoActivate | SwpShowWindow)) return false;
+        if (!GetWindowRect(playback, out var actual)) return false;
+        return Math.Abs(actual.X - x) <= 4 && Math.Abs(actual.Y - y) <= 4 &&
+               Math.Abs((actual.Right - actual.X) - width) <= 4 &&
+               Math.Abs((actual.Bottom - actual.Y) - height) <= 4;
     }
 
     internal static bool RevealPlayback(nint standby,nint playback,bool keepCover)

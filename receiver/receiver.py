@@ -122,6 +122,7 @@ def error_label(error):
         "POWER_UNAVAILABLE": ("当前显示连接不支持自动待机控制。", "Automatic display standby control is unavailable."),
         "INVALID_VIDEO_PORT": ("不支持所选的串流端口。", "The requested streaming port is not supported."),
         "CAST_IN_USE": ("该显示器正在进行 AirPlay 或 DLNA 投屏。", "This display is busy with an AirPlay or DLNA cast."),
+        "OUTPUT_IN_USE": ("该显示器正被另一台电脑使用中。", "This display is in use by another computer."),
     }
     if not error:
         return ""
@@ -376,12 +377,144 @@ def show_standby(fullscreen):
     addresses = []
     next_network_check = 0.0
     standby_file = STATE.with_name("local.json")
+    local_cmd_dir = STATE.with_name("local-cmds")
     hidden = False
     extra_windows = {}
+    power_osd_window = None
     font_family = "Noto Sans CJK SC"
     accent = "#76ead4"
     muted = "#a4b9d3"
     outputs_per_page = 5
+    current_update_tag = None
+
+    def send_local_command(payload):
+        try:
+            local_cmd_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            target = local_cmd_dir / f"cmd-{time.time_ns()}.json"
+            write_text_atomic(target, json.dumps(payload, ensure_ascii=False))
+        except OSError as exc:
+            print(f"ScreenBridge local command: {exc}", file=sys.stderr)
+
+    def on_update_click(_event=None):
+        if current_update_tag:
+            send_local_command({"action": "update", "tag": current_update_tag})
+
+    canvas.tag_bind("update-btn", "<Button-1>", on_update_click)
+    canvas.tag_bind("power-trigger", "<Button-1>", lambda _e: send_local_command({"action": "power_menu", "command": "open"}))
+    for _opt in ("reboot", "poweroff", "cancel"):
+        canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: send_local_command({"action": "power_menu", "command": cmd}))
+
+    def current_version_label():
+        raw = str(snapshot.get("current_version") or "0.4.0").strip()
+        short = raw.split("-", 1)[0]
+        if not short.startswith("v"):
+            short = f"v{short}"
+        return f"{short} · {_device_badge()}"
+
+    def release_pill_info():
+        rel = snapshot.get("receiver_release") if isinstance(snapshot.get("receiver_release"), dict) else None
+        if not rel or not rel.get("tag"):
+            return None
+        tag = str(rel["tag"])
+        dl = snapshot.get("receiver_download") if isinstance(snapshot.get("receiver_download"), dict) else {}
+        dl_state = dl.get("state") if dl.get("tag") == tag else ""
+        if snapshot.get("updating") or dl_state == "applying":
+            return tag, tr(f"正在升级至 {tag}…", f"Updating to {tag}…"), "#163b52", accent, False
+        if dl_state == "downloading":
+            return tag, tr(f"正在下载 {tag}…", f"Downloading {tag}…"), "#163b52", accent, False
+        if dl_state == "staged":
+            return tag, tr(f"{tag} 已就绪 · 重启后自动升级", f"{tag} ready · installs on reboot"), "#163b52", accent, False
+        if dl_state == "failed":
+            return tag, tr(f"升级 {tag} 失败 · 点击重试", f"Update {tag} failed · Retry"), "#4a2328", "#ffcf9e", True
+        return tag, tr(f"新版本 {tag} · 点击升级", f"Update {tag} · Click to upgrade"), "#123c49", accent, True
+
+    def power_menu_state():
+        pm = snapshot.get("power_menu")
+        if isinstance(pm, dict) and pm.get("visible"):
+            return pm
+        return None
+
+    def draw_power_osd_on(panel, width, height, pm):
+        panel.delete("power-osd")
+        if not pm:
+            return
+        scale = max(.45, min(width / 1280, height / 720, 2.0))
+        box_w, box_h = round(440 * scale), round(310 * scale)
+        x0 = (width - box_w) // 2
+        y0 = (height - box_h) // 2
+        panel.create_rectangle(0, 0, width, height, fill="#040a14", stipple="gray50", outline="", tags="power-osd")
+        panel.create_rectangle(x0, y0, x0 + box_w, y0 + box_h, fill="#102238", outline=accent,
+                               width=max(2, round(2 * scale)), tags="power-osd")
+        expires = pm.get("expires_at") or 0
+        rem = max(0, int((expires - time.time() * 1000 + 999) // 1000)) if expires else 5
+        title_px = max(14, round(26 * scale))
+        sub_px = max(10, round(14 * scale))
+        opt_px = max(12, round(20 * scale))
+        panel.create_text(x0 + box_w // 2, y0 + round(28 * scale),
+                          text=tr("电源选项", "Power Options"), fill="#eef5ff",
+                          font=(font_family, -title_px, "bold"), anchor="n", tags="power-osd")
+        panel.create_text(x0 + box_w // 2, y0 + round(66 * scale),
+                          text=tr(f"短按电源键切换 · 长按确认 · {rem} 秒后关闭", f"Short press switch · Hold confirm · {rem}s"),
+                          fill=muted, font=(font_family, -sub_px), anchor="n", tags="power-osd")
+        labels = {
+            "reboot": tr("重启设备", "Reboot"),
+            "poweroff": tr("关闭电源", "Power Off"),
+            "cancel": tr("取消", "Cancel"),
+        }
+        options = pm.get("options") or ["reboot", "poweroff", "cancel"]
+        selected = int(pm.get("selected") or 0)
+        row_h = round(52 * scale)
+        row_gap = round(12 * scale)
+        start_y = y0 + round(104 * scale)
+        pad_x = round(34 * scale)
+        for idx, opt in enumerate(options):
+            ry0 = start_y + idx * (row_h + row_gap)
+            ry1 = ry0 + row_h
+            is_sel = idx == selected
+            fill = "#1b4557" if is_sel else "#142942"
+            outline = accent if is_sel else "#2b4b69"
+            tag_name = f"power-opt-{opt}"
+            panel.create_rectangle(x0 + pad_x, ry0, x0 + box_w - pad_x, ry1,
+                                   fill=fill, outline=outline, width=max(1, round(2 * scale if is_sel else scale)),
+                                   tags=("power-osd", tag_name))
+            prefix = "▶  " if is_sel else "    "
+            panel.create_text(x0 + pad_x + round(18 * scale), (ry0 + ry1) // 2,
+                              text=prefix + labels.get(opt, opt),
+                              fill="#ffffff" if is_sel else "#c7dcf2",
+                              font=(font_family, -opt_px, "bold" if is_sel else "normal"),
+                              anchor="w", tags=("power-osd", tag_name))
+        panel.tag_raise("power-osd")
+
+    def sync_floating_power_osd(pm, primary):
+        nonlocal power_osd_window
+        if not pm or not hidden:
+            if power_osd_window is not None:
+                try:
+                    power_osd_window[0].destroy()
+                except tk.TclError:
+                    pass
+                power_osd_window = None
+            return
+        if power_osd_window is None:
+            win = tk.Toplevel(root, bg="#040a14", cursor="arrow")
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            osd_canvas = tk.Canvas(win, bg="#040a14", highlightthickness=0)
+            osd_canvas.pack(fill="both", expand=True)
+            for _opt in ("reboot", "poweroff", "cancel"):
+                osd_canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>",
+                                    lambda _e, cmd=_opt: send_local_command({"action": "power_menu", "command": cmd}))
+            power_osd_window = (win, osd_canvas)
+        win, osd_canvas = power_osd_window
+        mode = (primary or {}).get("current") or {"width": 960, "height": 600}
+        px0 = (primary or {}).get("x", 0)
+        py0 = (primary or {}).get("y", 0)
+        w, h = 480, 340
+        gx = px0 + max(0, (mode.get("width", 960) - w) // 2)
+        gy = py0 + max(0, (mode.get("height", 600) - h) // 2)
+        win.geometry(f"{w}x{h}+{gx}+{gy}")
+        win.lift()
+        draw_power_osd_on(osd_canvas, w, h, pm)
 
     def active_outputs():
         return [output for output in snapshot.get("displays", []) if output.get("active")
@@ -435,12 +568,14 @@ def show_standby(fullscreen):
         sleep_at = snapshot.get("sleep_at") or 0
         seconds = max(0, sleep_at - int(time.time())) if sleep_at else None
         countdown = (seconds // 60, seconds % 60) if seconds is not None else None
+        pm = power_menu_state()
+        pm_rem = max(0, int(((pm.get("expires_at") or 0) - time.time() * 1000 + 999) // 1000)) if pm else None
         reported = snapshot.get("displays") or [snapshot.get("display") or {}]
         summary = sorted((output for output in reported if output.get("connector")),
                          key=lambda output: (output.get("number") or float("inf"), output["connector"]))
         pages = max(1, (len(summary) + outputs_per_page - 1) // outputs_per_page)
         page = int(time.monotonic() // 7) % pages
-        frame = (width, height, snapshot, tuple(addresses), language, countdown, page)
+        frame = (width, height, snapshot, tuple(addresses), language, countdown, page, pm_rem)
         if frame == last_frame:
             return
         rebuild_background = last_frame is None or last_frame[:2] != frame[:2]
@@ -449,6 +584,8 @@ def show_standby(fullscreen):
             first = page * outputs_per_page
             draw_panel(canvas, width, height, rebuild_background, countdown, primary=primary,
                        summary=summary[first:first + outputs_per_page], page=(page + 1, pages))
+            draw_power_osd_on(canvas, width, height, pm)
+        sync_floating_power_osd(pm, primary)
         playing = {output["connector"] for output in snapshot.get("outputs", [])
                    if output["state"] in ("rendering_unverified", "streaming")}
         ext_cast = snapshot.get("external_cast") if isinstance(snapshot.get("external_cast"), dict) else None
@@ -460,6 +597,17 @@ def show_standby(fullscreen):
     def draw_panel(panel, width, height, rebuild_background, countdown, secondary=None, number=1, primary=None,
                    summary=(), page=(1, 1)):
         panel.delete("content")
+        panel.delete("sleep-cover")
+        connector_id = (secondary or primary or {}).get("connector")
+        sleeping_list = snapshot.get("sleeping_connectors") or []
+        if connector_id and connector_id in sleeping_list:
+            panel.create_rectangle(0, 0, width, height, fill="#000000", outline="", tags="sleep-cover")
+            if not secondary:
+                panel.itemconfigure(language_item, state="hidden")
+            panel.tag_raise("sleep-cover")
+            return
+        if not secondary:
+            panel.itemconfigure(language_item, state="normal")
         scale = max(.39, min(width / 1280, height / 720, 2.5))
         left = max(24, (width - 1040 * scale) / 2)
         top = max(10, (height - 720 * scale) / 2)
@@ -502,6 +650,8 @@ def show_standby(fullscreen):
             text(1040, 58, tr(f"显示器 {number}", f"DISPLAY {number}"), 17, muted, anchor="ne")
         else:
             panel.coords(language_item, *px(1040, 57))
+            rect(816, 56, 84, 28, "#142942", "#2b4b69", ("content", "power-trigger"))
+            text(858, 70, tr("⏻ 电源", "⏻ Power"), 13, muted, anchor="center", tag="power-trigger", fit=76)
             if number := (primary or {}).get("number"):
                 text(1040, 101, tr(f"显示器 {number}", f"DISPLAY {number}"), 17, muted, anchor="ne")
 
@@ -614,8 +764,20 @@ def show_standby(fullscreen):
             update_note = tr(f"已就绪新版本 {staged_ver} · 重启后自动升级", f"Update ready ({staged_ver}) · installs on reboot")
             footer = f"{update_note}   ·   {footer}" if footer else update_note
         rect(0, 624, 1040, 1, "#27425d")
-        text(0, 647, footer, 17, accent if staged_ver and not snapshot.get("updating") else muted, wrap=850, tag="footer-text")
-        text(1040, 647, _device_badge(), 17, muted, anchor="ne")
+        text(0, 647, footer, 17, accent if staged_ver and not snapshot.get("updating") else muted, wrap=610, tag="footer-text")
+        nonlocal current_update_tag
+        version_text = current_version_label()
+        rel_info = release_pill_info()
+        if not secondary and rel_info:
+            rel_tag, rel_label, rel_bg, rel_fg, rel_clickable = rel_info
+            current_update_tag = rel_tag if rel_clickable else None
+            rect(650, 636, 390, 34, rel_bg, rel_fg if rel_clickable else "#2b4b69", ("content", "update-btn"))
+            text(845, 653, rel_label, 15, rel_fg, "bold" if rel_clickable else "normal", anchor="center", tag="update-btn", fit=374)
+            text(1040, 678, version_text, 13, muted, anchor="ne", fit=390)
+        else:
+            if not secondary:
+                current_update_tag = None
+            text(1040, 647, version_text, 16, muted, anchor="ne", fit=390)
         if not secondary:
             panel.tag_raise("controls")
 
@@ -673,7 +835,8 @@ def show_standby(fullscreen):
                     addresses = []
                 next_network_check = now + 5
             repaint()
-        root.after(400, refresh)
+        next_ms = 150 if power_menu_state() else 400
+        root.after(next_ms, refresh)
 
     selector.bind("<<ComboboxSelected>>", change_language)
     canvas.bind("<Configure>", repaint)

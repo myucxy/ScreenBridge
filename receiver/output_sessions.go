@@ -38,10 +38,14 @@ type outputStatus struct {
 	Codec     string   `json:"codec,omitempty"`
 	Decoder   string   `json:"decoder,omitempty"`
 	ConnectMs int64    `json:"connect_ms,omitempty"`
+	Occupied  bool     `json:"occupied,omitempty"`
 }
 
 type outputSession struct {
 	outputStatus
+	owner          string
+	peer           string
+	leaseID        string
 	request        outputRequest
 	display        Display
 	cancel         context.CancelFunc
@@ -116,19 +120,40 @@ func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
 	if info, err := os.Stat(a.platformPlayer); err != nil || !info.Mode().IsRegular() {
 		blockers = append(blockers, "PREVIEW_PLAYER_UNAVAILABLE")
 	}
-	if len(displays) != 1 {
-		blockers = append(blockers, "PREVIEW_SINGLE_DISPLAY_REQUIRED")
-	}
 	primary := slices.IndexFunc(displays, func(d Display) bool { return d.Active && d.Primary })
 	if primary < 0 {
 		return append(blockers, "PREVIEW_PRIMARY_DISPLAY_REQUIRED")
 	}
-	mode := displays[primary].Current
-	if mode.Width < 640 || mode.Width > 3840 || mode.Height < 480 || mode.Height > 2160 || mode.Width%2 != 0 || mode.Height%2 != 0 {
-		blockers = append(blockers, "PREVIEW_RESOLUTION_UNSUPPORTED")
+	hasValidDisplay := false
+	hasValidRes := false
+	hasValidRate := false
+	for _, d := range displays {
+		if !d.Active {
+			continue
+		}
+		m := d.Current
+		resOK := m.Width >= 640 && m.Width <= 3840 && m.Height >= 480 && m.Height <= 2160 && m.Width%2 == 0 && m.Height%2 == 0
+		rateOK := m.Rate >= 24 && m.Rate <= 75
+		if resOK {
+			hasValidRes = true
+		}
+		if rateOK {
+			hasValidRate = true
+		}
+		if resOK && rateOK {
+			hasValidDisplay = true
+		}
 	}
-	if mode.Rate < 24 || mode.Rate > 75 {
-		blockers = append(blockers, "PREVIEW_REFRESH_UNSUPPORTED")
+	if !hasValidDisplay {
+		if !hasValidRes {
+			blockers = append(blockers, "PREVIEW_RESOLUTION_UNSUPPORTED")
+		}
+		if !hasValidRate {
+			blockers = append(blockers, "PREVIEW_REFRESH_UNSUPPORTED")
+		}
+		if hasValidRes && hasValidRate {
+			blockers = append(blockers, "PREVIEW_RESOLUTION_UNSUPPORTED")
+		}
 	}
 	return blockers
 }
@@ -170,6 +195,41 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 	}
 	session.State, session.LastError, session.Profile = "waiting_host", code, nil
 	session.Codec, session.Decoder, session.ConnectMs = "", "", 0
+}
+
+func (a *Agent) clearOwnerOutputsLocked(owner string) {
+	if owner == "" {
+		a.clearOutputsLocked()
+		return
+	}
+	var matching []*outputSession
+	for _, session := range a.outputs {
+		if session != nil && session.owner == owner {
+			if session.timer != nil {
+				session.timer.Stop()
+				session.timer = nil
+			}
+			if session.cancel != nil {
+				session.cancel()
+			}
+			matching = append(matching, session)
+		}
+	}
+	for _, session := range matching {
+		a.stopOutputLocked(session, "")
+		delete(a.outputs, session.Connector)
+	}
+	if len(a.outputs) == 0 {
+		a.outputs = nil
+		if a.status.Layout == "outputs" {
+			a.power.idleFrom, a.power.sleepAt = time.Time{}, time.Time{}
+			a.standbyAttempt = ""
+			if a.power.state != "standby" {
+				a.refreshOutputsLocked()
+			}
+		}
+	}
+	a.reconcileCastAsync()
 }
 
 func (a *Agent) clearOutputsLocked() {
@@ -230,16 +290,16 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 	}
 }
 
-func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string) error {
-	return a.startOutputWithFallbackLocked(in, display, pin, false)
+func (a *Agent) startOutputLocked(owner, peer, leaseID string, in outputRequest, display Display, pin string) error {
+	return a.startOutputWithFallbackLocked(owner, peer, leaseID, in, display, pin, false)
 }
 
-func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display, pin string, fallbackCompat bool) error {
+func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in outputRequest, display Display, pin string, fallbackCompat bool) error {
 	if a.androidPlayback != nil {
-		return a.startAndroidOutputLocked(in, display, pin)
+		return a.startAndroidOutputLocked(owner, peer, in, display, pin)
 	}
 	pairing := pin != ""
-	config := filepath.Join(a.videoRootLocked(a.lease.Owner), strconv.Itoa(in.VideoPort))
+	config := filepath.Join(a.videoRootLocked(owner), strconv.Itoa(in.VideoPort))
 	if err := os.MkdirAll(config, 0700); err != nil {
 		return err
 	}
@@ -268,11 +328,30 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 			_ = os.Rename(backup, settings)
 		}
 	}
-	videoHost := net.JoinHostPort(a.hostAddressLocked(), strconv.Itoa(in.VideoPort))
+	videoHost := net.JoinHostPort(peer, strconv.Itoa(in.VideoPort))
 	args := []string{"pair", videoHost, "--pin", pin}
 	state := "video_pairing"
+	effectiveProfile := in.Profile
 	if !pairing {
-		args = streamArgumentsWithHardware(videoHost, in.Profile, a.platformPlayer != "", a.effectiveHardwareProfile(), fallbackCompat)
+		if a.platformPlayer == "" {
+			hwMax := a.effectiveHardwareProfile().MaxBitrateKbps
+			if hwMax > 0 {
+				concurrentStreams := 1
+				for conn, s := range a.outputs {
+					if conn != in.Connector && s != nil && s.cancel != nil {
+						concurrentStreams++
+					}
+				}
+				capKbps := hwMax
+				if concurrentStreams > 1 {
+					capKbps = max(8000, hwMax/concurrentStreams)
+				}
+				if effectiveProfile.Bitrate > capKbps {
+					effectiveProfile.Bitrate = capKbps
+				}
+			}
+		}
+		args = streamArgumentsWithHardware(videoHost, effectiveProfile, a.platformPlayer != "", a.effectiveHardwareProfile(), fallbackCompat)
 		state = "starting"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -322,16 +401,11 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 	done := make(chan struct{})
 	session := &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
+		owner:        owner, peer: peer, leaseID: leaseID,
 		request:      in, display: display, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
 		startedAt:    time.Now(),
 	}
 	if !pairing {
-		effectiveProfile := in.Profile
-		if a.platformPlayer == "" {
-			if hwMax := a.effectiveHardwareProfile().MaxBitrateKbps; hwMax > 0 && effectiveProfile.Bitrate > hwMax {
-				effectiveProfile.Bitrate = hwMax
-			}
-		}
 		session.Profile = &effectiveProfile
 		if a.platformPlayer != "" {
 			session.playerPID = cmd.Process.Pid
@@ -422,8 +496,9 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 		// Controlled single-attempt fallback for Win64 HEVC/4:4:4 or Linux modern HEVC startup failure:
 		// retry once with safe H.264 4:2:0 decode inside the same lease and display binding.
 		canFallback := a.platformPlayer != "" || a.effectiveHardwareProfile().HasCodec("HEVC")
+		ownerLease := a.leaseForOwnerLocked(owner)
 		if !pairing && canFallback && !session.fallbackCompat && session.State == "starting" && code == "PLAYER_EXIT" &&
-			a.lease.Explicit && !a.lease.Expired(time.Now()) {
+			ownerLease != nil && ownerLease.Explicit && !ownerLease.Expired(time.Now()) && ownerLease.ID == leaseID {
 			actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
 			if ok && in.Generation == a.status.Generation {
 				a.appendPlayerLog(logPrefix + "auto-fallback to H.264 4:2:0 decode")
@@ -432,7 +507,7 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 					session.timer = nil
 				}
 				session.cancel = nil
-				if err := a.startOutputWithFallbackLocked(in, actual, "", true); err == nil {
+				if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true); err == nil {
 					a.publishLocked()
 					return
 				}
@@ -459,13 +534,14 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 				}
 			}
 			// Share single-attempt Win64 H.264 4:2:0 fallback on first-frame timeout as well as early exit.
+			ownerLease := a.leaseForOwnerLocked(owner)
 			if !pairing && a.platformPlayer != "" && !session.fallbackCompat && code == "FIRST_FRAME_TIMEOUT" &&
-				a.lease.Explicit && !a.lease.Expired(time.Now()) {
+				ownerLease != nil && ownerLease.Explicit && !ownerLease.Expired(time.Now()) && ownerLease.ID == leaseID {
 				actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
 				if ok && in.Generation == a.status.Generation {
 					a.appendPlayerLog(logPrefix + "Win64 first-frame timeout; auto-fallback to H.264 4:2:0 hardware decode")
 					a.stopOutputLocked(session, "")
-					if err := a.startOutputWithFallbackLocked(in, actual, "", true); err == nil {
+					if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true); err == nil {
 						a.publishLocked()
 						return
 					}
@@ -659,18 +735,29 @@ func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bo
 	return args
 }
 
-func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, connector string) {
+func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, owner string, shared bool, connector string) {
 	if session := a.outputs[connector]; session != nil {
+		if session.owner != "" && owner != "" && session.owner != owner {
+			fail(w, 409, "OUTPUT_IN_USE")
+			return
+		}
 		a.stopOutputLocked(session, "")
 		delete(a.outputs, connector)
 		a.updatePowerLocked()
 		a.publishLocked()
 		a.reconcileCastAsync()
 	}
-	reply(w, 200, a.statusForLocked(a.lease.Owner))
+	if sleep := a.sleepingOutputs[connector]; sleep != nil {
+		if sleep.Owner != "" && owner != "" && sleep.Owner != owner {
+			fail(w, 409, "OUTPUT_IN_USE")
+			return
+		}
+		a.wakeConnectorLocked(owner, connector)
+	}
+	reply(w, 200, a.statusForRequestLocked(owner, shared))
 }
 
-func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, route string) {
+func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared bool, in outputRequest, route string) {
 	if !a.supportsOutputSessions() {
 		if a.androidPlayback != nil {
 			fail(w, 503, "PLAYBACK_UNAVAILABLE")
@@ -679,7 +766,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		}
 		return
 	}
-	if a.hostDisplayOff(time.Now()) {
+	if a.isOwnerDisplayOffLocked(owner, time.Now()) {
 		fail(w, 409, "HOST_DISPLAY_ASLEEP")
 		return
 	}
@@ -691,7 +778,17 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		fail(w, 409, "CAST_IN_USE")
 		return
 	}
-	if !outputVideoPort(in.VideoPort) || net.ParseIP(a.hostAddressLocked()) == nil {
+	if existing := a.outputs[in.Connector]; existing != nil && existing.cancel != nil && existing.owner != "" && existing.owner != owner {
+		fail(w, 409, "OUTPUT_IN_USE")
+		return
+	}
+	if sleep := a.sleepingOutputs[in.Connector]; sleep != nil && sleep.Owner != "" && sleep.Owner != owner {
+		fail(w, 409, "OUTPUT_IN_USE")
+		return
+	}
+	lease := a.leaseForOwnerLocked(owner)
+	peer := a.peerForOwnerLocked(owner)
+	if !outputVideoPort(in.VideoPort) || net.ParseIP(peer) == nil {
 		fail(w, 422, "INVALID_VIDEO_PORT")
 		return
 	}
@@ -699,8 +796,13 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
-	leaseID := a.lease.ID
-	leaseOwner := a.lease.Owner
+	leaseID := ""
+	if lease != nil {
+		leaseID = lease.ID
+	}
+	if sleep := a.sleepingOutputs[in.Connector]; sleep != nil && sleep.Owner == owner {
+		a.wakeConnectorLocked(owner, in.Connector)
+	}
 	// Always perform a fresh display probe (and DPMS wake if in standby) outside a.mu so stale
 	// cached bindings are rejected without blocking control/touch traffic on xrandr/xset.
 	if err := a.wakeAndRefreshReleasingMuLocked(true); err != nil {
@@ -712,11 +814,13 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		fail(w, 409, "UPDATE_IN_PROGRESS")
 		return
 	}
-	if a.lease.Owner != leaseOwner || a.lease.ID != leaseID || a.lease.Expired(time.Now()) {
+	lease = a.leaseForOwnerLocked(owner)
+	if lease == nil || lease.ID != leaseID || lease.Expired(time.Now()) {
 		fail(w, 409, "SESSION_EXPIRED")
 		return
 	}
-	if a.hostDisplayOff(time.Now()) {
+	peer = lease.Peer
+	if a.isOwnerDisplayOffLocked(owner, time.Now()) {
 		fail(w, 409, "HOST_DISPLAY_ASLEEP")
 		return
 	}
@@ -726,6 +830,14 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 	}
 	if a.isConnectorBusyByCastLocked(in.Connector) {
 		fail(w, 409, "CAST_IN_USE")
+		return
+	}
+	if existing := a.outputs[in.Connector]; existing != nil && existing.cancel != nil && existing.owner != "" && existing.owner != owner {
+		fail(w, 409, "OUTPUT_IN_USE")
+		return
+	}
+	if sleep := a.sleepingOutputs[in.Connector]; sleep != nil && sleep.Owner != "" && sleep.Owner != owner {
+		fail(w, 409, "OUTPUT_IN_USE")
 		return
 	}
 	if a.controlOnly && !a.supportsOutputSessions() {
@@ -738,7 +850,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		return
 	}
 	for connector, player := range a.outputs {
-		if connector != in.Connector && player.cancel != nil && player.request.VideoPort == in.VideoPort {
+		if connector != in.Connector && player.cancel != nil && player.owner == owner && player.request.VideoPort == in.VideoPort {
 			fail(w, 409, "PLAYER_BUSY")
 			return
 		}
@@ -752,7 +864,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 	}
 	if current := a.outputs[in.Connector]; current != nil && current.cancel != nil {
 		if !pair && current.State != "video_pairing" && current.request == in {
-			reply(w, 200, a.statusForLocked(a.lease.Owner))
+			reply(w, 200, a.statusForRequestLocked(owner, shared))
 			return
 		}
 		if current.State == "video_pairing" && !pair {
@@ -778,7 +890,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 			return
 		}
 	}
-	if err := a.startOutputLocked(in, display, pin); err != nil {
+	if err := a.startOutputLocked(owner, peer, leaseID, in, display, pin); err != nil {
 		fail(w, 503, "PLAYER_START_FAILED")
 		return
 	}
@@ -789,7 +901,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, in outputRequest, rout
 		reply(w, 202, map[string]string{"video_pin": pin})
 		return
 	}
-	reply(w, 202, a.statusForLocked(a.lease.Owner))
+	reply(w, 202, a.statusForRequestLocked(owner, shared))
 }
 
 func (a *Agent) refreshOutputsLocked() {
@@ -797,8 +909,9 @@ func (a *Agent) refreshOutputsLocked() {
 }
 
 func (a *Agent) applyDisplaysLocked(displays []Display) {
+	displays = a.mergeSleepingDisplaysLocked(displays)
 	if a.platformDisplays != nil {
-		if a.platformPlayer != "" && (len(displays) != 1 || !displays[0].Primary) {
+		if a.platformPlayer != "" && len(a.platformPlaybackBlockers(displays)) != 0 {
 			a.checkOutputsLocked(nil)
 		} else {
 			a.checkOutputsLocked(displays)

@@ -13,9 +13,11 @@ EPOCH = 1796428800
 FILES = {
     "usr/share/screenbridge/90-wyse3040-intel.conf": ("intel-xorg.conf", 0o644),
     "etc/sudoers.d/screenbridge-updater": ("packaging/screenbridge-updater.sudoers", 0o440),
+    "etc/systemd/logind.conf.d/60-screenbridge-powerkey.conf": ("packaging/60-screenbridge-powerkey.conf", 0o644),
     "lib/systemd/system/screenbridge-updater.service": ("packaging/screenbridge-updater.service", 0o644),
     "lib/systemd/system/screenbridge-apply-now.service": ("packaging/screenbridge-apply-now.service", 0o644),
     "lib/udev/rules.d/65-screenbridge-touch.rules": ("packaging/65-screenbridge-touch.rules", 0o644),
+    "lib/udev/rules.d/65-screenbridge-powerkey.rules": ("packaging/65-screenbridge-powerkey.rules", 0o644),
     "usr/bin/screenbridge-receiver": ("receiver.py", 0o755),
     "usr/bin/screenbridge-receiver-session": ("session.sh", 0o755),
     "usr/share/applications/screenbridge-receiver.desktop": ("desktop.entry", 0o644),
@@ -109,7 +111,7 @@ def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-a
     control = control.replace(b"Description:", f"Installed-Size: {size}\nDescription:".encode())
     hashes = "".join(f"{hashlib.md5(content, usedforsecurity=False).hexdigest()}  {name}\n"
                      for name, (content, _) in sorted(payload.items())).encode("ascii")
-    conffiles = b"/etc/sudoers.d/screenbridge-updater\n"
+    conffiles = b"/etc/sudoers.d/screenbridge-updater\n/etc/systemd/logind.conf.d/60-screenbridge-powerkey.conf\n"
     control_entries = {
         "control": (control, 0o644),
         "md5sums": (hashes, 0o644),

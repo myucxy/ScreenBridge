@@ -959,6 +959,7 @@ sealed partial class MainWindow
             await Pause();
         }
         _exitUpdateGate = SelfUpdateManager.LaunchStagedUpdater(pending, relaunch: true);
+        _allowExit = true;
         if (_settingsWindow.Visible) _settingsWindow.Close();
         _tray.Visible = false;
         Application.Exit();

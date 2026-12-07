@@ -41,7 +41,7 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := a.startOutputLocked(in, display, "8421"); err != nil {
+	if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, "8421"); err != nil {
 		t.Fatal(err)
 	}
 	pairID := bridge.request.ID
@@ -58,7 +58,7 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 		"pair_rejected":         "VIDEO_PAIR_REJECTED",
 		"pair_storage_failed":   "VIDEO_PAIR_STORAGE_FAILED",
 	} {
-		if err := a.startOutputLocked(in, display, "8421"); err != nil {
+		if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, "8421"); err != nil {
 			t.Fatal(err)
 		}
 		writeReport(bridge.request.ID, report)
@@ -77,7 +77,7 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 		"stream_no_frame":       "VIDEO_NO_FRAME",
 		"stream_terminated":     "VIDEO_STREAM_TERMINATED",
 	} {
-		if err := a.startOutputLocked(in, display, ""); err != nil {
+		if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, ""); err != nil {
 			t.Fatal(err)
 		}
 		writeReport(bridge.request.ID, report)
@@ -86,7 +86,7 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 			t.Fatalf("playback failure %s did not retain its diagnosis", report)
 		}
 	}
-	if err := a.startOutputLocked(in, display, ""); err != nil {
+	if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, ""); err != nil {
 		t.Fatal(err)
 	}
 	writeReport(pairID, "first_frame")

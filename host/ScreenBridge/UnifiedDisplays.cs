@@ -146,16 +146,17 @@ sealed partial class MainWindow
                 foreach (var display in displays)
                 {
                     var sel = OutputSelection.From(display);
-                    var isChecked = chosen.Contains(display);
                     var remote = status?.Outputs?.FirstOrDefault(o => o.Connector == display.Connector);
-                    var running = ctrl.Requested && (
+                    var isOccupied = remote?.Occupied == true || StringComparer.Ordinal.Equals(remote?.State, "in_use");
+                    var isChecked = !isOccupied && chosen.Contains(display);
+                    var running = !isOccupied && ctrl.Requested && (
                         remote?.State is "starting" or "rendering_unverified" or "streaming" or "video_pairing" ||
                         activeOutputs.Any(a => a.Connector == display.Connector));
                     var castOnDisplay = status?.ExternalCast is { State: "active" } cast && cast.Connector == display.Connector ? cast : null;
-                    var outputErr = ctrl.Errors.GetValueOrDefault(display.Connector)
+                    var outputErr = isOccupied ? null : (ctrl.Errors.GetValueOrDefault(display.Connector)
                         ?? (remote?.LastError is { Length: > 0 } code ? Error(code) : null)
-                        ?? connectErr;
-                    var canCheck = !needsRepair && !busy && !blocked && outputStreaming && SelectedLayout == "extend";
+                        ?? connectErr);
+                    var canCheck = !needsRepair && !busy && !isOccupied && !blocked && outputStreaming && SelectedLayout == "extend";
                     var pendingAdd = isChecked && !running && online && canCheck && !display.LinkBad;
 
                     var mode = remote?.StreamProfile is { } prof ? new Mode(prof.Width, prof.Height, prof.Fps) : display.Preferred ?? display.Current;
@@ -192,6 +193,11 @@ sealed partial class MainWindow
                     else if (busy)
                     {
                         statusText = Text("使用中", "In use");
+                        statusColor = ScreenBridgeTheme.Warning;
+                    }
+                    else if (isOccupied)
+                    {
+                        statusText = Text("其他主机使用中", "In use by another PC");
                         statusColor = ScreenBridgeTheme.Warning;
                     }
                     else if (display.LinkBad)
@@ -255,7 +261,7 @@ sealed partial class MainWindow
                         Online: online,
                         Running: running,
                         NeedsRepair: needsRepair,
-                        Busy: busy,
+                        Busy: busy || isOccupied,
                         PlaybackBlocked: blocked,
                         CastActive: castOnDisplay is not null,
                         PendingAdd: pendingAdd,
