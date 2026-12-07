@@ -84,7 +84,10 @@ if(args is ["--pairing-loopback",var localStatus])
     await a.AcquireLease(cancellation);
     var secondPin=Pin();
     Require(firstPin!=secondPin,"Pairing did not change the display code");
-    var second=await ShortPairing.Pair(settings,address,secondPin,cancellation);
+    var candidate=await ReceiverDiscovery.Probe(address,cancellation);
+    Require(candidate is {CanPair:true}&&candidate.Fingerprint==first.Fingerprint&&candidate.DeviceId==first.DeviceId,
+        "Read-only discovery must verify the same actual TLS identity even when the receiver already has a pairing");
+    var second=await ShortPairing.Pair(settings,address,secondPin,cancellation,candidate);
     using var b=new BoxClient(address.ToString(),second.Fingerprint!,second.Token!);
     Require((await a.Status(cancellation)).Usage=="owned","Second pairing affected the existing lease");
     Require((await b.Status(cancellation)).Usage=="busy","Second host did not see receiver in use");
@@ -103,7 +106,7 @@ if(args is ["--pairing-loopback",var localStatus])
     await b.Unpair(cancellation);
     Require((await a.Status(cancellation)).Usage=="idle","Unpair did not free the receiver");
     await a.Unpair(cancellation);
-    Console.WriteLine("Passed: embedded Windows pairing helper, TLS identity, wrong code, pairing during active lease, exclusive acquisition, release, 31-second heartbeat, and unpair.");
+    Console.WriteLine("Passed: live TLS discovery, candidate-bound pairing helper, wrong code, pairing during active lease, exclusive acquisition, release, heartbeat, and unpair.");
     return;
 }
 
@@ -142,6 +145,65 @@ static void VisitDialog(Button entry,string name,Action<Form> visit)
     Require(opened,$"{name} did not open");
     if(failure is not null)throw new Exception($"{name} interaction failed",failure);
 }
+
+static void TestReceiverScanDialog(MainWindow owner)
+{
+    int scans=0, submissions=0;
+    CancellationToken scanCancellation=default;
+    var device=new ReceiverDiscovery.Candidate(IPAddress.Parse("192.168.9.18"),new string('b',32),new string('a',64),"android",true);
+    var alternate=device with { Address=IPAddress.Parse("192.168.9.20") };
+    using var dialog=new AddReceiverDialog(null,owner.Font,SystemIcons.Application,
+        (address,pin,expected,_)=>{
+            submissions++;
+            Require(address.Equals(alternate.Address)&&pin=="072416"&&expected==alternate,"Scan choice or PIN was altered before submission");
+            return Task.FromResult(address.ToString());
+        },_=>false,(_,_)=>throw new Exception("A new receiver was treated as saved"),
+        async (token,progress)=>{
+            scans++;
+            scanCancellation=token;
+            progress.Report(device);
+            progress.Report(alternate);
+            await Task.Delay(Timeout.Infinite,token);
+            return [];
+        });
+    dialog.Show(owner);
+    var screenshots=Environment.GetEnvironmentVariable("SCREENBRIDGE_ADD_RECEIVER_SCREENSHOTS");
+    void SavePage(string page)
+    {
+        if(string.IsNullOrEmpty(screenshots))return;
+        Directory.CreateDirectory(screenshots);
+        DashboardSnapshot.Save(dialog,Path.Combine(screenshots,page+".png"));
+    }
+    var fields=Children(dialog).OfType<TextBox>().ToArray();
+    var code=fields.Single(field=>field.Name=="ReceiverCode");
+    Button Button(string name)=>Children(dialog).OfType<Button>().Single(button=>button.Name==name);
+    Require(scans==0&&!code.Visible,"Opening the dialog must not scan or reveal the code");
+    SavePage("manual");
+    Button("ScanReceivers").PerformClick();
+    var timeout=System.Diagnostics.Stopwatch.StartNew();
+    while(timeout.Elapsed<TimeSpan.FromSeconds(2)&&!Children(dialog).OfType<ComboBox>().Any(combo=>combo.Items.Count==2))
+    {
+        Application.DoEvents();
+        Thread.Sleep(10);
+    }
+    var addressSelection=Children(dialog).OfType<ComboBox>().Single(combo=>combo.Name=="DiscoveredReceiverAddresses");
+    Require(scans==1&&addressSelection.Items.Count==2&&!code.Visible,"Aliases must share a row while scanning, without revealing the code");
+    addressSelection.SelectedIndex=1;
+    SavePage("scan-results");
+    Button("MatchDiscoveredReceiver").PerformClick();
+    Require(code.Visible&&scanCancellation.IsCancellationRequested&&submissions==0,"Matching must stop discovery and wait for the code");
+    code.Text="123456";
+    Button("BackFromReceiverCode").PerformClick();
+    Require(scans==1&&code.Text.Length==0&&addressSelection.Visible&&addressSelection.SelectedIndex==1,"Returning must retain results without rescanning or keeping the code");
+    Button("MatchDiscoveredReceiver").PerformClick();
+    code.Text="072416";
+    Require(submissions==0,"Entering all digits must not submit automatically");
+    SavePage("pairing-code");
+    Button("CompleteReceiverPairing").PerformClick();
+    Require(submissions==1&&dialog.RegisteredAddress==alternate.Address.ToString(),"Pairing was not completed explicitly");
+    Console.WriteLine("Passed: manual-first receiver dialog, explicit scan and match, multi-address selection, cancellation, code reset and explicit submission.");
+}
+
 if(args is ["--dashboard-playback-blocked",var blockedPairing, var blockedScreenshot, ..]&&args.Length is 3 or 4)
 {
     Application.EnableVisualStyles();
@@ -851,9 +913,30 @@ try
         Require(addButtons.Length==2,"A new setup must have two add-receiver entries");
         foreach(var add in addButtons)VisitDialog(add,"PairReceiver",dialog=>{
             var fields=Children(dialog).OfType<TextBox>().Where(input=>input.Visible).ToArray();
-            Require(fields.Length==2&&fields.Any(input=>input.Name=="ReceiverIp")&&
-                fields.Any(input=>input.Name=="ReceiverCode"&&input.MaxLength==6),"Pairing must ask for IPv4 and six digits");
+            Require(fields.Length==1&&fields[0].Name=="ReceiverIp","Adding a receiver must open on manual IPv4 entry");
+            var match=Children(dialog).OfType<Button>().Single(button=>button.Name=="MatchManualReceiver");
+            Require(!match.Enabled,"An empty address must not advance to pairing");
+            fields[0].Text="192.0.2.22";
+            match.PerformClick();
+            var code=Children(dialog).OfType<TextBox>().Single(input=>input.Name=="ReceiverCode");
+            Require(code.Visible&&code.MaxLength==6&&!fields[0].Visible,"Matching should reveal a single editable six-digit field");
+            var submit=Children(dialog).OfType<Button>().Single(button=>button.Name=="CompleteReceiverPairing");
+            Require(!submit.Enabled,"An empty code must not enable pairing");
+            code.Text="072416";
+            Require(submit.Enabled,"Six digits including a leading zero must enable pairing");
+            Children(dialog).OfType<Button>().Single(button=>button.Name=="BackFromReceiverCode").PerformClick();
+            Require(fields[0].Visible&&fields[0].Text=="192.0.2.22"&&code.Text.Length==0,"Back must preserve the IP and clear the previous code");
         });
+        var receiverAddress=IPAddress.Parse("192.168.9.18");
+        var peer=new string('a',64);
+        using(var json=JsonDocument.Parse(JsonSerializer.Serialize(new {protocol="1.3",device_id=new string('b',32),fingerprint=peer,platform="android",short_pairing=true,pairing=false})))
+        {
+            var candidate=ReceiverDiscovery.ParseCandidate(receiverAddress,peer,json.RootElement);
+            Require(candidate is { CanPair:true, Platform:"android" },"The current discovery protocol or a previously paired receiver was rejected");
+            Require(ReceiverDiscovery.ParseCandidate(receiverAddress,new string('c',64),json.RootElement) is null,"Discovery accepted an unverified announced fingerprint");
+        }
+        Require(PairingCodeInput.NormalizePaste(" 0 72416\r\n")=="072416"&&PairingCodeInput.NormalizePaste("07241x") is null,"Pairing code paste must preserve leading zeros and reject mixed input");
+        TestReceiverScanDialog(window);
         VisitSettings(window,settings=>{
             Children(settings).OfType<Button>().Single(c=>c.Name=="LanguageEnglish").PerformClick();
             Children(settings).OfType<Button>().Single(c=>c.Name=="DeviceSettingsTab").PerformClick();

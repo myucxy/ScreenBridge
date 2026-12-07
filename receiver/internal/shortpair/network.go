@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
+	"strings"
 	"time"
 )
 
@@ -19,6 +20,11 @@ type Result struct {
 	Token       string `json:"token,omitempty"`
 	Device      string `json:"device_id,omitempty"`
 	Error       string `json:"error,omitempty"`
+}
+
+type Identity struct {
+	Device      string `json:"device_id"`
+	Fingerprint string `json:"fingerprint"`
 }
 
 func ValidHex(value string, n int) bool {
@@ -76,8 +82,14 @@ func exchange(ctx context.Context, client *http.Client, method, endpoint string,
 	}
 	response, err := client.Do(request)
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+			return "", "PAIR_TIMEOUT"
+		}
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return "", "PAIR_CANCELED"
+		}
 		if errors.Is(err, errKeyChanged) {
-			return "", "PAIR_SETUP_FAILED"
+			return "", "PAIR_TARGET_CHANGED"
 		}
 		return "", "PAIR_RECEIVER_UNAVAILABLE"
 	}
@@ -99,7 +111,7 @@ func exchange(ctx context.Context, client *http.Client, method, endpoint string,
 	return CertificateFingerprint(*response.TLS), ""
 }
 
-func Pair(ctx context.Context, ip, code string) Result {
+func Pair(ctx context.Context, ip, code string, expected Identity) Result {
 	address, err := netip.ParseAddr(ip)
 	if err != nil || !address.Is4() {
 		return Result{Error: "INVALID_HOST"}
@@ -112,19 +124,32 @@ func Pair(ctx context.Context, ip, code string) Result {
 			return Result{Error: "PAIR_CODE_INVALID"}
 		}
 	}
-	return pairEndpoint(ctx, "https://"+address.String()+":47995", code)
+	if (expected != Identity{}) && (!ValidHex(expected.Device, 32) || !ValidHex(expected.Fingerprint, 64)) {
+		return Result{Error: "INVALID_REQUEST"}
+	}
+	return pairEndpoint(ctx, "https://"+address.String()+":47995", code, expected)
 }
 
-func pairEndpoint(ctx context.Context, base, code string) Result {
-	bootstrap := newConnection("")
+func pairEndpoint(ctx context.Context, base, code string, expected Identity) Result {
+	bootstrap := newConnection(strings.ToLower(expected.Fingerprint))
 	defer bootstrap.CloseIdleConnections()
 	var info struct {
-		Device string `json:"device_id"`
-		Short  bool   `json:"short_pairing"`
+		Device      string `json:"device_id"`
+		Fingerprint string `json:"fingerprint"`
+		Protocol    string `json:"protocol"`
+		Short       bool   `json:"short_pairing"`
 	}
 	fingerprint, failure := exchange(ctx, bootstrap, http.MethodGet, base+"/v1/info", nil, &info)
 	if failure != "" {
 		return Result{Error: failure}
+	}
+	if expected.Device != "" {
+		if !strings.EqualFold(info.Device, expected.Device) || !strings.EqualFold(info.Fingerprint, fingerprint) {
+			return Result{Error: "PAIR_TARGET_CHANGED"}
+		}
+		if info.Protocol != "1.2" && info.Protocol != "1.3" {
+			return Result{Error: "PAIR_UPDATE_RECEIVER"}
+		}
 	}
 	if !info.Short {
 		return Result{Error: "PAIR_UPDATE_RECEIVER"}
@@ -158,7 +183,10 @@ func pairEndpoint(ctx context.Context, base, code string) Result {
 	if failure != "" {
 		return Result{Error: failure}
 	}
-	if finishFingerprint != fingerprint || !ValidHex(final.Token, 64) || final.Device != info.Device {
+	if finishFingerprint != fingerprint || !strings.EqualFold(final.Device, info.Device) {
+		return Result{Error: "PAIR_TARGET_CHANGED"}
+	}
+	if !ValidHex(final.Token, 64) {
 		return Result{Error: "PAIR_SETUP_FAILED"}
 	}
 	return Result{Fingerprint: fingerprint, Token: final.Token, Device: final.Device}

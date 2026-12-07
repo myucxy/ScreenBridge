@@ -3,19 +3,25 @@ using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text.Json;
 
 namespace ScreenBridge;
 
 static class ReceiverDiscovery
 {
-    internal sealed record Candidate(IPAddress Address,string DeviceId,bool Pairing);
+    internal sealed record Candidate(IPAddress Address,string DeviceId,string Fingerprint,string? Platform,bool CanPair);
+    static readonly HttpRequestOptionsKey<string> PeerFingerprint = new("ScreenBridge.Discovery.PeerFingerprint");
     static readonly HttpClient DiscoveryHttp = new(new HttpClientHandler
     {
         UseProxy=false,
         AllowAutoRedirect=false,
-        ServerCertificateCustomValidationCallback=(_, certificate, _, errors)=>certificate is not null&&
-            (errors & SslPolicyErrors.RemoteCertificateNotAvailable)==0
+        ServerCertificateCustomValidationCallback=(request, certificate, _, errors)=>
+        {
+            if(certificate is null || (errors & SslPolicyErrors.RemoteCertificateNotAvailable)!=0)return false;
+            request.Options.Set(PeerFingerprint,Convert.ToHexStringLower(SHA256.HashData(certificate.PublicKey.ExportSubjectPublicKeyInfo())));
+            return true;
+        }
     }){Timeout=TimeSpan.FromMilliseconds(700),MaxResponseContentBufferSize=8_192};
 
     static readonly string[] VirtualAdapterHints = ["vEthernet", "Hyper-V", "WSL", "Docker", "VMware", "VirtualBox", "Tailscale", "ZeroTier", "TAP-Windows", "WireGuard", "Loopback"];
@@ -30,33 +36,61 @@ static class ReceiverDiscovery
         return true;
     }
 
-    public static async Task<Candidate[]> Find()
+    public static async Task<Candidate[]> Find(CancellationToken cancellation=default,IProgress<Candidate>? progress=null)
     {
-        var addresses=NetworkInterface.GetAllNetworkInterfaces()
-            .Where(nic=>nic.OperationalStatus==OperationalStatus.Up&&IsScanCandidateInterface(nic.NetworkInterfaceType,nic.Name,nic.Description))
-            .SelectMany(nic=>nic.GetIPProperties().UnicastAddresses)
-            .Where(entry=>entry.Address.AddressFamily==AddressFamily.InterNetwork)
-            .SelectMany(entry=>Subnet(entry.Address,entry.PrefixLength)).Distinct().Take(762).ToArray();
-        var found=new ConcurrentBag<Candidate>();
-        await Parallel.ForEachAsync(addresses,new ParallelOptions{MaxDegreeOfParallelism=64},async (address,token)=>
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        var addresses=await Task.Run(()=>
         {
-            try
+            var adapters=NetworkInterface.GetAllNetworkInterfaces()
+                .Where(nic=>nic.OperationalStatus==OperationalStatus.Up&&IsScanCandidateInterface(nic.NetworkInterfaceType,nic.Name,nic.Description))
+                .SelectMany(nic=>nic.GetIPProperties().UnicastAddresses)
+                .Where(entry=>entry.Address.AddressFamily==AddressFamily.InterNetwork).ToArray();
+            var local=adapters.Select(entry=>entry.Address).ToHashSet();
+            return adapters.SelectMany(entry=>Subnet(entry.Address,entry.PrefixLength))
+                .Where(address=>!local.Contains(address)).Distinct().Take(762).ToArray();
+        },deadline.Token).ConfigureAwait(false);
+        var found=new ConcurrentBag<Candidate>();
+        try
+        {
+            await Parallel.ForEachAsync(addresses,new ParallelOptions{MaxDegreeOfParallelism=64,CancellationToken=deadline.Token},async (address,token)=>
             {
-                using var response=await DiscoveryHttp.GetAsync($"https://{address}:47995/v1/info",token);
-                if(!response.IsSuccessStatusCode)return;
-                using var data=JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token));
-                var root=data.RootElement;
-                if(root.ValueKind!=JsonValueKind.Object||!root.TryGetProperty("protocol",out var protocol)||protocol.ValueKind!=JsonValueKind.String||
-                    protocol.GetString()!="1.2"||!root.TryGetProperty("device_id",out var id)||id.ValueKind!=JsonValueKind.String||
-                    id.GetString() is not {Length:32} device||!device.All(Uri.IsHexDigit)||
-                    !root.TryGetProperty("fingerprint",out var fingerprint)||fingerprint.ValueKind!=JsonValueKind.String||
-                    fingerprint.GetString() is not {Length:64} pin||!pin.All(Uri.IsHexDigit)||
-                    !root.TryGetProperty("pairing",out var paired)||paired.ValueKind is not (JsonValueKind.True or JsonValueKind.False))return;
-                found.Add(new Candidate(address,device,paired.GetBoolean()));
-            }
-            catch(Exception error) when(error is HttpRequestException or OperationCanceledException or JsonException or IOException){}
-        });
+                if(await Probe(address,token).ConfigureAwait(false) is not { } candidate)return;
+                found.Add(candidate);
+                progress?.Report(candidate);
+            }).ConfigureAwait(false);
+        }
+        catch(OperationCanceledException) when(!cancellation.IsCancellationRequested) { }
+        cancellation.ThrowIfCancellationRequested();
         return found.OrderBy(entry=>entry.Address.ToString(),StringComparer.Ordinal).ToArray();
+    }
+
+    internal static async Task<Candidate?> Probe(IPAddress address,CancellationToken cancellation)
+    {
+        try
+        {
+            using var request=new HttpRequestMessage(HttpMethod.Get,$"https://{address}:47995/v1/info")
+            { Version=HttpVersion.Version11,VersionPolicy=HttpVersionPolicy.RequestVersionExact };
+            request.Headers.ConnectionClose=true;
+            using var response=await DiscoveryHttp.SendAsync(request,cancellation).ConfigureAwait(false);
+            if(response.StatusCode!=HttpStatusCode.OK||!request.Options.TryGetValue(PeerFingerprint,out var peer))return null;
+            using var data=JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(cancellation).ConfigureAwait(false));
+            return ParseCandidate(address,peer,data.RootElement);
+        }
+        catch(OperationCanceledException) when(!cancellation.IsCancellationRequested) { return null; }
+        catch(Exception error) when(error is HttpRequestException or JsonException or IOException or CryptographicException) { return null; }
+    }
+
+    internal static Candidate? ParseCandidate(IPAddress address,string peer,JsonElement root)
+    {
+        if(root.ValueKind!=JsonValueKind.Object || ReadString("protocol") is not ("1.2" or "1.3") ||
+            ReadString("device_id") is not { Length:32 } id || !id.All(Uri.IsHexDigit) ||
+            peer.Length!=64 || !peer.All(Uri.IsHexDigit) || !StringComparer.OrdinalIgnoreCase.Equals(ReadString("fingerprint"),peer))return null;
+        var platform=ReadString("platform");
+        return new Candidate(address,id.ToLowerInvariant(),peer.ToLowerInvariant(),platform is "windows" or "linux" or "android" ? platform : null,
+            root.TryGetProperty("short_pairing",out var pair) && pair.ValueKind==JsonValueKind.True);
+
+        string? ReadString(string name)=>root.TryGetProperty(name,out var value)&&value.ValueKind==JsonValueKind.String?value.GetString():null;
     }
 
     internal static IEnumerable<IPAddress> Subnet(IPAddress local,int prefix)

@@ -45,7 +45,7 @@ static class ShortPairing
         }
     }
 
-    internal static async Task<Result> Pair(string settings,IPAddress address,string code,CancellationToken cancellation)
+    internal static async Task<Result> Pair(string settings,IPAddress address,string code,CancellationToken cancellation,ReceiverDiscovery.Candidate? expected=null)
     {
         if(code.Length!=6||!code.All(char.IsAsciiDigit))throw new BoxRequestException("PAIR_CODE_INVALID");
         var executable=await Task.Run(()=>Extract(settings),cancellation);
@@ -57,10 +57,12 @@ static class ShortPairing
         using var process=Process.Start(start)??throw new BoxRequestException("PAIR_SETUP_FAILED");
         try
         {
-            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(new { Address=address.ToString(), Code=code }).AsMemory(),cancellation);
+            var input=new { Address=address.ToString(),Code=code,Expected=expected is null?null:new { device_id=expected.DeviceId,fingerprint=expected.Fingerprint } };
+            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(input).AsMemory(),cancellation);
             process.StandardInput.Close();
             var response=await process.StandardOutput.ReadToEndAsync(cancellation);
             await process.WaitForExitAsync(cancellation);
+            cancellation.ThrowIfCancellationRequested();
             if(process.ExitCode!=0||response.Length>2048)throw new BoxRequestException("PAIR_SETUP_FAILED");
             var outcome=JsonSerializer.Deserialize<Result>(response,Wire)??throw new BoxRequestException("PAIR_SETUP_FAILED");
             if(outcome.Error is { } error)throw new BoxRequestException(error);
