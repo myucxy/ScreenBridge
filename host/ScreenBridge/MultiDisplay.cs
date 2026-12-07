@@ -6,6 +6,19 @@ namespace ScreenBridge;
 
 sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservations reservations) : IDisposable
 {
+    static long _topologyEpoch = 1;
+    static readonly object _sourcesCacheGate = new();
+    static (long Epoch, long Tick, Sources Value)? _cachedSources;
+    const long SourcesCacheTtlMs = 30_000;
+
+    internal static long TopologyEpoch => Volatile.Read(ref _topologyEpoch);
+
+    internal static void InvalidateTopologyCache()
+    {
+        Interlocked.Increment(ref _topologyEpoch);
+        lock (_sourcesCacheGate) _cachedSources = null;
+    }
+
     readonly Dictionary<string, RunningOutput> _running = new(StringComparer.Ordinal);
     readonly Dictionary<string, string> _errors = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> _retryAfter = new(StringComparer.Ordinal);
@@ -14,6 +27,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     ReceiverPreferences _preferences = new();
     long _nextTopologyCheck;
     string? _receiver;
+    string? _platform;
+    bool _supportsQualityModes;
     long _lastResponse;
     int _growthRequested;
     bool _refreshAfterUnlock;
@@ -218,9 +233,9 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             .Where(executable => File.Exists(executable)).ToArray();
     }
 
-    internal async Task Connect(BoxClient client, BoxStatus status, ReceiverPreferences preferences, bool exactModes=false,CancellationToken cancellation=default)
+    internal async Task Connect(BoxClient client, BoxStatus status, ReceiverPreferences preferences, bool exactModes=false,CancellationToken cancellation=default,string? platform=null,bool supportsQualityModes=false,bool deferTrim=false)
     {
-        var sources = await ReadSources();
+        var sources = await ReadSources(requireFresh: true);
         var outputs = preferences.Eligible(status);
         if (sources.Virtual.Length < outputs.Length)
             throw new InvalidOperationException(Text(
@@ -236,6 +251,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         _requested = true;
         _exactModes = exactModes;
         _receiver = status.DeviceId;
+        _platform = platform ?? _platform;
+        _supportsQualityModes = supportsQualityModes;
         _lastResponse = Environment.TickCount64;
         var reservedElsewhere=reservations.Required(status.DeviceId,0);
         var staging=IncludeRunning(preferences,status,sources.Virtual.Length-reservedElsewhere);
@@ -243,7 +260,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         _retryAfter.Clear();
         try
         {
-            await Reconcile(client,status,sources,cancellation);
+            await Reconcile(client,status,sources,cancellation,deferTrim);
             cancellation.ThrowIfCancellationRequested();
         }
         catch
@@ -287,15 +304,22 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             var existing=WindowsDisplay.FindVirtualDisplays().Select(display=>display.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             var required=reservations.Required(status.DeviceId, demand);
             var preferredPaths=ReadSavedBindings(settings,status.DeviceId).Select(binding=>binding.MonitorPath).ToArray();
-            if (!WindowsDisplay.TryEnableVirtualDisplays(required,preferredPaths) && grow is not null && _growthRequested != required)
+            var enabledSync = WindowsDisplay.TryEnableVirtualDisplays(required,preferredPaths);
+            if (enabledSync)
+            {
+                if (WindowsDisplay.FindVirtualDisplays().Count != existing.Count)
+                    InvalidateTopologyCache();
+            }
+            else if (grow is not null && _growthRequested != required)
             {
                 _growthRequested = required;
                 try { await grow(required); }
                 catch { _growthRequested = 0; throw; }
+                InvalidateTopologyCache();
             }
             reservations.TrackEnabled(existing);
         }
-        await Reconcile(client, status, await ReadSources());
+        await Reconcile(client, status, await ReadSources(requireFresh: false));
     }
 
     internal void Unreachable()
@@ -303,30 +327,55 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         if (_requested && Environment.TickCount64 - _lastResponse >= 15_000) Stop();
     }
 
-    async Task<Sources> ReadSources()
+    async Task<Sources> ReadSources(bool requireFresh = false)
     {
-        var outputs = await setup.ReadDisplayOutputs();
-        var primary = SetupPayload.FindOutput(outputs, WindowsDisplay.PrimaryMonitorId(), Screen.PrimaryScreen?.DeviceName);
-        if (primary is null) throw new InvalidOperationException(Text("无法验证 Windows 主屏身份。", "Could not verify the Windows primary display."));
-
-        var virtualDisplays = new List<DisplayLayoutPlan.VirtualDisplay>();
-        var targets = new Dictionary<Guid, WindowsDisplay.Target>();
-        foreach (var target in WindowsDisplay.FindVirtualDisplays())
+        for (var attempt = 0; attempt < 2; attempt++)
         {
-            var capture = SetupPayload.FindOutput(outputs, target.MonitorId, target.Name);
-            if (capture is not { } id || id == primary || target.MonitorId is not { } path) continue;
-            if (targets.TryAdd(id, target))
-                virtualDisplays.Add(new(path, id, WindowsDisplay.Modes(target)));
+            var epoch = Volatile.Read(ref _topologyEpoch);
+            var now = Environment.TickCount64;
+            if (!requireFresh && attempt == 0)
+            {
+                lock (_sourcesCacheGate)
+                {
+                    if (_cachedSources is { } hit && hit.Epoch == epoch && now - hit.Tick < SourcesCacheTtlMs)
+                        return hit.Value;
+                }
+            }
+            var outputs = await setup.ReadDisplayOutputs();
+            var primary = SetupPayload.FindOutput(outputs, WindowsDisplay.PrimaryMonitorId(), Screen.PrimaryScreen?.DeviceName);
+            if (primary is null) throw new InvalidOperationException(Text("无法验证 Windows 主屏身份。", "Could not verify the Windows primary display."));
+
+            var virtualDisplays = new List<DisplayLayoutPlan.VirtualDisplay>();
+            var targets = new Dictionary<Guid, WindowsDisplay.Target>();
+            foreach (var target in WindowsDisplay.FindVirtualDisplays())
+            {
+                var capture = SetupPayload.FindOutput(outputs, target.MonitorId, target.Name);
+                if (capture is not { } id || id == primary || target.MonitorId is not { } path) continue;
+                if (targets.TryAdd(id, target))
+                    virtualDisplays.Add(new(path, id, WindowsDisplay.Modes(target)));
+            }
+            var result = new Sources(primary.Value, virtualDisplays.ToArray(), targets);
+            if (Volatile.Read(ref _topologyEpoch) == epoch)
+            {
+                lock (_sourcesCacheGate)
+                    _cachedSources = (epoch, Environment.TickCount64, result);
+                return result;
+            }
+            // Topology changed while display-probe was running; re-read once so Reconcile never consumes a stale snapshot.
+            if (attempt == 1) return result;
         }
-        return new Sources(primary.Value, virtualDisplays.ToArray(), targets);
+        throw new InvalidOperationException(Text("无法验证 Windows 主屏身份。", "Could not verify the Windows primary display."));
     }
 
-    async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default)
+    async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default,bool deferTrim=false)
     {
         cancellation.ThrowIfCancellationRequested();
         var displays = _preferences.Eligible(status);
         var bindings = LoadBindings(status.DeviceId, displays, sources.Virtual);
-        var plan = DisplayLayoutPlan.Create(displays, sources.Virtual, bindings, sources.Primary, _preferences.Experimental, _exactModes);
+        var qualityMode = _supportsQualityModes
+            ? StreamingPerformanceStore.ToProfileHint(StreamingPerformanceStore.Read(settings))
+            : null;
+        var plan = DisplayLayoutPlan.Create(displays, sources.Virtual, bindings, sources.Primary, _preferences.Experimental, _exactModes, qualityMode, _platform);
         var routes = plan.Routes.ToDictionary(route => route.Connector, StringComparer.Ordinal);
         var reported = (status.Outputs ?? []).GroupBy(output => output.Connector, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
@@ -400,7 +449,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         {
             // Verify fresh sources once and apply Windows display modes + saved layout atomically,
             // then launch capture instances + receiver pairing/apply in parallel.
-            var freshSources = await ReadSources();
+            var freshSources = await ReadSources(requireFresh: true);
             var prepared = new List<(DisplayLayoutPlan.Route Route, WindowsDisplay.Target Fresh, bool SharedEdid)>();
             var retryDelay = Environment.TickCount64 < _fastRetryUntil ? 2_000 : 12_000;
             if (OnApplyModesAndLayout is not null)
@@ -472,6 +521,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                             throw new InvalidOperationException(Text("Windows 虚拟屏已变化。", "The Windows virtual display changed."));
                         var shared = displayByConnector.GetValueOrDefault(route.Connector)?.SharedEdid ?? false;
                         WindowsDisplay.Apply(fresh, route.Profile);
+                        InvalidateTopologyCache();
                         prepared.Add((route, fresh, shared));
                     }
                     catch (InvalidOperationException error)
@@ -534,7 +584,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 foreach (var d in drifted) _errors[d.Connector] = error.Message;
             }
         }
-        reservations.Trim();
+        if (!deferTrim) reservations.Trim();
         if (toStop.Count > 0 && toStart.Count == 0 && drifted.Count == 0 && OnApplyModesAndLayout is not null)
         {
             try { await OnApplyModesAndLayout([], cancellation); }
@@ -561,12 +611,12 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 touchedReceiver=true;
                 return client.PairOutput(status.DisplayGeneration, route,cancellation);
             },cancellation);
-            for (var attempt = 0; attempt < 12; ++attempt)
+            for (var attempt = 0; attempt < 30; ++attempt)
             {
                 status = await client.Status(cancellation);
                 if (status.Outputs?.Any(output => output.Connector == route.Connector && output.State == "video_pairing") != true)
                     break;
-                await Task.Delay(250,cancellation);
+                await Task.Delay(100,cancellation);
             }
             touchedReceiver=true;
             await client.ApplyOutput(status.DisplayGeneration, route,cancellation);

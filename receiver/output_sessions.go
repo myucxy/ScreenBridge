@@ -46,6 +46,11 @@ type outputSession struct {
 	timer          *time.Timer
 	restorePairing func()
 	playerPID      int
+	fallbackCompat bool
+}
+
+func validQualityMode(mode string) bool {
+	return mode == "" || mode == "balanced" || mode == "low_latency" || mode == "sharp_text"
 }
 
 func outputVideoPort(port int) bool {
@@ -53,10 +58,13 @@ func outputVideoPort(port int) bool {
 }
 
 func (p Profile) validOutput() bool {
-	return p.valid() || (p.Width == 1280 && p.Height == 720 && p.FPS == 60 && p.Bitrate >= 8000 && p.Bitrate <= 20000)
+	return validQualityMode(p.QualityMode) && (p.valid() || (p.Width == 1280 && p.Height == 720 && p.FPS == 60 && p.Bitrate >= 8000 && p.Bitrate <= 20000))
 }
 
 func (d Display) acceptsOutputProfile(p Profile) bool {
+	if !validQualityMode(p.QualityMode) {
+		return false
+	}
 	rateMatches := math.Abs(d.Current.Rate-float64(p.FPS)) <= .51 || (p.FPS == 60 && math.Abs(d.Current.Rate-59) <= .2)
 	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && rateMatches &&
 		p.Width >= 640 && p.Width <= 3840 && p.Height >= 480 && p.Height <= 2160 && p.Width%2 == 0 && p.Height%2 == 0 &&
@@ -218,6 +226,10 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 }
 
 func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string) error {
+	return a.startOutputWithFallbackLocked(in, display, pin, false)
+}
+
+func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display, pin string, fallbackCompat bool) error {
 	if a.androidPlayback != nil {
 		return a.startAndroidOutputLocked(in, display, pin)
 	}
@@ -255,7 +267,7 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 	args := []string{"pair", videoHost, "--pin", pin}
 	state := "video_pairing"
 	if !pairing {
-		args = streamArguments(videoHost, in.Profile)
+		args = streamArguments(videoHost, in.Profile, a.platformPlayer != "", fallbackCompat)
 		state = "starting"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -304,7 +316,7 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 	done := make(chan struct{})
 	session := &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
-		request:      in, display: display, cancel: cancel, done: done,
+		request:      in, display: display, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
 	}
 	if !pairing {
 		session.Profile = &in.Profile
@@ -384,6 +396,24 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 		} else if pairing && session.restorePairing == nil {
 			restoreBackup()
 		}
+		// Controlled single-attempt fallback for Win64 HEVC/4:4:4 startup failure:
+		// retry once with safe H.264 4:2:0 hardware decode inside the same lease and display binding.
+		if !pairing && a.platformPlayer != "" && !session.fallbackCompat && session.State == "starting" && code == "PLAYER_EXIT" &&
+			a.lease.Explicit && !a.lease.Expired(time.Now()) {
+			actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
+			if ok && in.Generation == a.status.Generation {
+				a.appendPlayerLog(logPrefix + "Win64 auto-fallback to H.264 4:2:0 hardware decode")
+				if session.timer != nil {
+					session.timer.Stop()
+					session.timer = nil
+				}
+				session.cancel = nil
+				if err := a.startOutputWithFallbackLocked(in, actual, "", true); err == nil {
+					a.publishLocked()
+					return
+				}
+			}
+		}
 		a.stopOutputLocked(session, code)
 		a.updatePowerLocked()
 		a.publishLocked()
@@ -402,6 +432,19 @@ func (a *Agent) startOutputLocked(in outputRequest, display Display, pin string)
 				code = "FIRST_FRAME_TIMEOUT"
 				if pairing {
 					code = "VIDEO_PAIR_REQUIRED"
+				}
+			}
+			// Share single-attempt Win64 H.264 4:2:0 fallback on first-frame timeout as well as early exit.
+			if !pairing && a.platformPlayer != "" && !session.fallbackCompat && code == "FIRST_FRAME_TIMEOUT" &&
+				a.lease.Explicit && !a.lease.Expired(time.Now()) {
+				actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
+				if ok && in.Generation == a.status.Generation {
+					a.appendPlayerLog(logPrefix + "Win64 first-frame timeout; auto-fallback to H.264 4:2:0 hardware decode")
+					a.stopOutputLocked(session, "")
+					if err := a.startOutputWithFallbackLocked(in, actual, "", true); err == nil {
+						a.publishLocked()
+						return
+					}
 				}
 			}
 			restoreLegacy := pairing && session.restorePairing == nil
@@ -482,14 +525,30 @@ func (e *playerEvidence) observe(line string) bool {
 	return e.positioned && e.frames
 }
 
-func streamArguments(videoHost string, profile Profile) []string {
-	codec := "H.264"
-	if profile.Width > 2560 || profile.Height > 1440 {
-		codec = "auto"
-	}
-	return []string{"stream", videoHost, "Desktop", "--resolution", fmt.Sprintf("%dx%d", profile.Width, profile.Height),
-		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(profile.Bitrate), "--video-codec", codec,
+func streamArguments(videoHost string, profile Profile, isWindows bool, fallbackCompat bool) []string {
+	args := []string{"stream", videoHost, "Desktop", "--resolution", fmt.Sprintf("%dx%d", profile.Width, profile.Height),
+		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(profile.Bitrate),
 		"--video-decoder", "hardware", "--display-mode", "fullscreen", "--capture-system-keys", "never", "--audio-on-host", "--no-game-optimization"}
+	if !isWindows || fallbackCompat {
+		// Wyse 3040 (Cherry Trail i965) and Win64 fallback path stay strictly locked to H.264 8-bit 4:2:0.
+		args = append(args, "--video-codec", "H.264", "--no-yuv444", "--no-hdr")
+		if !isWindows && profile.QualityMode == "low_latency" {
+			args = append(args, "--no-vsync", "--no-frame-pacing")
+		}
+		return args
+	}
+	// Win64 receiver allows HEVC 4:2:0 negotiation via auto (host advertises H.264/HEVC, AV1 disabled)
+	// and optional YUV 4:4:4 in sharp_text mode with single-attempt automatic fallback above.
+	args = append(args, "--video-codec", "auto")
+	switch profile.QualityMode {
+	case "sharp_text":
+		args = append(args, "--yuv444")
+	case "low_latency":
+		args = append(args, "--no-yuv444", "--no-vsync", "--no-frame-pacing")
+	default:
+		args = append(args, "--no-yuv444")
+	}
+	return args
 }
 
 func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, connector string) {

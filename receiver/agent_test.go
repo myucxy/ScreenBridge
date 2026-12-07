@@ -31,10 +31,10 @@ func TestDisplayCapabilities(t *testing.T) {
 	if d.Connector != "DP-3" || d.WidthMM != 476 || d.Current.Width != 1920 || len(d.Modes) != 3 {
 		t.Fatalf("unexpected display: %+v", d)
 	}
-	if m, ok := d.match(Profile{1920, 1080, 60, 20000}); !ok || m.Rate != 60 {
+	if m, ok := d.match(Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 20000}); !ok || m.Rate != 60 {
 		t.Fatalf("match: %+v %v", m, ok)
 	}
-	if _, ok := d.match(Profile{2560, 1440, 60, 30000}); ok {
+	if _, ok := d.match(Profile{Width: 2560, Height: 1440, FPS: 60, Bitrate: 30000}); ok {
 		t.Fatal("unsupported resolution accepted")
 	}
 	if d := selectSoloDisplay(parseDisplayOutputs("DP-1 connected 1920x1080+0+0\nDP-2 connected 1920x1080+1920+0\n")); d.Connector != "" {

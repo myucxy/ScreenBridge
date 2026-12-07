@@ -307,12 +307,14 @@ sealed partial class MainWindow : Form
         foreach(var client in _pairedReceivers.Values)client.Dispose();
         _updates?.Dispose();
         _topologyLock.Dispose();
+        _virtualDisplaySetupLock.Dispose();
         _powerSync.Dispose();
     }
 
     protected override void WndProc(ref Message message)
     {
         if(message.Msg is 0x0011 or 0x0016)_windowsShuttingDown=true;
+        if(message.Msg is 0x007E or 0x0219)MultiDisplay.InvalidateTopologyCache();
         if (_windowsPower?.Process(message)==true && IsHandleCreated && !IsDisposed)
             BeginInvoke(new Action(async()=>{try{await ApplyWindowsPower();}catch{}}));
         base.WndProc(ref message);
@@ -920,32 +922,52 @@ sealed partial class MainWindow : Form
             catch(InvalidOperationException) { _pendingLayoutApply=false; }
         }
         await RestoreConnections();
-        foreach(var (address,controller) in _outputControllers.Where(entry=>entry.Value.Requested&&entry.Key!=_client?.Address.ToString()).ToArray())
+        var activeNonPrimary=_outputControllers
+            .Where(entry=>entry.Value.Requested&&entry.Key!=_client?.Address.ToString())
+            .Select(entry=>(Address:entry.Key,Controller:entry.Value,Client:_pairedReceivers[entry.Key]))
+            .Where(item=>!(_windowsPower.Asleep&&_preferences.Read(item.Client).FollowWindows))
+            .ToArray();
+        if(activeNonPrimary.Length>0&&!_windowsPower.Locked)
         {
-            if(_windowsPower.Locked)return;
-            var client=_pairedReceivers[address];
-            var preferences=_preferences.Read(client);
-            if(_windowsPower.Asleep&&preferences.FollowWindows)continue;
-            try
-            {
-                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                var status=await ReadInventory(client,deadline.Token);
-                if(_windowsPower.Locked)return;
-                if(ReceiverLeaseLost(client,status))
+            var probeResults=await Task.WhenAll(activeNonPrimary.Select(async item=>{
+                try
                 {
-                    await HandleReceiverLeaseLost(client,controller,status);
+                    using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    var status=await ReadInventory(item.Client,deadline.Token);
+                    return (item.Address,item.Controller,item.Client,Status:(BoxStatus?)status,Unavailable:false);
+                }
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException)
+                {
+                    return (item.Address,item.Controller,item.Client,Status:(BoxStatus?)null,Unavailable:true);
+                }
+            }));
+            foreach(var probe in probeResults)
+            {
+                if(_windowsPower.Locked)return;
+                if(probe.Unavailable||probe.Status is null)
+                {
+                    await HandleUnavailable(probe.Client,probe.Controller);
                     continue;
                 }
-                if(!_windowsPower.Asleep&&!_windowsPower.Locked&&status.HostDisplay=="off")
+                try
                 {
-                    using var wakeDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    status=await client.HostDisplayPower(false,wakeDeadline.Token);
-                    _powerSent[address]=(false,Environment.TickCount64);
+                    var status=probe.Status;
+                    if(ReceiverLeaseLost(probe.Client,status))
+                    {
+                        await HandleReceiverLeaseLost(probe.Client,probe.Controller,status);
+                        continue;
+                    }
+                    if(!_windowsPower.Asleep&&!_windowsPower.Locked&&status.HostDisplay=="off")
+                    {
+                        using var wakeDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                        status=await probe.Client.HostDisplayPower(false,wakeDeadline.Token);
+                        _powerSent[probe.Address]=(false,Environment.TickCount64);
+                    }
+                    await probe.Controller.Poll(probe.Client,status);
                 }
-                await controller.Poll(client,status);
+                catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { await HandleUnavailable(probe.Client,probe.Controller); }
             }
-            catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
-            catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { await HandleUnavailable(client,controller); }
         }
         // Keep non-active paired receivers fresh in the unified display list (with backoff for offline/repair devices).
         var idleReceivers=_pairedReceivers.Where(pair=>!_outputControllers[pair.Key].Requested&&pair.Key!=_client?.Address.ToString()).ToArray();
@@ -1300,7 +1322,9 @@ sealed partial class MainWindow : Form
         _desiredProfile=selected;_desiredLayout=layout;_desiredVideoPort=port;_desiredConnection=true;await RefreshBox();
     }
 
-    async Task ConnectOutputs(BoxClient client,BoxStatus initial,ReceiverPreferences preferences,bool exact,bool allowElevation,CancellationToken cancellation=default)
+    readonly SemaphoreSlim _virtualDisplaySetupLock=new(1,1);
+
+    async Task ConnectOutputs(BoxClient client,BoxStatus initial,ReceiverPreferences preferences,bool exact,bool allowElevation,CancellationToken cancellation=default,bool skipTrim=false)
     {
         var local=preferences.Eligible(initial).Length;
         if(local==0)throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
@@ -1313,58 +1337,73 @@ sealed partial class MainWindow : Form
             cancellation.ThrowIfCancellationRequested();
             if(SetupPayload.Bundled)await _setup.EnsureCapture();
             cancellation.ThrowIfCancellationRequested();
-            if(WindowsDisplay.FindVirtualDisplays().Count<needed)
+            await _virtualDisplaySetupLock.WaitAsync(cancellation);
+            try
             {
-                if(!allowElevation)
+                if(WindowsDisplay.FindVirtualDisplays().Count<needed)
                 {
-                    WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
-                    if(WindowsDisplay.FindVirtualDisplays().Count<needed)
-                        throw new InvalidOperationException(Text("正在等待 Windows 启用虚拟屏。", "Waiting for Windows to activate the virtual displays."));
+                    if(!allowElevation)
+                    {
+                        WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
+                        MultiDisplay.InvalidateTopologyCache();
+                        if(WindowsDisplay.FindVirtualDisplays().Count<needed)
+                            throw new InvalidOperationException(Text("正在等待 Windows 启用虚拟屏。", "Waiting for Windows to activate the virtual displays."));
+                    }
+                    else
+                    {
+                        SetStatus(()=>Text($"正在分配 {needed} 块虚拟屏。", $"Allocating {needed} virtual displays."));
+                        if(!WindowsDisplay.HasInstalledDriver())await _setup.Prepare(extend:false,installDriver:true);
+                        cancellation.ThrowIfCancellationRequested();
+                        await ConfigureVirtualDisplays(needed,cancellation,preferredPaths);
+                    }
                 }
-                else
-                {
-                    SetStatus(()=>Text($"正在分配 {needed} 块虚拟屏。", $"Allocating {needed} virtual displays."));
-                    if(!WindowsDisplay.HasInstalledDriver())await _setup.Prepare(extend:false,installDriver:true);
-                    cancellation.ThrowIfCancellationRequested();
-                    await ConfigureVirtualDisplays(needed,cancellation,preferredPaths);
-                }
+                _reservations.TrackEnabled(existing);
             }
+            finally { _virtualDisplaySetupLock.Release(); }
             if(initial.StreamProfile is not null||initial.Layout!="outputs"&&initial.State=="video_pairing")
             {
                 await client.Stop(cancellation);
                 if(client==_client)_capture.Stop();
             }
-            _reservations.TrackEnabled(existing);
             await client.Presence("online",cancellation);
             if(initial.PowerState=="standby"||initial.HostDisplay=="off")await client.WakeDisplay(cancellation);
             var ready=await client.Status(cancellation);
             if(exact)
             {
-                var current=preferences.Eligible(ready);
-                var desired=current.Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>()
-                    .Select(profile=>new Mode(profile.Width,profile.Height,profile.Fps)).ToArray();
-                var modeSets=WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
-                var missing=desired.Distinct().Where(mode=>!modeSets.Any(modes=>
-                    modes.Any(candidate=>Profiles.Supports(candidate,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0))))).ToArray();
-                if(missing.Length>0&&allowElevation)
+                await _virtualDisplaySetupLock.WaitAsync(cancellation);
+                var reconfigured=false;
+                try
                 {
-                    SetStatus(()=>Text("正在为所选显示器添加分辨率。虚拟屏会短暂重连。", "Preparing resolutions for the selected displays. Virtual displays will reconnect briefly."));
-                    await DriverSetup.RequestVirtualDisplays(needed,missing);
-                    cancellation.ThrowIfCancellationRequested();
-                    var deadline=Stopwatch.StartNew();
-                    do
+                    var current=preferences.Eligible(ready);
+                    var desired=current.Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>()
+                        .Select(profile=>new Mode(profile.Width,profile.Height,profile.Fps)).ToArray();
+                    var modeSets=WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
+                    var missing=desired.Distinct().Where(mode=>!modeSets.Any(modes=>
+                        modes.Any(candidate=>Profiles.Supports(candidate,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0))))).ToArray();
+                    if(missing.Length>0&&allowElevation)
                     {
-                        WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
-                        if(WindowsDisplay.FindVirtualDisplays().Count>=needed)break;
-                        await Task.Delay(400,cancellation);
-                    }while(deadline.Elapsed<TimeSpan.FromSeconds(12));
-                    ready=await client.Status(cancellation);
+                        SetStatus(()=>Text("正在为所选显示器添加分辨率。虚拟屏会短暂重连。", "Preparing resolutions for the selected displays. Virtual displays will reconnect briefly."));
+                        await DriverSetup.RequestVirtualDisplays(needed,missing);
+                        cancellation.ThrowIfCancellationRequested();
+                        var deadline=Stopwatch.StartNew();
+                        do
+                        {
+                            WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
+                            if(WindowsDisplay.FindVirtualDisplays().Count>=needed)break;
+                            await Task.Delay(400,cancellation);
+                        }while(deadline.Elapsed<TimeSpan.FromSeconds(12));
+                        MultiDisplay.InvalidateTopologyCache();
+                        reconfigured=true;
+                    }
                 }
+                finally { _virtualDisplaySetupLock.Release(); }
+                if(reconfigured)ready=await client.Status(cancellation);
             }
             SetStatus(()=>Text("正在启动所选显示器的串流。","Starting streams for the selected displays."));
-            await controller.Connect(client,ready,preferences,exact,cancellation);
+            var receiverInfo=_receiverInfo.GetValueOrDefault(client.Address.ToString());
+            await controller.Connect(client,ready,preferences,exact,cancellation,receiverInfo?.Platform,receiverInfo?.QualityModes==true,deferTrim:skipTrim);
         }
-        finally { _reservations.TrackEnabled(existing);_reservations.Trim(); }
+        finally { _reservations.TrackEnabled(existing); if(!skipTrim)_reservations.Trim(); }
     }
 
     void VerifyLayout(string layout,int port)
@@ -1377,11 +1416,11 @@ sealed partial class MainWindow : Form
 
     async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation,IReadOnlyList<string>? preferredMonitorPaths=null)
     {
-        if(WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths))return;
+        if(WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths)){MultiDisplay.InvalidateTopologyCache();return;}
         for(var attempt=0;attempt<5;attempt++)
         {
             await Task.Delay(500,cancellation);
-            if(WindowsDisplay.FindVirtualDisplays().Count>=needed)return;
+            if(WindowsDisplay.FindVirtualDisplays().Count>=needed){MultiDisplay.InvalidateTopologyCache();return;}
         }
         if(VirtualDisplaySetup.ConfiguredCapacity()>=needed)
             throw new InvalidOperationException(Text("Windows 未启用全部所选扩展屏。重新点击连接可重试。", "Windows did not activate all selected displays. Select Connect to retry."));
@@ -1391,6 +1430,7 @@ sealed partial class MainWindow : Form
         var timer=Stopwatch.StartNew();
         WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths);
         while(WindowsDisplay.FindVirtualDisplays().Count<needed&&timer.Elapsed<TimeSpan.FromSeconds(12))await Task.Delay(600,cancellation);
+        MultiDisplay.InvalidateTopologyCache();
         if(WindowsDisplay.FindVirtualDisplays().Count<needed)
             throw new InvalidOperationException(Text("驱动已配置，请在 Windows 显示设置中启用所需的扩展屏。", "The driver is configured. Enable the required extended displays in Windows Display Settings."));
     }
@@ -1568,6 +1608,7 @@ sealed partial class MainWindow : Form
                 _pendingLayoutApply=true;
                 return false;
             }
+            MultiDisplay.InvalidateTopologyCache();
             var snapshot=CollectUnifiedDisplaySnapshot(triggerAddress,pendingForTrigger);
             if(snapshot is null||snapshot.Extended.Count==0)
             {

@@ -7,7 +7,8 @@ using System.Text.Json.Serialization;
 
 namespace ScreenBridge;
 
-public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps);
+public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps,
+    [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? QualityMode = null);
 public sealed record Mode(int Width, int Height, double Rate);
 public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mode Current, Mode[]? Modes,
     Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false);
@@ -23,7 +24,7 @@ public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate
 public sealed record UpdateApplyResponse(bool Ok, string JobId, string Version);
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
-    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false);
+    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
 public sealed record VideoPairing(string VideoPin);
 

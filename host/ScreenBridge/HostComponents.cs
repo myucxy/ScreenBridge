@@ -72,14 +72,14 @@ static class HostComponents
         return expectedName is null || reader.ReadToDescendant("hostname") && reader.ReadElementContentAsString() == expectedName;
     }
 
-    internal static async Task<bool> SunshineResponds(IPAddress address, int port, string? expectedName=null)
+    internal static async Task<bool> SunshineResponds(IPAddress address, int port, string? expectedName=null, CancellationToken cancellation=default)
     {
         try
         {
-            using var response = await ProbeClient.GetAsync($"http://{address}:{port}/serverinfo");
+            using var response = await ProbeClient.GetAsync($"http://{address}:{port}/serverinfo", cancellation);
             if (response.StatusCode != HttpStatusCode.OK)
                 return false;
-            using var stream = await response.Content.ReadAsStreamAsync();
+            using var stream = await response.Content.ReadAsStreamAsync(cancellation);
             return IsSunshineResponse(stream,expectedName);
         }
         catch (Exception ex) when (ex is HttpRequestException or OperationCanceledException or XmlException)

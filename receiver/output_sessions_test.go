@@ -19,7 +19,7 @@ func TestIndividualOutputFailureAndAuthenticatedStop(t *testing.T) {
 	if _, ok := outputTarget(overlap, "HDMI1", "second-edid"); ok {
 		t.Fatal("outputs with overlapping viewports are ambiguous")
 	}
-	if _, ok := displays[1].match(Profile{1280, 720, 60, 10000}); !ok {
+	if _, ok := displays[1].match(Profile{Width: 1280, Height: 720, FPS: 60, Bitrate: 10000}); !ok {
 		t.Fatal("the 720p stream must be compatible with HDMI1")
 	}
 	token := strings.Repeat("a", 64)
@@ -69,25 +69,25 @@ func TestOutputVideoPortFamilies(t *testing.T) {
 
 func TestExactOutputModeRequiresActualScanout(t *testing.T) {
 	display := Display{Current: Mode{1366, 768, 59.79}, Modes: []Mode{{1366, 768, 59.79}, {1280, 800, 59.91}}}
-	if !display.acceptsOutputProfile(Profile{1366, 768, 60, 10000}) {
+	if !display.acceptsOutputProfile(Profile{Width: 1366, Height: 768, FPS: 60, Bitrate: 10000}) {
 		t.Fatal("fractional native resolution should accept the nominal 60 fps profile")
 	}
-	if display.acceptsOutputProfile(Profile{1280, 800, 60, 10000}) {
+	if display.acceptsOutputProfile(Profile{Width: 1280, Height: 800, FPS: 60, Bitrate: 10000}) {
 		t.Fatal("a custom unselected physical mode must not be accepted")
 	}
 	display.Current = Mode{1280, 800, 59.91}
-	if !display.acceptsOutputProfile(Profile{1280, 800, 60, 10000}) || display.acceptsOutputProfile(Profile{1366, 768, 60, 10000}) {
+	if !display.acceptsOutputProfile(Profile{Width: 1280, Height: 800, FPS: 60, Bitrate: 10000}) || display.acceptsOutputProfile(Profile{Width: 1366, Height: 768, FPS: 60, Bitrate: 10000}) {
 		t.Fatal("custom resolutions must follow the mode actually in use")
 	}
 	win59 := Display{Current: Mode{3840, 2160, 59}, Modes: []Mode{{3840, 2160, 59}}, Active: true, Primary: true}
-	if !win59.acceptsOutputProfile(Profile{3840, 2160, 60, 80000}) {
+	if !win59.acceptsOutputProfile(Profile{Width: 3840, Height: 2160, FPS: 60, Bitrate: 80000}) {
 		t.Fatal("Windows 59 Hz (59.94 Hz truncated) 4K monitor must accept nominal 60 fps 80 Mbps profile")
 	}
-	if win59.acceptsOutputProfile(Profile{3840, 2160, 75, 60000}) {
+	if win59.acceptsOutputProfile(Profile{Width: 3840, Height: 2160, FPS: 75, Bitrate: 60000}) {
 		t.Fatal("Windows 59 Hz monitor must not accept 75 fps profile")
 	}
 	win60 := Display{Current: Mode{3840, 2160, 60}, Modes: []Mode{{3840, 2160, 60}}, Active: true, Primary: true}
-	if win60.acceptsOutputProfile(Profile{3840, 2160, 59, 60000}) {
+	if win60.acceptsOutputProfile(Profile{Width: 3840, Height: 2160, FPS: 59, Bitrate: 60000}) {
 		t.Fatal("60 Hz monitor must not accept mismatched 59 fps profile")
 	}
 	fakePlayer := t.TempDir() + "/Moonlight.exe"
@@ -142,5 +142,58 @@ func TestPlayerEvidenceMatchesMacroblockAlignedResolutions(t *testing.T) {
 	}
 	if matchesAlignedDimension(0, 1920) || matchesAlignedDimension(1920, 0) {
 		t.Fatal("non-positive dimensions must not match")
+	}
+}
+
+func TestStreamArgumentsWyseLockAndWin64Modes(t *testing.T) {
+	hasFlag := func(args []string, flag string) bool {
+		for _, a := range args {
+			if a == flag {
+				return true
+			}
+		}
+		return false
+	}
+	flagValue := func(args []string, flag string) string {
+		for i := 0; i+1 < len(args); i++ {
+			if args[i] == flag {
+				return args[i+1]
+			}
+		}
+		return ""
+	}
+
+	// Wyse must remain strictly locked to H.264 4:2:0 even at 4K or sharp_text mode.
+	wyse4k := streamArguments("192.168.9.10:48989", Profile{Width: 3840, Height: 2160, FPS: 60, Bitrate: 20000, QualityMode: "sharp_text"}, false, false)
+	if flagValue(wyse4k, "--video-codec") != "H.264" || !hasFlag(wyse4k, "--no-yuv444") || !hasFlag(wyse4k, "--no-hdr") || hasFlag(wyse4k, "--yuv444") {
+		t.Fatalf("Wyse must stay locked to H.264 + --no-yuv444 + --no-hdr, got: %v", wyse4k)
+	}
+	// Wyse low_latency adds --no-vsync and --no-frame-pacing while keeping H.264 lock.
+	wyseLL := streamArguments("192.168.9.10:48989", Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 16000, QualityMode: "low_latency"}, false, false)
+	if flagValue(wyseLL, "--video-codec") != "H.264" || !hasFlag(wyseLL, "--no-vsync") || !hasFlag(wyseLL, "--no-frame-pacing") {
+		t.Fatalf("Wyse low_latency flags mismatch: %v", wyseLL)
+	}
+
+	// Win64 balanced negotiates HEVC/H.264 via auto without 4:4:4; sharp_text requests --yuv444; fallbackCompat forces H.264 4:2:0.
+	winBal := streamArguments("192.168.9.10:48989", Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 20000}, true, false)
+	if flagValue(winBal, "--video-codec") != "auto" || !hasFlag(winBal, "--no-yuv444") || hasFlag(winBal, "--no-vsync") {
+		t.Fatalf("Win64 balanced flags mismatch: %v", winBal)
+	}
+	winSharp := streamArguments("192.168.9.10:48989", Profile{Width: 2560, Height: 1440, FPS: 60, Bitrate: 35000, QualityMode: "sharp_text"}, true, false)
+	if flagValue(winSharp, "--video-codec") != "auto" || !hasFlag(winSharp, "--yuv444") {
+		t.Fatalf("Win64 sharp_text flags mismatch: %v", winSharp)
+	}
+	winFallback := streamArguments("192.168.9.10:48989", Profile{Width: 2560, Height: 1440, FPS: 60, Bitrate: 35000, QualityMode: "sharp_text"}, true, true)
+	if flagValue(winFallback, "--video-codec") != "H.264" || !hasFlag(winFallback, "--no-yuv444") || !hasFlag(winFallback, "--no-hdr") || hasFlag(winFallback, "--yuv444") {
+		t.Fatalf("Win64 fallbackCompat must lock to H.264 4:2:0, got: %v", winFallback)
+	}
+
+	// Invalid quality_mode must be rejected.
+	d := Display{Connector: "DP1", Active: true, Current: Mode{Width: 1920, Height: 1080, Rate: 60}}
+	if !d.acceptsOutputProfile(Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 20000, QualityMode: "low_latency"}) {
+		t.Fatal("valid low_latency quality_mode must be accepted")
+	}
+	if d.acceptsOutputProfile(Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 20000, QualityMode: "injected --flag"}) {
+		t.Fatal("invalid quality_mode must be rejected")
 	}
 }

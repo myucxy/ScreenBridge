@@ -889,33 +889,47 @@ sealed partial class MainWindow
             }
         }
 
-        // 3. Connect target receivers sequentially after upfront parallel probe + unified virtual display allocation
-        // to avoid host-side _reservations / SetDisplayConfig / UAC races, while preserving partial-failure isolation.
+        // 3. Connect target receivers with bounded concurrency (2 receivers in parallel) after upfront
+        // parallel probe + single unified virtual-display/mode allocation, keeping _reservations.Trim() deferred
+        // until all target receivers finish so concurrent routes never reclaim each other's displays.
         var toConnect = toRun.Where(item => item.NeedsWork).ToArray();
         if (toConnect.Length > 0)
         {
             SetStatus(() => Text($"正在连接 {toConnect.Length} 台接收端（共 {toRun.Sum(i => i.Eligible.Length)} 块显示器）…",
                 $"Connecting {toConnect.Length} receiver(s) ({toRun.Sum(i => i.Eligible.Length)} displays)…"));
 
-            foreach (var item in toConnect)
+            using var bounded = new SemaphoreSlim(2, 2);
+            try
             {
-                cancellation.ThrowIfCancellationRequested();
-                try
+                await Task.WhenAll(toConnect.Select(async item =>
                 {
-                    await WithReceiverLease(item.Client, item.Info, cancellation, async () =>
+                    await bounded.WaitAsync(cancellation);
+                    try
                     {
-                        await ConnectOutputs(item.Client, item.Status, item.Prefs, item.Info.ExactOutputModes, allowElevation: true, cancellation);
-                    });
-                    if (TryReadPreferences(item.Client, out var latestPrefs))
-                        _preferences.Save(item.Client, latestPrefs with { ResumeRequested = true });
-                    _resumePending.Remove(item.Address);
-                    _unifiedConnectErrors.Remove(item.Address);
-                }
-                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
-                catch (Exception error) when (error is InvalidOperationException or HttpRequestException or OperationCanceledException or BoxRequestException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-                {
-                    _unifiedConnectErrors[item.Address] = error.Message;
-                }
+                        cancellation.ThrowIfCancellationRequested();
+                        await WithReceiverLease(item.Client, item.Info, cancellation, async () =>
+                        {
+                            await ConnectOutputs(item.Client, item.Status, item.Prefs, item.Info.ExactOutputModes, allowElevation: true, cancellation, skipTrim: true);
+                        });
+                        if (TryReadPreferences(item.Client, out var latestPrefs))
+                            _preferences.Save(item.Client, latestPrefs with { ResumeRequested = true });
+                        _resumePending.Remove(item.Address);
+                        _unifiedConnectErrors.Remove(item.Address);
+                    }
+                    catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
+                    catch (Exception error) when (error is InvalidOperationException or HttpRequestException or OperationCanceledException or BoxRequestException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+                    {
+                        _unifiedConnectErrors[item.Address] = error.Message;
+                    }
+                    finally
+                    {
+                        bounded.Release();
+                    }
+                }));
+            }
+            finally
+            {
+                _reservations.Trim();
             }
             cancellation.ThrowIfCancellationRequested();
         }

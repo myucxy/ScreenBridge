@@ -102,6 +102,7 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
         var token = csrf.RootElement.GetProperty("csrf_token").GetString() ?? throw PairingFailed();
         var pairing = await requestPairing();
         var timer = Stopwatch.StartNew();
+        var pollMs = 75;
         do
         {
             using var pending = await Get(sunshine, "pin",cancellation);
@@ -119,10 +120,22 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
                 if (!response.IsSuccessStatusCode) throw PairingFailed();
                 using var result = await response.Content.ReadFromJsonAsync<JsonDocument>(cancellation);
                 if (result?.RootElement.GetProperty("status").GetBoolean() != true) throw PairingFailed();
-                await Task.Delay(800,cancellation);
+                // Poll clients/list with fast backoff instead of blind 800 ms sleep.
+                var confirm = Stopwatch.StartNew();
+                var confirmMs = 50;
+                while (confirm.Elapsed < TimeSpan.FromSeconds(2))
+                {
+                    using var updated = await Get(sunshine, "clients/list", cancellation);
+                    if (updated.RootElement.GetProperty("named_certs").EnumerateArray().Any(entry =>
+                        entry.GetProperty("name").GetString() == name && entry.GetProperty("enabled").GetBoolean()))
+                        return;
+                    await Task.Delay(confirmMs, cancellation);
+                    confirmMs = Math.Min(150, confirmMs * 2);
+                }
                 return;
             }
-            await Task.Delay(300,cancellation);
+            await Task.Delay(pollMs,cancellation);
+            pollMs = Math.Min(150, pollMs * 2);
         } while (timer.Elapsed < TimeSpan.FromSeconds(24));
         throw new InvalidOperationException(Text("接收端无法连接 Windows 串流端口。请检查两端是否在同一局域网，或打开「高级设置 → 允许专用网络连接」。",
             "The receiver could not reach the Windows streaming ports. Check the local network or select Advanced → Allow private LAN."));

@@ -43,10 +43,11 @@ type Mode struct {
 	Rate   float64 `json:"rate"`
 }
 type Profile struct {
-	Width   int `json:"width"`
-	Height  int `json:"height"`
-	FPS     int `json:"fps"`
-	Bitrate int `json:"bitrate_kbps"`
+	Width       int    `json:"width"`
+	Height      int    `json:"height"`
+	FPS         int    `json:"fps"`
+	Bitrate     int    `json:"bitrate_kbps"`
+	QualityMode string `json:"quality_mode,omitempty"`
 }
 type Display struct {
 	Connector  string `json:"connector"`
@@ -922,6 +923,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"output_streaming":    a.supportsOutputSessions(),
 			"host_display_power":  a.power.run != nil,
 			"exact_output_modes":  true,
+			"quality_modes":       true,
 			"short_pairing":       true,
 			"exclusive_session":   true,
 			"update_supported":    a.updateSupported(),
@@ -1333,7 +1335,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.status.Profile = &in.Profile
 		a.status.Layout = in.Layout
 		a.status.LastError = ""
-		args := streamArguments(videoHost, in.Profile)
+		args := streamArguments(videoHost, in.Profile, a.platformPlayer != "", false)
 		if e := a.startLocked(args, false); e != nil {
 			if a.previous.Width != 0 {
 				_ = localMode(a.status.Display, a.previous)

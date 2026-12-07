@@ -8,11 +8,17 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
 {
     const int PointerUpdate = 0x0245, PointerDown = 0x0246, PointerUp = 0x0247, PointerCaptureChanged = 0x024C;
     const uint PointerCanceled = 0x8000, PointerTouch = 2, NoActivate = 0x0010;
+    const long MoveCoalesceMs = 8;
     readonly Dictionary<int, Point> contacts = [];
     readonly Dictionary<uint, int> ids = [];
+    readonly System.Windows.Forms.Timer moveFlush = new() { Interval = 8 };
     string? epoch, pendingCancel;
+    bool movePending, moveFlushWired;
+    long lastMoveTick;
     nint player;
     int playerPid, width, height;
+
+    internal bool HasTarget => epoch is not null || pendingCancel is not null;
 
     protected override bool ShowWithoutActivation => true;
     protected override CreateParams CreateParams
@@ -160,6 +166,13 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
                 CancelContacts();
                 return;
             }
+            if (message.Msg != PointerUpdate)
+            {
+                // Flush any pending MOVE snapshot BEFORE mutating contacts/ids so the pre-transition position is preserved without duplicate sends.
+                FlushPendingMove();
+                if (pendingCancel is not null) return;
+                lastMoveTick = 0;
+            }
             if (message.Msg == PointerDown && !ids.ContainsKey(sourceId))
             {
                 if (ids.Count >= 10) { CancelContacts(); return; }
@@ -171,10 +184,52 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
             else if (Bounds.Contains(point))
                 contacts[contact] = new Point((int)((long)(point.X-Left)*65535/(Width-1)),(int)((long)(point.Y-Top)*65535/(Height-1)));
             else { CancelContacts(); return; }
-            if (!Send(epoch,false)) CancelContacts(force:true);
+            if (message.Msg == PointerUpdate)
+            {
+                var now = Environment.TickCount64;
+                if (lastMoveTick == 0 || now - lastMoveTick >= MoveCoalesceMs)
+                {
+                    ClearPendingMove();
+                    lastMoveTick = now;
+                    if (!Send(epoch,false)) CancelContacts(force:true);
+                }
+                else
+                {
+                    movePending = true;
+                    EnsureMoveFlushTimer();
+                    if (!moveFlush.Enabled) moveFlush.Start();
+                }
+            }
+            else
+            {
+                if (!Send(epoch,false)) CancelContacts(force:true);
+            }
             return;
         }
         base.WndProc(ref message);
+    }
+
+    void EnsureMoveFlushTimer()
+    {
+        if (moveFlushWired) return;
+        moveFlushWired = true;
+        moveFlush.Tick += (_, _) => FlushPendingMove();
+    }
+
+    void FlushPendingMove()
+    {
+        moveFlush.Stop();
+        if (!movePending) return;
+        movePending = false;
+        if (epoch is not { } token || pendingCancel is not null || contacts.Count == 0) return;
+        lastMoveTick = Environment.TickCount64;
+        if (!Send(token, false)) CancelContacts(force: true);
+    }
+
+    void ClearPendingMove()
+    {
+        movePending = false;
+        moveFlush.Stop();
     }
 
     bool Send(string token,bool canceled) => agent.QueueCommand(JsonSerializer.Serialize(new {
@@ -183,9 +238,17 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
 
     void CancelContacts(bool force = false)
     {
+        ClearPendingMove();
+        lastMoveTick = 0;
         if ((force || contacts.Count != 0) && epoch is { } token && !Send(token,true)) pendingCancel = token;
         contacts.Clear();
         ids.Clear();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) moveFlush.Dispose();
+        base.Dispose(disposing);
     }
 
     internal void Suspend()

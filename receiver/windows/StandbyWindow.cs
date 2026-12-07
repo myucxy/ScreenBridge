@@ -109,7 +109,7 @@ sealed class StandbyWindow : Form
         if (!windowed) SetFullscreen(true);
         timer.Tick += (_, _) => ReadStatus();
         pointerTimer.Tick += (_, _) => { UpdatePlaybackVisibility(); touchOverlay.Track(); };
-        Shown += (_, _) => { ReadStatus(); timer.Start(); pointerTimer.Start(); };
+        Shown += (_, _) => { ReadStatus(); timer.Start(); SyncPointerTimer(); };
         Resize += (_, _) => PlaceControls();
         DpiChanged += (_, _) => { PlaceControls(); Invalidate(); };
         PlaceControls();
@@ -145,6 +145,7 @@ sealed class StandbyWindow : Form
             RefreshReleaseLink();
             pin.Text = "—";
             RestoreStandby();
+            SyncPointerTimer();
             Invalidate();
             return;
         }
@@ -184,6 +185,7 @@ sealed class StandbyWindow : Form
             sessionState = details.TryGetProperty("state", out var session) ? session.GetString() : null;
             playerPID = details.TryGetProperty("player_pid", out var process) && process.TryGetInt32(out var pid) ? pid : 0;
             UpdatePlaybackVisibility();
+            SyncPointerTimer();
             playable = details.TryGetProperty("playback_supported", out var support) && support.GetBoolean();
             pin.Text = details.TryGetProperty("pin", out var value) && value.GetString() is { Length: 6 } code ? code : "—";
             outputs = details.TryGetProperty("displays", out var displays) && displays.ValueKind == JsonValueKind.Array
@@ -201,6 +203,13 @@ sealed class StandbyWindow : Form
         }
         catch (IOException) { }
         catch (JsonException) { }
+    }
+
+    void SyncPointerTimer()
+    {
+        var active = agent.Running && (touchOverlay.HasTarget || sessionState is "starting" or "rendering_unverified" or "streaming");
+        if (active && !pointerTimer.Enabled) pointerTimer.Start();
+        else if (!active && pointerTimer.Enabled) pointerTimer.Stop();
     }
 
     void RestoreStandby()

@@ -11,7 +11,12 @@ static class DisplayLayoutPlan
     internal const int MaximumOutputs = (65514 - ManagedCapture.VideoPort) / PortInterval + 1;
     static readonly Profile SmallDisplay = new(1280, 720, 60, 10000);
 
-    internal static Profile? ExactProfile(DisplayInfo display)
+    internal const int WyseAggregateBitrateKbps = 32000;
+    internal const int AndroidMaxBitrateKbps = 20000;
+
+    internal static Profile? ExactProfile(DisplayInfo display) => ExactProfile(display, null, null);
+
+    internal static Profile? ExactProfile(DisplayInfo display, string? qualityMode, string? platform = null)
     {
         var mode=display.Current;
         var fps=(int)Math.Round(mode.Rate);
@@ -19,8 +24,26 @@ static class DisplayLayoutPlan
         if(fps==59&&Math.Abs(mode.Rate-59)<=0.2)fps=60;
         if(!display.Active||display.LinkBad||mode.Width is <640 or >3840||mode.Height is <480 or >2160||
             (mode.Width&1)!=0||(mode.Height&1)!=0||fps is <24 or >75)return null;
-        var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,80000);
-        return new Profile(mode.Width,mode.Height,fps,bitrate);
+        var maxBitrate = StringComparer.OrdinalIgnoreCase.Equals(platform, "android") ? AndroidMaxBitrateKbps : 80000;
+        var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,maxBitrate);
+        return new Profile(mode.Width,mode.Height,fps,bitrate,qualityMode);
+    }
+
+    internal static IReadOnlyList<Route> ApplyAggregateBitrateBudget(IReadOnlyList<Route> routes, string? platform)
+    {
+        if (routes.Count <= 1 || StringComparer.OrdinalIgnoreCase.Equals(platform, "windows"))
+            return routes;
+        var budget = StringComparer.OrdinalIgnoreCase.Equals(platform, "android")
+            ? AndroidMaxBitrateKbps
+            : WyseAggregateBitrateKbps;
+        var total = routes.Sum(r => r.Profile.BitrateKbps);
+        if (total <= budget) return routes;
+        var scale = (double)budget / total;
+        return routes.Select(r =>
+        {
+            var scaled = Math.Clamp((int)Math.Round(r.Profile.BitrateKbps * scale), 8000, r.Profile.BitrateKbps);
+            return r with { Profile = r.Profile with { BitrateKbps = scaled } };
+        }).ToArray();
     }
 
     internal static Binding[] FollowDisplayIdentities(IEnumerable<Binding> saved, DisplayInfo[] displays)
@@ -78,7 +101,8 @@ static class DisplayLayoutPlan
 
     // Explicit monitor paths identify virtual screens even when Windows renumbers DISPLAY names.
     internal static Result Create(IEnumerable<DisplayInfo> outputs, IEnumerable<VirtualDisplay> virtualDisplays,
-        IEnumerable<Binding> bindings, Guid primaryCaptureId, bool experimental = false, bool exact = false)
+        IEnumerable<Binding> bindings, Guid primaryCaptureId, bool experimental = false, bool exact = false,
+        string? qualityMode = null, string? platform = null)
     {
         var byConnector = outputs.Where(output => !string.IsNullOrWhiteSpace(output.Connector))
             .ToLookup(output => output.Connector, StringComparer.Ordinal);
@@ -104,13 +128,15 @@ static class DisplayLayoutPlan
             var sink = output.Single();
             var binding = pair[0];
             var source = byPath[binding.MonitorPath].Single();
-            var profile = exact ? ExactProfile(sink) : Profiles.Available(sink, source.Modes, experimental).FirstOrDefault();
+            var profile = exact
+                ? ExactProfile(sink, qualityMode, platform)
+                : Profiles.Available(sink, source.Modes, experimental).FirstOrDefault() is { } compat ? compat with { QualityMode = qualityMode } : null;
             if(exact && profile is not null && !source.Modes.Any(mode=>Profiles.Supports(mode,profile)))profile=null;
             if (!exact && profile is null && ((sink.Modes ?? []).Any(mode => Profiles.Supports(mode, SmallDisplay)) ||
                 sink.Active && sink.Current.Width >= 1024 && sink.Current.Height >= 720 &&
                 (Math.Abs(sink.Current.Rate - 60) <= .3 || Math.Abs(sink.Current.Rate - 59) <= .2)) &&
                 source.Modes.Any(mode => Profiles.Supports(mode, SmallDisplay)))
-                profile = SmallDisplay;
+                profile = SmallDisplay with { QualityMode = qualityMode };
 
             // Port families occupy base −5 through base +21. Stop before the valid port range ends.
             var port = ManagedCapture.VideoPort + (long)binding.Slot * PortInterval;
@@ -123,6 +149,6 @@ static class DisplayLayoutPlan
             }
             routes.Add(new Route(sink.Connector, sink.EdidSha256, source.CaptureId, profile, (int)port));
         }
-        return new Result(routes, unavailable.ToArray());
+        return new Result(ApplyAggregateBitrateBudget(routes, platform), unavailable.ToArray());
     }
 }

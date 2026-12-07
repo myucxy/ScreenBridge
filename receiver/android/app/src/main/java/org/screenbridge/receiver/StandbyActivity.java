@@ -68,6 +68,11 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private String pendingInstall = "";
     private String touchEpoch = "";
     private final AtomicInteger pendingTouch = new AtomicInteger();
+    private static final long TOUCH_MOVE_INTERVAL_MS = 8L;
+    private long lastMoveSentMs;
+    private String pendingMoveEpoch = "";
+    private JSONArray pendingMovePoints;
+    private final Runnable flushPendingMove = this::flushCoalescedMove;
     private String language;
     private boolean landscape;
     private boolean awaitingOrientation;
@@ -405,9 +410,14 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             cancelTouch();
             if (edgeGesture || !foreground || !hasWindowFocus() || exitDialog != null && exitDialog.isShowing()) return true;
             touchEpoch = snapshot.touchEpoch();
+            lastMoveSentMs = 0L;
         }
         if (touchEpoch.isEmpty()) return true;
-        if (action == MotionEvent.ACTION_CANCEL || event.getPointerCount() > 10 || pendingTouch.get() >= 12) {
+        if (action == MotionEvent.ACTION_CANCEL || event.getPointerCount() > 10) {
+            cancelTouch();
+            return true;
+        }
+        if (action != MotionEvent.ACTION_MOVE && pendingTouch.get() >= 12) {
             cancelTouch();
             return true;
         }
@@ -425,13 +435,51 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                     .put("x", Math.round(Math.min(1f, x / (width - 1)) * 65535))
                     .put("y", Math.round(Math.min(1f, y / (height - 1)) * 65535)));
             }
-            sendTouch(touchEpoch, points, false);
-            if (action == MotionEvent.ACTION_UP) touchEpoch = "";
+            if (action == MotionEvent.ACTION_MOVE) {
+                long now = android.os.SystemClock.uptimeMillis();
+                long elapsed = now - lastMoveSentMs;
+                if (lastMoveSentMs == 0L || (elapsed >= TOUCH_MOVE_INTERVAL_MS && pendingTouch.get() < 6)) {
+                    clearCoalescedMove();
+                    lastMoveSentMs = now;
+                    sendTouch(touchEpoch, points, false);
+                } else {
+                    pendingMoveEpoch = touchEpoch;
+                    pendingMovePoints = points;
+                    main.removeCallbacks(flushPendingMove);
+                    long delay = Math.max(1L, TOUCH_MOVE_INTERVAL_MS - elapsed);
+                    main.postDelayed(flushPendingMove, delay);
+                }
+            } else {
+                flushCoalescedMove();
+                lastMoveSentMs = 0L;
+                sendTouch(touchEpoch, points, false);
+                if (action == MotionEvent.ACTION_UP) touchEpoch = "";
+            }
         } catch (JSONException error) { cancelTouch(); }
         return true;
     }
 
+    private void flushCoalescedMove() {
+        main.removeCallbacks(flushPendingMove);
+        if (pendingMovePoints == null || pendingMoveEpoch.isEmpty()) return;
+        String epoch = pendingMoveEpoch;
+        JSONArray points = pendingMovePoints;
+        pendingMoveEpoch = "";
+        pendingMovePoints = null;
+        if (!epoch.equals(touchEpoch) || pendingTouch.get() >= 10) return;
+        lastMoveSentMs = android.os.SystemClock.uptimeMillis();
+        sendTouch(epoch, points, false);
+    }
+
+    private void clearCoalescedMove() {
+        main.removeCallbacks(flushPendingMove);
+        pendingMoveEpoch = "";
+        pendingMovePoints = null;
+    }
+
     private void cancelTouch() {
+        clearCoalescedMove();
+        lastMoveSentMs = 0L;
         if (touchEpoch.isEmpty()) return;
         sendTouch(touchEpoch, new JSONArray(), true);
         touchEpoch = "";

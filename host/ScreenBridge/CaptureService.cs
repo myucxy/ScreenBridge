@@ -43,7 +43,7 @@ static partial class CaptureService
 
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    sealed record PipeRequest(string Cmd, int VideoPort = 0, string? Output = null, string? Name = null, string? StateJson = null);
+    sealed record PipeRequest(string Cmd, int VideoPort = 0, string? Output = null, string? Name = null, string? StateJson = null, string? PerformanceMode = null);
     sealed record PipeResponse(bool Ok, bool Running = false, string? Error = null);
 
     [GeneratedRegex(@"^Wyse-[0-9a-fA-F]{32}$")]
@@ -211,7 +211,7 @@ static partial class CaptureService
 
     // ---- Client IPC helpers (called from user-mode ScreenBridge.exe) ----
 
-    internal static async Task<bool> TryStartAsync(int videoPort, string userConfigDir, Guid output, string name, CancellationToken cancellation = default)
+    internal static async Task<bool> TryStartAsync(int videoPort, string userConfigDir, Guid output, string name, CancellationToken cancellation = default, StreamingPerformanceMode mode = StreamingPerformanceMode.Balanced)
     {
         string? stateJson = null;
         try
@@ -221,7 +221,7 @@ static partial class CaptureService
                 stateJson = File.ReadAllText(userState, Encoding.UTF8);
         }
         catch { }
-        var resp = await SendAsync(new PipeRequest("start", videoPort, output.ToString("B"), name, stateJson), timeoutMs: 5000, cancellation).ConfigureAwait(false);
+        var resp = await SendAsync(new PipeRequest("start", videoPort, output.ToString("B"), name, stateJson, StreamingPerformanceStore.ToWireValue(mode)), timeoutMs: 5000, cancellation).ConfigureAwait(false);
         return resp is { Ok: true };
     }
 
@@ -565,29 +565,15 @@ static partial class CaptureService
             catch { }
         }
 
-        File.WriteAllText(slotConf, $"""
-            port = {req.VideoPort}
-            file_apps = {RuntimeAppsPath}
-            file_state = {stateFile}
-            credentials_file = {stateFile}
-            pkey = {pkeyFile}
-            cert = {certFile}
-            log_path = {logFile}
-            dd_configuration_option = verify_only
-            dd_resolution_option = disabled
-            dd_refresh_rate_option = disabled
-            hevc_mode = 1
-            av1_mode = 1
-            stream_audio = disabled
-            keyboard = disabled
-            mouse = disabled
-            controller = disabled
-            address_family = ipv4
-            origin_web_ui_allowed = pc
-            upnp = disabled
-            lan_encryption_mode = 2
-            wan_encryption_mode = 2
-            """);
+        var mode = StreamingPerformanceStore.Parse(req.PerformanceMode);
+        File.WriteAllText(slotConf, SunshineConfigBuilder.Build(
+            req.VideoPort,
+            RuntimeAppsPath,
+            mode,
+            stateFile: stateFile,
+            pkeyFile: pkeyFile,
+            certFile: certFile,
+            logFile: logFile));
 
         StopSlotLocked(req.VideoPort);
 

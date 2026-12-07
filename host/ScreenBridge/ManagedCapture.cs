@@ -102,24 +102,8 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         var apps = Path.Combine(config, "wyse-apps.json");
         File.WriteAllText(apps, """{"env":{},"apps":[{"name":"Desktop"}]}""");
         var settings = Path.Combine(config, "wyse-sunshine.conf");
-        File.WriteAllText(settings, $"""
-            port = {videoPort}
-            file_apps = {apps}
-            dd_configuration_option = verify_only
-            dd_resolution_option = disabled
-            dd_refresh_rate_option = disabled
-            hevc_mode = 1
-            av1_mode = 1
-            stream_audio = disabled
-            keyboard = disabled
-            mouse = disabled
-            controller = disabled
-            address_family = ipv4
-            origin_web_ui_allowed = pc
-            upnp = disabled
-            lan_encryption_mode = 2
-            wan_encryption_mode = 2
-            """);
+        var mode = StreamingPerformanceStore.Read(settingsFolder);
+        File.WriteAllText(settings, SunshineConfigBuilder.Build(videoPort, apps, mode));
         var name = $"Wyse-{Guid.NewGuid():N}";
         var start = new ProcessStartInfo(executable) { WorkingDirectory = root, UseShellExecute = false, CreateNoWindow = true };
         start.ArgumentList.Add(settings);
@@ -133,7 +117,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             if (videoPort != VideoPort) pairing.PersistIdentity();
             ObjectDisposedException.ThrowIf(_disposed,this);
             // Prefer LocalSystem CaptureService so Win+L (Winlogon secure desktop) never interrupts DXGI capture.
-            var startedByService = await CaptureService.TryStartAsync(videoPort, config, output, name, cancellation);
+            var startedByService = await CaptureService.TryStartAsync(videoPort, config, output, name, cancellation, mode);
             Process? process = null;
             if (startedByService)
             {
@@ -145,13 +129,16 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
                 _process = process;
                 AttachKillOnCloseJob(process);
             }
+            var address = HostComponents.LocalAddress(receiver) ?? IPAddress.Loopback;
             var timer = Stopwatch.StartNew();
+            var delayMs = 50;
             do
             {
-                var address = HostComponents.LocalAddress(receiver) ?? IPAddress.Loopback;
-                if (await HostComponents.SunshineResponds(address, videoPort, name) && (startedByService || !process!.HasExited))
+                cancellation.ThrowIfCancellationRequested();
+                if (await HostComponents.SunshineResponds(address, videoPort, name, cancellation) && (startedByService || !process!.HasExited))
                     return;
-                await Task.Delay(300,cancellation);
+                await Task.Delay(delayMs, cancellation);
+                delayMs = Math.Min(200, delayMs * 2);
             } while ((startedByService || !process!.HasExited) && timer.Elapsed < TimeSpan.FromSeconds(18));
             throw new InvalidOperationException(Text("串流组件未就绪，请查看 Sunshine 日志。", "The streaming component did not become ready. Check the Sunshine log."));
         }
