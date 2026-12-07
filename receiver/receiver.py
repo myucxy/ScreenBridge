@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""ScreenBridge receiver for Wyse 3040."""
+"""ScreenBridge receiver for Debian 13 (tested and adapted on Dell Wyse 3040)."""
 
 import argparse
 import hashlib
@@ -20,14 +20,47 @@ IMAGE = f"Moonlight-{VERSION}-x86_64.AppImage"
 URL = f"https://github.com/moonlight-stream/moonlight-qt/releases/download/v{VERSION}/{IMAGE}"
 SHA256 = "787b0dcbd42ae90620e76fb8d77d7c441ba6473a91c2d7fc3a0fc2466f992437"
 IMAGE_SIZE = 54032888
-DATA = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "wyse-receiver"
-STATE = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "wyse-receiver/settings.json"
+def _has_state_files(directory: Path) -> bool:
+    for name in ("agent.json", "tls.crt", "settings.json", "language"):
+        p = directory / name
+        if p.is_file() and p.stat().st_size > 0:
+            return True
+    return False
+
+
+def _resolve_dirs():
+    cfg_root = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    data_root = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    new_cfg = cfg_root / "screenbridge-receiver"
+    new_data = data_root / "screenbridge-receiver"
+    old_cfg = cfg_root / "wyse-receiver"
+    old_data = data_root / "wyse-receiver"
+    if _has_state_files(new_cfg):
+        return new_data, new_cfg
+    if _has_state_files(old_cfg):
+        return old_data, old_cfg
+    return new_data, new_cfg
+
+
+def _device_badge():
+    for path in (Path("/sys/class/dmi/id/product_name"), Path("/sys/class/dmi/id/board_name")):
+        try:
+            name = path.read_text(encoding="utf-8", errors="ignore").strip()
+            if name and name.lower() not in ("to be filled by o.e.m.", "default string"):
+                return f"Debian · {name[:28]}"
+        except OSError:
+            pass
+    return "Debian"
+
+
+DATA, _STATE_DIR = _resolve_dirs()
+STATE = _STATE_DIR / "settings.json"
 LANGUAGE_FILE = STATE.with_name("language")
 PLAYER = DATA / f"moonlight-{VERSION}" / "AppRun"
-LIBVA_ENV = {**os.environ, "LIBVA_DRIVER_NAME": "i965"}
-# The Moonlight AppImage can hang while selecting Mesa's Zink path on CherryView.
-# The Intel Xorg driver allows EGL/GLES to display decoded VA-API frames.
-# This receiver leaves playback audio on the Windows host.
+LIBVA_ENV = {**os.environ}
+if "LIBVA_DRIVER_NAME" not in LIBVA_ENV and "wyse 3040" in _device_badge().lower():
+    LIBVA_ENV["LIBVA_DRIVER_NAME"] = "i965"
+# Disable Mesa Zink fallback on CherryView/i965 while allowing generic VA-API on modern Debian GPUs.
 PLAYER_ENV = {**LIBVA_ENV, "LIBGL_KOPPER_DISABLE": "true", "SDL_AUDIODRIVER": "dummy"}
 PROFILES = {"1920x1080@60": 20000, "2560x1440@60": 30000,
             "1920x1080@75": 25000, "2560x1440@75": 40000}
@@ -144,8 +177,8 @@ def read_displays(text):
 
 def output_snapshot():
     if os.environ.get("XDG_SESSION_TYPE") == "wayland" or os.environ.get("WAYLAND_DISPLAY"):
-        raise ValueError(tr("当前会话是 Wayland。请进入 Wyse 接收端的 Xorg 会话后再连接。",
-                            "This is a Wayland session. Open the Wyse Xorg session before connecting."))
+        raise ValueError(tr("当前会话是 Wayland。请进入 Debian 接收端的 Xorg 会话后再连接。",
+                            "This is a Wayland session. Open the ScreenBridge Xorg session before connecting."))
     outputs = read_displays(checked_output(["xrandr", "--query"], env={**os.environ, "LC_ALL": "C"}))
     active = [name for name, display in outputs.items() if display["active"]]
     if len(active) == 1:
@@ -181,7 +214,7 @@ def diagnostics():
         except (OSError, subprocess.SubprocessError) as exc:
             print(f"xrandr failed: {exc}")
     else:
-        print("DISPLAY is unset; run from the Wyse desktop to check the current mode.")
+        print("DISPLAY is unset; run from the Xorg desktop session to check the current mode.")
     print("\n== EDID ==", flush=True)
     for path in sorted(Path("/sys/class/drm").glob("card*-*/edid")):
         try:
@@ -218,7 +251,7 @@ def diagnostics():
         if tail:
             print("\n== Recent player log ==")
             print("\n".join(tail))
-    print("\n== Intel i965 VA-API ==", flush=True)
+    print("\n== VA-API Hardware Decode ==", flush=True)
     nodes = sorted(Path("/dev/dri").glob("renderD*"))
     if not nodes:
         print("No DRM render nodes found.")
@@ -257,7 +290,7 @@ def prepare_player(local=None):
             with Path(local).open("rb") as source:
                 copy_verified(source, image)
         else:
-            req = Request(URL, headers={"User-Agent": "Wyse-3040-Receiver/0.1"})
+            req = Request(URL, headers={"User-Agent": "ScreenBridge-Receiver/0.3"})
             with urlopen(req, timeout=25) as source:
                 copy_verified(source, image)
         image.chmod(0o700)
@@ -582,7 +615,7 @@ def show_standby(fullscreen):
             footer = f"{update_note}   ·   {footer}" if footer else update_note
         rect(0, 624, 1040, 1, "#27425d")
         text(0, 647, footer, 17, accent if staged_ver and not snapshot.get("updating") else muted, wrap=850, tag="footer-text")
-        text(1040, 647, "Wyse 3040", 17, muted, anchor="ne")
+        text(1040, 647, _device_badge(), 17, muted, anchor="ne")
         if not secondary:
             panel.tag_raise("controls")
 
@@ -755,7 +788,7 @@ def show_panel(fullscreen, controller=False):
                 on_done(value)
             else:
                 set_status("操作失败", "Operation failed")
-                messagebox.showerror(tr("Wyse 接收端", "Wyse receiver"), str(value), parent=root)
+                messagebox.showerror(tr("屏桥接收端", "ScreenBridge Receiver"), str(value), parent=root)
 
         result = Queue()
         set_status(*label)
@@ -766,10 +799,10 @@ def show_panel(fullscreen, controller=False):
     def launch(action):
         host_name, app_name, chosen = host.get().strip(), app.get().strip(), profile.get()
         if action != "gui" and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host_name):
-            messagebox.showerror(tr("Wyse 接收端", "Wyse receiver"), tr("请输入 Windows 主机的 IPv4 地址或主机名。", "Enter the Windows host IPv4 address or hostname."), parent=root)
+            messagebox.showerror(tr("屏桥接收端", "ScreenBridge Receiver"), tr("请输入 Windows 主机的 IPv4 地址或主机名。", "Enter the Windows host IPv4 address or hostname."), parent=root)
             return
         if action == "stream" and (chosen not in PROFILES or not app_name or app_name.startswith("-")):
-            messagebox.showerror(tr("Wyse 接收端", "Wyse receiver"), tr("请选择可用档位并填写 Sunshine 应用名称。", "Choose an available display mode and enter the Sunshine app name."), parent=root)
+            messagebox.showerror(tr("屏桥接收端", "ScreenBridge Receiver"), tr("请选择可用档位并填写 Sunshine 应用名称。", "Choose an available display mode and enter the Sunshine app name."), parent=root)
             return
 
         def start(player):
@@ -808,7 +841,7 @@ def show_panel(fullscreen, controller=False):
                     except (OSError, subprocess.SubprocessError):
                         pass
                 set_status("启动失败", "Could not start Moonlight")
-                messagebox.showerror(tr("Wyse 接收端", "Wyse receiver"), str(exc), parent=root)
+                messagebox.showerror(tr("屏桥接收端", "ScreenBridge Receiver"), str(exc), parent=root)
 
         run_job(("正在准备 Moonlight，首次使用需要联网下载并校验。",
                  "Preparing Moonlight. First use may need an internet download and verification."), prepare_player, start)
@@ -907,7 +940,7 @@ def main():
     panel = modes.add_parser("panel", help="open the receiver panel")
     panel.add_argument("--fullscreen", action="store_true")
     panel.add_argument("--controller", action="store_true", help="wait for commands from the Windows host")
-    modes.add_parser("diagnose", help="show Xorg output, EDID and i965 status")
+    modes.add_parser("diagnose", help="show Xorg output, EDID and VA-API hardware decode status")
     fetch = modes.add_parser("fetch", help="prepare the pinned official Moonlight build")
     fetch.add_argument("--from-file", type=Path, help="verify and use a downloaded official AppImage")
     args = parser.parse_args()
@@ -926,5 +959,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        print(f"wyse-receiver: {exc}", file=sys.stderr)
+        print(f"screenbridge-receiver: {exc}", file=sys.stderr)
         sys.exit(1)

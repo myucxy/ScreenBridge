@@ -10,6 +10,7 @@ enum StreamingPerformanceMode
 static class StreamingPerformanceStore
 {
     const string FileName = "performance-mode.txt";
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long LastWriteUtcTicks, StreamingPerformanceMode Mode)> _cache = new(StringComparer.OrdinalIgnoreCase);
 
     internal static string ToWireValue(StreamingPerformanceMode mode) => mode switch
     {
@@ -37,7 +38,18 @@ static class StreamingPerformanceStore
         try
         {
             var path = Path.Combine(settingsFolder, FileName);
-            return File.Exists(path) ? Parse(File.ReadAllText(path)) : StreamingPerformanceMode.Balanced;
+            var info = new FileInfo(path);
+            if (!info.Exists)
+            {
+                _cache.TryRemove(path, out _);
+                return StreamingPerformanceMode.Balanced;
+            }
+            var ticks = info.LastWriteTimeUtc.Ticks;
+            if (_cache.TryGetValue(path, out var cached) && cached.LastWriteUtcTicks == ticks)
+                return cached.Mode;
+            var mode = Parse(File.ReadAllText(path));
+            _cache[path] = (ticks, mode);
+            return mode;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -54,6 +66,7 @@ static class StreamingPerformanceStore
         {
             File.WriteAllText(tmp, ToWireValue(mode));
             File.Move(tmp, path, overwrite: true);
+            _cache.TryRemove(path, out _);
         }
         finally
         {

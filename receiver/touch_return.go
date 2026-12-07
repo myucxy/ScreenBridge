@@ -51,7 +51,10 @@ type touchGrant struct {
 }
 
 func (a *Agent) touchCapable() bool {
-	return a.controlOnly && (a.androidPlayback != nil || a.platformPlayer != "")
+	if a.controlOnly {
+		return a.androidPlayback != nil || a.platformPlayer != ""
+	}
+	return a.linuxTouch != nil && a.linuxTouch.HasDevice()
 }
 
 func (a *Agent) activeTouchGrantLocked(now time.Time) *touchGrant {
@@ -70,13 +73,23 @@ func (a *Agent) touchOutputLocked(connector string, port int) *outputSession {
 		a.status.Displays[0].Connector != connector {
 		return nil
 	}
-	if a.androidPlayback != nil && s.State == "streaming" || s.playerPID != 0 && s.State == "rendering_unverified" {
+	if a.controlOnly {
+		if a.androidPlayback != nil && s.State == "streaming" || s.playerPID != 0 && s.State == "rendering_unverified" {
+			return s
+		}
+		return nil
+	}
+	// Linux Debian receiver with unambiguous single direct touchscreen + single active display.
+	if s.State == "streaming" || s.State == "rendering_unverified" {
 		return s
 	}
 	return nil
 }
 
 func (a *Agent) clearTouchLocked() {
+	if a.linuxTouch != nil {
+		a.linuxTouch.Stop()
+	}
 	if a.touchGrant != nil {
 		close(a.touchGrant.changed)
 		a.touchGrant = nil
@@ -138,6 +151,9 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 	}()
 	g.until = now.Add(touchGrantLifetime)
+	if a.linuxTouch != nil && a.linuxTouch.HasDevice() {
+		a.linuxTouch.StartForGrant(a, g.Epoch, s.request.Connector)
+	}
 	a.publishLocked()
 	changed := g.changed
 	wait := len(g.frames) == 0
@@ -177,6 +193,137 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 		Epoch  string          `json:"epoch"`
 		Frames []touchSnapshot `json:"frames"`
 	}{g.Epoch, frames})
+}
+
+// streamTouch serves a persistent TLS NDJSON touch stream (POST /v3/touch/stream) over the existing
+// control connection, eliminating long-poll round-trip latency while preserving identical auth/lease checks.
+func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Connector string `json:"connector"`
+		Port      int    `json:"video_port"`
+	}
+	if !readJSON(w, r, &in) {
+		return
+	}
+	a.mu.Lock()
+	now := time.Now()
+	owner, _ := a.authenticateLocked(r)
+	if owner == "" {
+		a.mu.Unlock()
+		fail(w, http.StatusUnauthorized, "AUTH_EXPIRED")
+		return
+	}
+	if !a.lease.Explicit || a.lease.Expired(now) || !a.lease.Matches(owner, requestPeer(r), r.Header.Get(leaseHeader), false) {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "SESSION_EXPIRED")
+		return
+	}
+	s := a.touchOutputLocked(in.Connector, in.Port)
+	if s == nil || !a.hostSleepUntil.IsZero() {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
+		return
+	}
+	g := a.activeTouchGrantLocked(now)
+	if g == nil || g.session != s {
+		a.clearTouchLocked()
+		g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)),
+			PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
+			leaseID: a.lease.ID, changed: make(chan struct{})}
+		a.touchGrant = g
+	}
+	if g.polling {
+		a.mu.Unlock()
+		fail(w, http.StatusConflict, "TOUCH_POLL_BUSY")
+		return
+	}
+	g.polling = true
+	g.until = now.Add(touchGrantLifetime)
+	if a.linuxTouch != nil && a.linuxTouch.HasDevice() {
+		a.linuxTouch.StartForGrant(a, g.Epoch, s.request.Connector)
+	}
+	a.publishLocked()
+	a.mu.Unlock()
+
+	defer func() {
+		a.mu.Lock()
+		g.polling = false
+		if a.touchGrant == g {
+			a.clearTouchLocked()
+			a.publishLocked()
+		}
+		a.mu.Unlock()
+	}()
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Time{})
+	w.Header().Set("Content-Type", "application/x-ndjson")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_ = rc.Flush()
+
+	heartbeat := time.NewTicker(900 * time.Millisecond)
+	defer heartbeat.Stop()
+
+	type batchMsg struct {
+		Epoch  string          `json:"epoch"`
+		Frames []touchSnapshot `json:"frames"`
+	}
+	writeBatch := func(frames []touchSnapshot) error {
+		b, err := json.Marshal(batchMsg{Epoch: g.Epoch, Frames: frames})
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		// Bound each individual write/flush so a stalled client cannot block revocation or shutdown.
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		if _, err := w.Write(b); err != nil {
+			return err
+		}
+		return rc.Flush()
+	}
+
+	// Send initial epoch handshake immediately so the host confirms stream readiness without waiting.
+	if err := writeBatch(nil); err != nil {
+		return
+	}
+
+	for {
+		a.mu.Lock()
+		now := time.Now()
+		if a.activeTouchGrantLocked(now) != g {
+			a.mu.Unlock()
+			return
+		}
+		g.until = now.Add(touchGrantLifetime)
+		if len(g.frames) > 0 {
+			if time.Since(g.queuedAt) > touchFrameLifetime {
+				a.clearTouchLocked()
+				a.publishLocked()
+				a.mu.Unlock()
+				return
+			}
+			frames := g.frames
+			g.frames = nil
+			a.mu.Unlock()
+			if err := writeBatch(frames); err != nil {
+				return
+			}
+			continue
+		}
+		changed := g.changed
+		a.mu.Unlock()
+
+		select {
+		case <-changed:
+		case <-heartbeat.C:
+			if err := writeBatch(nil); err != nil {
+				return
+			}
+		case <-r.Context().Done():
+			return
+		}
+	}
 }
 
 func (a *Agent) acceptTouchFrame(frame touchFrame, now time.Time) {

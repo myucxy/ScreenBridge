@@ -5,12 +5,43 @@ if [ "$1" = "configure" ]; then
     if ! getent group screenbridge-update >/dev/null 2>&1; then
         addgroup --system screenbridge-update >/dev/null 2>&1 || groupadd -r screenbridge-update
     fi
-    # Add existing local desktop user(s) (UID 1000..60000) so the Xorg receiver session can stage updates.
+    # Add existing local desktop user(s) (UID 1000..60000) to screenbridge-update so the
+    # Xorg receiver session can stage updates and read udev-tagged touchscreen-only nodes.
     awk -F: '$3 >= 1000 && $3 < 60000 && $7 !~ /(nologin|false)$/ { print $1 }' /etc/passwd | while read -r user; do
         usermod -aG screenbridge-update "$user" 2>/dev/null || true
     done
     install -d -o root -g root -m 0755 /var/lib/screenbridge /var/lib/screenbridge/status /etc/screenbridge/trusted-keys.d
     install -d -o root -g screenbridge-update -m 0775 /var/lib/screenbridge/staging
+
+    # Install legacy Intel DDX Xorg snippet ONLY on CherryView / BayTrail / Wyse 3040 systems
+    # so modern Intel (iHD/modesetting), AMD, and NVIDIA Debian machines never get broken by Driver "intel".
+    is_legacy_intel=0
+    if [ -r /sys/class/dmi/id/product_name ] && grep -qi 'wyse 3040' /sys/class/dmi/id/product_name 2>/dev/null; then
+        is_legacy_intel=1
+    fi
+    for vfile in /sys/class/drm/card*/device/vendor; do
+        [ -r "$vfile" ] || continue
+        dfile="$(dirname "$vfile")/device"
+        [ -r "$dfile" ] || continue
+        vid="$(tr -d '[:space:]' < "$vfile" | tr 'A-F' 'a-f')"
+        did="$(tr -d '[:space:]' < "$dfile" | tr 'A-F' 'a-f')"
+        if [ "$vid" = "0x8086" ]; then
+            case "$did" in
+                0x22b0|0x22b1|0x22b2|0x22b3|0x0f31) is_legacy_intel=1 ;;
+            esac
+        fi
+    done
+    if [ "$is_legacy_intel" -eq 1 ] && [ -r /usr/share/screenbridge/90-wyse3040-intel.conf ]; then
+        install -d -m 0755 /etc/X11/xorg.conf.d
+        if [ ! -e /etc/X11/xorg.conf.d/90-wyse3040-intel.conf ]; then
+            install -m 0644 /usr/share/screenbridge/90-wyse3040-intel.conf /etc/X11/xorg.conf.d/90-wyse3040-intel.conf
+        fi
+    fi
+
+    if command -v udevadm >/dev/null 2>&1; then
+        udevadm control --reload-rules >/dev/null 2>&1 || true
+        udevadm trigger --subsystem-match=input --property-match=ID_INPUT_TOUCHSCREEN=1 >/dev/null 2>&1 || true
+    fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
         systemctl enable screenbridge-updater.service >/dev/null 2>&1 || true

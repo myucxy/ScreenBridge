@@ -20,10 +20,15 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
     readonly string _root = Path.Combine(settingsFolder, "capture");
     Process? _process;
     int _servicePort;
+    long _captureGeneration;
+    volatile bool _serviceRunning;
+    long _serviceRunningCheckedTick;
+    int _serviceProbeInFlight;
     IntPtr _job;
     string? _layout;
     VerifiedHost? _record;
     bool _disposed;
+    const long ServiceStatusCacheTtlMs = 1_500;
 
     public bool Available => File.Exists(BindingPath);
     public string LogPath => _servicePort != 0 && File.Exists(CaptureService.SlotLogPath(_servicePort))
@@ -85,7 +90,57 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         }
     }
 
-    internal bool Running => _servicePort != 0 ? CaptureService.TryIsRunning(_servicePort) : _process is { HasExited: false };
+    internal bool Running
+    {
+        get
+        {
+            var port = Volatile.Read(ref _servicePort);
+            if (port == 0) return _process is { HasExited: false };
+            var now = Environment.TickCount64;
+            if (now - Volatile.Read(ref _serviceRunningCheckedTick) >= ServiceStatusCacheTtlMs &&
+                Interlocked.CompareExchange(ref _serviceProbeInFlight, 1, 0) == 0)
+            {
+                var gen = Volatile.Read(ref _captureGeneration);
+                _ = RefreshServiceRunningAsync(port, gen);
+            }
+            return _serviceRunning;
+        }
+    }
+
+    internal async Task<bool> CheckRunningAsync(CancellationToken cancellation = default)
+    {
+        var port = Volatile.Read(ref _servicePort);
+        if (port == 0) return _process is { HasExited: false };
+        var gen = Volatile.Read(ref _captureGeneration);
+        var state = await CaptureService.TryCheckRunningAsync(port, cancellation).ConfigureAwait(false);
+        if (state is { } confirmed && Volatile.Read(ref _servicePort) == port && Volatile.Read(ref _captureGeneration) == gen)
+        {
+            _serviceRunning = confirmed;
+            Volatile.Write(ref _serviceRunningCheckedTick, Environment.TickCount64);
+            return confirmed;
+        }
+        // On transient pipe unavailability, avoid falsely tearing down an active stream.
+        return state ?? _serviceRunning;
+    }
+
+    async Task RefreshServiceRunningAsync(int port, long generation)
+    {
+        try
+        {
+            var state = await CaptureService.TryCheckRunningAsync(port, CancellationToken.None).ConfigureAwait(false);
+            if (state is { } confirmed && !_disposed &&
+                Volatile.Read(ref _servicePort) == port && Volatile.Read(ref _captureGeneration) == generation)
+            {
+                _serviceRunning = confirmed;
+                Volatile.Write(ref _serviceRunningCheckedTick, Environment.TickCount64);
+            }
+        }
+        catch { }
+        finally
+        {
+            Interlocked.Exchange(ref _serviceProbeInFlight, 0);
+        }
+    }
 
     internal async Task Start(Guid output, string sha256, IPAddress? receiver, int videoPort, string root,CancellationToken cancellation=default)
     {
@@ -96,7 +151,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         if (!SetupPayload.Matches(executable, sha256))
             throw new InvalidOperationException(Text("Sunshine 已变化，请重新验收采集。", "The Sunshine executable changed. Verify capture again."));
 
-        Stop();
+        await StopAsync(throwOnTimeout: true, cancellation).ConfigureAwait(false);
         var config = Path.Combine(root, "config");
         Directory.CreateDirectory(config);
         var apps = Path.Combine(config, "wyse-apps.json");
@@ -121,7 +176,10 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             Process? process = null;
             if (startedByService)
             {
-                _servicePort = videoPort;
+                Interlocked.Increment(ref _captureGeneration);
+                Volatile.Write(ref _servicePort, videoPort);
+                _serviceRunning = true;
+                Volatile.Write(ref _serviceRunningCheckedTick, Environment.TickCount64);
             }
             else
             {
@@ -144,7 +202,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         }
         catch
         {
-            Stop();
+            await StopAsync(throwOnTimeout: false, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
     }
@@ -157,15 +215,39 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
 
     public void Stop() => Stop(throwOnTimeout: true);
 
+    internal Task StopAsync(CancellationToken cancellation = default) =>
+        StopAsync(throwOnTimeout: false, cancellation);
+
+    async Task StopAsync(bool throwOnTimeout, CancellationToken cancellation)
+    {
+        Interlocked.Increment(ref _captureGeneration);
+        var port = Interlocked.Exchange(ref _servicePort, 0);
+        _serviceRunning = false;
+        Volatile.Write(ref _serviceRunningCheckedTick, 0);
+        if (port != 0)
+        {
+            try { await CaptureService.TryStopAsync(port, cancellation).ConfigureAwait(false); }
+            catch { }
+        }
+        StopLocalProcess(throwOnTimeout);
+    }
+
     void Stop(bool throwOnTimeout)
     {
-        if (_servicePort != 0)
+        Interlocked.Increment(ref _captureGeneration);
+        var port = Interlocked.Exchange(ref _servicePort, 0);
+        _serviceRunning = false;
+        Volatile.Write(ref _serviceRunningCheckedTick, 0);
+        if (port != 0)
         {
-            var port = _servicePort;
-            _servicePort = 0;
             try { CaptureService.TryStopAsync(port).GetAwaiter().GetResult(); }
             catch { }
         }
+        StopLocalProcess(throwOnTimeout);
+    }
+
+    void StopLocalProcess(bool throwOnTimeout)
+    {
         if (_process is { } process)
         {
             try

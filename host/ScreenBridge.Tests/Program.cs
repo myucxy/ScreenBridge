@@ -1354,10 +1354,77 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
         var beforeEpoch = MultiDisplay.TopologyEpoch;
         MultiDisplay.InvalidateTopologyCache();
         Require(MultiDisplay.TopologyEpoch > beforeEpoch, "InvalidateTopologyCache must advance topology epoch");
+
+        // v0.3.0 Canvas zoom, pan reset, and cached release hydration + dual cert revocation tests
+        using (var canvas = new DisplayLayoutCanvas { Size = new Size(640, 360) })
+        {
+            canvas.SetTiles([
+                new CanvasDisplayTile("phys-1", "1", "Primary", "1920x1080", new DisplayRect(0, 0, 1920, 1080), Physical: true, Primary: true),
+                new CanvasDisplayTile("ext-1", "2", "Debian DP1", "1920x1080", new DisplayRect(1920, 0, 1920, 1080), Physical: false, Primary: false)
+            ]);
+            var baseScale = canvas.CurrentScale;
+            Require(canvas.ZoomPercent == 100 && baseScale > 0, "Canvas must initialize at 100% fit scale");
+            canvas.ZoomIn();
+            Require(canvas.ZoomPercent > 100 && canvas.CurrentScale > baseScale, "ZoomIn must increase zoom percentage and scale");
+            for (var z = 0; z < 20; z++) canvas.ZoomIn();
+            Require(canvas.ZoomPercent <= 250, "ZoomIn must clamp at maximum zoom");
+            for (var z = 0; z < 40; z++) canvas.ZoomOut();
+            Require(canvas.ZoomPercent >= 40, "ZoomOut must clamp at minimum zoom");
+            canvas.ResetView();
+            Require(canvas.ZoomPercent == 100 && Math.Abs(canvas.CurrentScale - baseScale) < 1e-6, "ResetView must restore 100% fit scale");
+        }
+
+        // Cached release hydration without network
+        var updCacheDir = Directory.CreateDirectory(Path.Combine(perfDir.FullName, "updates"));
+        var cachedJson = """
+            {
+              "etag": "\"test\"",
+              "checkedAtUtc": "2026-12-07T00:00:00Z",
+              "releases": [
+                {
+                  "tagName": "v9.9.9",
+                  "name": "v9.9.9",
+                  "body": "Test release",
+                  "htmlUrl": "https://github.com/myucxy/ScreenBridge/releases/tag/v9.9.9",
+                  "prerelease": false,
+                  "publishedAt": "2026-12-07T00:00:00Z",
+                  "windowsAsset": { "name": "ScreenBridge-9.9.9-Windows-x64.exe", "downloadUrl": "https://github.com/myucxy/ScreenBridge/releases/download/v9.9.9/ScreenBridge-9.9.9-Windows-x64.exe", "size": 100 },
+                  "receiverAsset": { "name": "screenbridge-receiver_9.9.9-1_amd64.deb", "downloadUrl": "https://github.com/myucxy/ScreenBridge/releases/download/v9.9.9/screenbridge-receiver_9.9.9-1_amd64.deb", "size": 100 }
+                }
+              ]
+            }
+            """;
+        File.WriteAllText(Path.Combine(updCacheDir.FullName, "releases-cache.json"), cachedJson);
+        using (var updSvc = new UpdateService(perfDir.FullName))
+        {
+            var hydrated = updSvc.ReadCachedLatestRelease(includePrereleases: false);
+            Require(hydrated is { CleanVersion: "9.9.9", ReceiverDebVersion: "9.9.9-1" }, "ReadCachedLatestRelease must synchronously hydrate cached GitHub release");
+        }
+
+        // Dual cert revocation: both ScreenBridge <id> and legacy Wyse <id> must be revoked while preserving unrelated clients
+        var revokeDir = Directory.CreateDirectory(Path.Combine(perfDir.FullName, "capture", "config"));
+        var dualDev = "fedcba9876543210fedcba9876543210";
+        var dualState = Path.Combine(revokeDir.FullName, "sunshine_state.json");
+        File.WriteAllText(dualState, JsonSerializer.Serialize(new
+        {
+            root = new
+            {
+                named_certs = new[]
+                {
+                    new { name = $"ScreenBridge {dualDev}", uuid = "new" },
+                    new { name = $"Wyse {dualDev}", uuid = "old" },
+                    new { name = "Other Client", uuid = "keep" }
+                }
+            }
+        }));
+        MultiDisplay.RevokeOfflinePairings(perfDir.FullName, dualDev);
+        var afterRevoke = File.ReadAllText(dualState);
+        Require(!afterRevoke.Contains($"ScreenBridge {dualDev}") && !afterRevoke.Contains($"Wyse {dualDev}") && afterRevoke.Contains("Other Client"),
+            "RevokeOfflinePairings must remove both ScreenBridge and legacy Wyse certs while preserving others");
     }
     finally { perfDir.Delete(recursive: true); }
 
-    Console.WriteLine("Passed: performance profiles, Sunshine security invariants, Wyse/Android bitrate budget, and topology cache invalidation.");
+    Console.WriteLine("Passed: performance profiles, Sunshine security invariants, Wyse/Android bitrate budget, topology cache, canvas zoom, cached release hydration, and dual cert revocation.");
 }
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");

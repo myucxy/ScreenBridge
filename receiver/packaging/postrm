@@ -1,6 +1,14 @@
 #!/bin/sh
 set -eu
 
+if [ "$1" = "purge" ]; then
+    # Remove only an unmodified stock legacy Intel Xorg snippet; preserve admin-edited files.
+    if [ -f /etc/X11/xorg.conf.d/90-wyse3040-intel.conf ] && \
+       grep -q 'Identifier "Wyse3040Intel"' /etc/X11/xorg.conf.d/90-wyse3040-intel.conf 2>/dev/null; then
+        rm -f /etc/X11/xorg.conf.d/90-wyse3040-intel.conf
+    fi
+fi
+
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi

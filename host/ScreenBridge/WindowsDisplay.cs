@@ -99,14 +99,41 @@ static class WindowsDisplay
         }
     }
 
-    public static Target? Find()
+    public static Target? Find(bool useCache = true)
     {
-        var candidates=FindVirtualDisplays();
+        var candidates=FindVirtualDisplays(useCache);
         return candidates.Count==1?candidates[0]:null;
     }
 
-    public static IReadOnlyList<Target> FindVirtualDisplays()
+    static readonly object _displayCacheGate = new();
+    static long _displayCacheGeneration = 1;
+    static (long Epoch, long Gen, long Tick, IReadOnlyList<Target> Value)? _virtualDisplayCache;
+    static (long Epoch, long Gen, long Tick, IReadOnlyList<PhysicalTarget> Value)? _physicalDisplayCache;
+    const long DisplayCacheTtlMs = 1_500;
+
+    internal static void InvalidateDisplayCache()
     {
+        Interlocked.Increment(ref _displayCacheGeneration);
+        lock (_displayCacheGate)
+        {
+            _virtualDisplayCache = null;
+            _physicalDisplayCache = null;
+        }
+    }
+
+    public static IReadOnlyList<Target> FindVirtualDisplays(bool useCache = true)
+    {
+        var epoch = MultiDisplay.TopologyEpoch;
+        var gen = Volatile.Read(ref _displayCacheGeneration);
+        if (useCache)
+        {
+            var now = Environment.TickCount64;
+            lock (_displayCacheGate)
+            {
+                if (_virtualDisplayCache is { } cached && cached.Epoch == epoch && cached.Gen == gen && now - cached.Tick < DisplayCacheTtlMs)
+                    return cached.Value;
+            }
+        }
         var candidates=new List<Target>();
         foreach(var device in VirtualDevices())
         {
@@ -115,11 +142,28 @@ static class WindowsDisplay
             if(!EnumDisplaySettings(device.Name,-1,ref mode)||mode.Width==0||mode.Height==0)continue;
             candidates.Add(new(device.Name,device.Id,device.Caption,new Rectangle(mode.X,mode.Y,(int)mode.Width,(int)mode.Height),MonitorId(device.Name)));
         }
-        return candidates;
+        var result = candidates.ToArray();
+        lock (_displayCacheGate)
+        {
+            if (MultiDisplay.TopologyEpoch == epoch && Volatile.Read(ref _displayCacheGeneration) == gen)
+                _virtualDisplayCache = (epoch, gen, Environment.TickCount64, result);
+        }
+        return result;
     }
 
-    internal static IReadOnlyList<PhysicalTarget> FindPhysicalDisplays()
+    internal static IReadOnlyList<PhysicalTarget> FindPhysicalDisplays(bool useCache = true)
     {
+        var epoch = MultiDisplay.TopologyEpoch;
+        var gen = Volatile.Read(ref _displayCacheGeneration);
+        if (useCache)
+        {
+            var now = Environment.TickCount64;
+            lock (_displayCacheGate)
+            {
+                if (_physicalDisplayCache is { } cached && cached.Epoch == epoch && cached.Gen == gen && now - cached.Tick < DisplayCacheTtlMs)
+                    return cached.Value;
+            }
+        }
         var list=new List<PhysicalTarget>();
         foreach(var device in AllDisplayDevices())
         {
@@ -129,7 +173,13 @@ static class WindowsDisplay
             if(!EnumDisplaySettings(device.Name,-1,ref mode)||mode.Width==0||mode.Height==0)continue;
             list.Add(new(device.Name,device.Id,device.Caption,new Rectangle(mode.X,mode.Y,(int)mode.Width,(int)mode.Height),MonitorId(device.Name),(device.Flags&4)!=0));
         }
-        return list;
+        var result = list.ToArray();
+        lock (_displayCacheGate)
+        {
+            if (MultiDisplay.TopologyEpoch == epoch && Volatile.Read(ref _displayCacheGeneration) == gen)
+                _physicalDisplayCache = (epoch, gen, Environment.TickCount64, result);
+        }
+        return result;
     }
 
     public static string? PrimaryMonitorId()
@@ -162,9 +212,11 @@ static class WindowsDisplay
         var mode=EmptyMode();
         mode.Fields=0x20|0x80000|0x100000;
         const uint updateRegistryAndStage=0x10000001;
-        return ChangeDisplaySettingsEx(live.Name,ref mode,IntPtr.Zero,updateRegistryAndStage,IntPtr.Zero)==0&&
-            ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)==0 &&
-            FindVirtualDisplays().All(screen=>!string.IsNullOrWhiteSpace(live.MonitorId)
+        var changed = ChangeDisplaySettingsEx(live.Name,ref mode,IntPtr.Zero,updateRegistryAndStage,IntPtr.Zero)==0&&
+            ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)==0;
+        InvalidateDisplayCache();
+        return changed &&
+            FindVirtualDisplays(useCache: false).All(screen=>!string.IsNullOrWhiteSpace(live.MonitorId)
                 ? !StringComparer.OrdinalIgnoreCase.Equals(screen.MonitorId,live.MonitorId)
                 : !StringComparer.OrdinalIgnoreCase.Equals(screen.Name,live.Name));
     }
@@ -250,8 +302,10 @@ static class WindowsDisplay
             }
             ChangeDisplaySettingsEx(null, IntPtr.Zero, 0, 0, IntPtr.Zero);
         }
+        InvalidateDisplayCache();
         if (FindVirtualDisplays().Count >= count) return true;
         TryExtendKnownTopology(allowDisplaySwitch:false);
+        InvalidateDisplayCache();
         return FindVirtualDisplays().Count >= count;
     }
 
@@ -315,14 +369,18 @@ static class WindowsDisplay
             var requested=active.ToArray();
             const uint supplied=0x20, validate=0x40, apply=0x80, allowChanges=0x400;
             if(SetDisplayConfig((uint)requested.Length,requested,capturedModeCount,modesPtr,supplied|validate|allowChanges)==0 &&
-                SetDisplayConfig((uint)requested.Length,requested,capturedModeCount,modesPtr,supplied|apply|allowChanges)==0 &&
-                FindVirtualDisplays().Count>=count)
-                return true;
+                SetDisplayConfig((uint)requested.Length,requested,capturedModeCount,modesPtr,supplied|apply|allowChanges)==0)
+            {
+                InvalidateDisplayCache();
+                if(FindVirtualDisplays().Count>=count) return true;
+            }
 
             // Fallback without existing mode array (still omitting SDC_SAVE_TO_DATABASE).
             var fallback=active.Select(path=>{path.SourceMode=invalidMode;path.Target.Mode=invalidMode;return path;}).ToArray();
             if(SetDisplayConfig((uint)fallback.Length,fallback,0,IntPtr.Zero,supplied|validate|allowChanges)!=0)return false;
-            return SetDisplayConfig((uint)fallback.Length,fallback,0,IntPtr.Zero,supplied|apply|allowChanges)==0 && FindVirtualDisplays().Count>=count;
+            var fallbackApplied = SetDisplayConfig((uint)fallback.Length,fallback,0,IntPtr.Zero,supplied|apply|allowChanges)==0;
+            InvalidateDisplayCache();
+            return fallbackApplied && FindVirtualDisplays().Count>=count;
         }
         finally { if(modesPtr!=IntPtr.Zero)Marshal.FreeHGlobal(modesPtr); }
     }
@@ -344,7 +402,8 @@ static class WindowsDisplay
         }
         var extended = SetDisplayConfig(0,IntPtr.Zero,0,IntPtr.Zero,topologyExtend|validate)==0&&
             SetDisplayConfig(0,IntPtr.Zero,0,IntPtr.Zero,topologyExtend|apply)==0;
-        if (!allowDisplaySwitch) return extended && Find() is not null;
+        InvalidateDisplayCache();
+        if (!allowDisplaySwitch) return extended && Find(useCache: false) is not null;
         if (Screen.AllScreens.Length!=1 || !Screen.AllScreens[0].Primary) return extended;
         var displaySwitch = Path.Combine(Environment.SystemDirectory,"DisplaySwitch.exe");
         if (!File.Exists(displaySwitch)) return extended;
@@ -371,7 +430,9 @@ static class WindowsDisplay
             }
             else throw new InvalidOperationException(UiLanguage.Text("Windows 拒绝所选显示模式。", "Windows rejected the selected display mode."));
         }
-        if(ChangeDisplaySettingsEx(target.Name,ref mode,IntPtr.Zero,1,IntPtr.Zero)!=0||!Profiles.Supports(Current(target),profile))throw new InvalidOperationException(UiLanguage.Text("Windows 副屏模式读回不一致。", "The Windows virtual display did not report the requested mode."));
+        var applied = ChangeDisplaySettingsEx(target.Name,ref mode,IntPtr.Zero,1,IntPtr.Zero)==0;
+        InvalidateDisplayCache();
+        if(!applied||!Profiles.Supports(Current(target),profile))throw new InvalidOperationException(UiLanguage.Text("Windows 副屏模式读回不一致。", "The Windows virtual display did not report the requested mode."));
     }
 
     internal static bool ApplyModesAndPositions(IReadOnlyList<DisplayPlacement> placements,out string? error)
@@ -458,9 +519,11 @@ static class WindowsDisplay
         if(ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)!=0)
         {
             RollbackSnapshots(snapshots,snapshots.Count);
+            InvalidateDisplayCache();
             error=UiLanguage.Text("Windows 无法应用所选显示器布局，已自动还原。", "Windows could not apply the display layout. Previous positions were restored.");
             return false;
         }
+        InvalidateDisplayCache();
         return true;
     }
 

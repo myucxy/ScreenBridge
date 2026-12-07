@@ -17,6 +17,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     {
         Interlocked.Increment(ref _topologyEpoch);
         lock (_sourcesCacheGate) _cachedSources = null;
+        WindowsDisplay.InvalidateDisplayCache();
     }
 
     readonly Dictionary<string, RunningOutput> _running = new(StringComparer.Ordinal);
@@ -64,15 +65,20 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         if (!_requested || _running.Count != 1) return null;
         var output = _running.Values.Single();
         if (!output.Capture.Running || string.IsNullOrWhiteSpace(output.Target.MonitorId)) return null;
-        var live = WindowsDisplay.FindVirtualDisplays();
+        // Always read fresh uncached Windows display topology for touch injection authorization
+        // so stale rectangles can never route synthetic touch onto a physical or primary monitor.
+        var live = WindowsDisplay.FindVirtualDisplays(useCache: false);
+        var physical = WindowsDisplay.FindPhysicalDisplays(useCache: false);
         var targets = live.Where(item =>
             StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,output.Target.MonitorId) &&
             StringComparer.OrdinalIgnoreCase.Equals(item.Name,output.Target.Name)).ToArray();
         if (targets.Length != 1) return null;
         var target = targets[0];
+        var primaryBounds = Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
         if (target.Bounds.Width < 2 || target.Bounds.Height < 2 ||
+            (!primaryBounds.IsEmpty && target.Bounds.IntersectsWith(primaryBounds)) ||
             live.Any(screen => screen != target && screen.Bounds.IntersectsWith(target.Bounds)) ||
-            WindowsDisplay.FindPhysicalDisplays().Any(screen => screen.Bounds.IntersectsWith(target.Bounds))) return null;
+            physical.Any(screen => screen.Bounds.IntersectsWith(target.Bounds))) return null;
         return (output.Route.Connector,output.Route.VideoPort,target);
     }
 
@@ -182,7 +188,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 if (File.Exists(statePath)) stateFiles.Add(statePath);
             }
         }
-        var targetName = $"Wyse {deviceId}";
+        var targetName = $"ScreenBridge {deviceId}";
+        var legacyTargetName = $"Wyse {deviceId}";
         foreach (var statePath in stateFiles)
         {
             try
@@ -192,7 +199,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 var removed = false;
                 for (var i = certs.Count - 1; i >= 0; i--)
                 {
-                    if (certs[i]?["name"] is JsonValue val && val.TryGetValue<string>(out var name) && name == targetName)
+                    if (certs[i]?["name"] is JsonValue val && val.TryGetValue<string>(out var name) && (name == targetName || name == legacyTargetName))
                     {
                         certs.RemoveAt(i);
                         removed = true;
@@ -389,8 +396,9 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             cancellation.ThrowIfCancellationRequested();
             // Only force-restart user-mode outputs after unlock; LocalSystem service-backed outputs stream seamlessly through Win+L.
             var needsUnlockRefresh = refreshAfterUnlock && !existing.Capture.ServiceBacked;
-            var valid = !needsUnlockRefresh && routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
-                existing.Capture.Running && displays.Any(display => display.Active && display.Connector == connector);
+            var captureAlive = !needsUnlockRefresh && await existing.Capture.CheckRunningAsync(cancellation);
+            var valid = captureAlive && routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
+                displays.Any(display => display.Active && display.Connector == connector);
             if (valid && reported.GetValueOrDefault(connector)?.State is null or "starting" or "rendering_unverified" or "streaming" &&
                 sources.Targets.TryGetValue(existing.Route.CaptureId, out var target))
             {
@@ -692,6 +700,42 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     void Drop(string connector)
     {
         if (_running.Remove(connector, out var output)) output.Capture.Dispose();
+    }
+
+    async Task DropAsync(string connector, CancellationToken cancellation = default)
+    {
+        if (_running.Remove(connector, out var output))
+        {
+            await output.Capture.StopAsync(cancellation).ConfigureAwait(false);
+            output.Capture.Dispose();
+        }
+    }
+
+    internal async Task StopAsync(CancellationToken cancellation = default)
+    {
+        _requested = false;
+        _nextTopologyCheck = 0;
+        _growthRequested = 0;
+        _refreshAfterUnlock = false;
+        var captures = new List<ManagedCapture>(_running.Count);
+        foreach (var connector in _running.Keys.ToArray())
+        {
+            if (_running.Remove(connector, out var output)) captures.Add(output.Capture);
+        }
+        // Keep the continuation on the calling (UI) synchronization context so reservations.Release()
+        // and display cleanup never race across parallel DisconnectAllAsync tasks.
+        if (captures.Count > 0)
+        {
+            await Task.WhenAll(captures.Select(c => c.StopAsync(cancellation)));
+            foreach (var c in captures) c.Dispose();
+        }
+        if (_receiver is { } receiver)
+        {
+            reservations.Release(receiver);
+            _receiver = null;
+        }
+        _errors.Clear();
+        _retryAfter.Clear();
     }
 
     internal void Stop()

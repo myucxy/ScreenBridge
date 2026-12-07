@@ -26,7 +26,9 @@ sealed record ReleaseInfo(
     ReleaseAssetInfo? WindowsAsset,
     ReleaseAssetInfo? ReceiverAsset,
     ReleaseAssetInfo? ChecksumsAsset,
-    ReleaseAssetInfo? SignatureAsset)
+    ReleaseAssetInfo? SignatureAsset,
+    ReleaseAssetInfo? WindowsReceiverAsset = null,
+    ReleaseAssetInfo? AndroidReceiverAsset = null)
 {
     internal string CleanVersion => TagName.TrimStart('v', 'V');
     internal string? ReceiverDebVersion => ReceiverAsset is null ? null : UpdateVersion.ExtractDebVersion(ReceiverAsset.Name);
@@ -377,6 +379,54 @@ sealed class UpdateService : IDisposable
         return null;
     }
 
+    internal static bool IsAllowedReleasePageUrl(string? rawUrl) =>
+        !string.IsNullOrWhiteSpace(rawUrl) &&
+        Uri.TryCreate(rawUrl, UriKind.Absolute, out var uri) &&
+        string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(uri.Host, "github.com", StringComparison.OrdinalIgnoreCase) &&
+        (uri.Port == 443 || uri.IsDefaultPort) &&
+        uri.AbsolutePath.StartsWith("/myucxy/ScreenBridge/releases/", StringComparison.OrdinalIgnoreCase);
+
+    static ReleaseAssetInfo? ValidateCachedAsset(ReleaseAssetInfo? asset) =>
+        asset is not null && IsSafeAssetName(asset.Name) && IsAllowedReleaseUrl(asset.DownloadUrl) ? asset : null;
+
+    static ReleaseInfo[] ValidateCachedReleases(ReleaseInfo[]? raw)
+    {
+        if (raw is null || raw.Length == 0) return [];
+        var valid = new List<ReleaseInfo>(raw.Length);
+        foreach (var rel in raw)
+        {
+            if (rel is null || string.IsNullOrWhiteSpace(rel.TagName)) continue;
+            var htmlUrl = IsAllowedReleasePageUrl(rel.HtmlUrl) ? rel.HtmlUrl : "";
+            valid.Add(rel with
+            {
+                HtmlUrl = htmlUrl,
+                WindowsAsset = ValidateCachedAsset(rel.WindowsAsset),
+                ReceiverAsset = ValidateCachedAsset(rel.ReceiverAsset),
+                ChecksumsAsset = ValidateCachedAsset(rel.ChecksumsAsset),
+                SignatureAsset = ValidateCachedAsset(rel.SignatureAsset),
+                WindowsReceiverAsset = ValidateCachedAsset(rel.WindowsReceiverAsset),
+                AndroidReceiverAsset = ValidateCachedAsset(rel.AndroidReceiverAsset)
+            });
+        }
+        return [.. valid];
+    }
+
+    internal ReleaseInfo? ReadCachedLatestRelease(bool includePrereleases)
+    {
+        try
+        {
+            if (!File.Exists(CachePath)) return null;
+            var cached = JsonSerializer.Deserialize<CachedReleases>(File.ReadAllText(CachePath), Json);
+            if (cached is null) return null;
+            return SelectLatest(ValidateCachedReleases(cached.Releases), includePrereleases);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
+        }
+    }
+
     internal async Task<ReleaseInfo?> CheckLatestReleaseAsync(bool includePrereleases, bool forceNetwork, CancellationToken cancellation = default)
     {
         CachedReleases? cached = null;
@@ -429,14 +479,18 @@ sealed class UpdateService : IDisposable
             if (item.TryGetProperty("draft", out var draft) && draft.GetBoolean()) continue;
             var tag = item.TryGetProperty("tag_name", out var tagEl) ? tagEl.GetString() ?? "" : "";
             if (tag.Length == 0) continue;
-            var expectedWindowsSender = $"ScreenBridge-{tag.TrimStart('v', 'V')}-Windows-x64.exe";
+            var cleanVer = tag.TrimStart('v', 'V');
+            var expectedWindowsSender = $"ScreenBridge-{cleanVer}-Windows-x64.exe";
+            var expectedWindowsReceiver = $"ScreenBridge-Receiver-{cleanVer}-Windows-x64-Preview.exe";
+            var expectedAndroidReceiver = $"ScreenBridge-Receiver-{cleanVer}-Android-arm64.apk";
             var name = item.TryGetProperty("name", out var nameEl) ? nameEl.GetString() ?? tag : tag;
             var body = item.TryGetProperty("body", out var bodyEl) ? bodyEl.GetString() ?? "" : "";
             var htmlUrl = item.TryGetProperty("html_url", out var htmlEl) ? htmlEl.GetString() ?? "" : "";
+            if (!IsAllowedReleasePageUrl(htmlUrl)) htmlUrl = "";
             var prerelease = item.TryGetProperty("prerelease", out var preEl) && preEl.GetBoolean();
             var published = item.TryGetProperty("published_at", out var pubEl) && pubEl.TryGetDateTimeOffset(out var dt)
                 ? dt : DateTimeOffset.MinValue;
-            ReleaseAssetInfo? win = null, deb = null, sums = null, sig = null;
+            ReleaseAssetInfo? win = null, deb = null, sums = null, sig = null, winRecv = null, androidRecv = null;
             if (item.TryGetProperty("assets", out var assets) && assets.ValueKind == JsonValueKind.Array)
             {
                 foreach (var a in assets.EnumerateArray())
@@ -449,10 +503,12 @@ sealed class UpdateService : IDisposable
                     if (aName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sums = info;
                     else if (aName.Equals("SHA256SUMS.txt.sig", StringComparison.OrdinalIgnoreCase)) sig = info;
                     else if (aName.Equals(expectedWindowsSender, StringComparison.OrdinalIgnoreCase)) win = info;
+                    else if (aName.Equals(expectedWindowsReceiver, StringComparison.OrdinalIgnoreCase)) winRecv = info;
+                    else if (aName.Equals(expectedAndroidReceiver, StringComparison.OrdinalIgnoreCase)) androidRecv = info;
                     else if ((aName.StartsWith("screenbridge-receiver_", StringComparison.OrdinalIgnoreCase) || aName.StartsWith("wyse-3040-receiver_", StringComparison.OrdinalIgnoreCase)) && aName.EndsWith("_amd64.deb", StringComparison.OrdinalIgnoreCase)) deb = info;
                 }
             }
-            list.Add(new ReleaseInfo(tag, name, body, htmlUrl, prerelease, published, win, deb, sums, sig));
+            list.Add(new ReleaseInfo(tag, name, body, htmlUrl, prerelease, published, win, deb, sums, sig, winRecv, androidRecv));
         }
         return [.. list];
     }

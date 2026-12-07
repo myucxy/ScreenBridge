@@ -115,7 +115,7 @@ type castManager struct {
 }
 
 func newCastManager(a *Agent) *castManager {
-	if a.controlOnly || os.Getenv("DISPLAY") == "" || os.Getenv("WYSE_DISABLE_CAST") == "1" {
+	if a.controlOnly || os.Getenv("DISPLAY") == "" || os.Getenv("SCREENBRIDGE_DISABLE_CAST") == "1" || os.Getenv("WYSE_DISABLE_CAST") == "1" {
 		return nil
 	}
 	uxplay, _ := exec.LookPath("uxplay")
@@ -323,11 +323,10 @@ func (cm *castManager) ensureAirPlay(target Display, name string, width, height 
 	}
 	cmd := exec.CommandContext(ctx, cm.uxplayPath, args...)
 	cmd.Env = append(os.Environ(),
-		"LIBVA_DRIVER_NAME=i965",
-		"LIBGL_KOPPER_DISABLE=true",
 		"GST_VAAPI_ALL_DRIVERS=1",
 		"LC_ALL=C.UTF-8",
 	)
+	cmd.Env = append(cmd.Env, cm.agent.effectiveHardwareProfile().EnvVars()...)
 	configureChildProcess(cmd)
 	cmd.WaitDelay = 3 * time.Second
 

@@ -267,7 +267,7 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 	args := []string{"pair", videoHost, "--pin", pin}
 	state := "video_pairing"
 	if !pairing {
-		args = streamArguments(videoHost, in.Profile, a.platformPlayer != "", fallbackCompat)
+		args = streamArgumentsWithHardware(videoHost, in.Profile, a.platformPlayer != "", a.effectiveHardwareProfile(), fallbackCompat)
 		state = "starting"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -290,8 +290,9 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 			}
 		}
 	} else {
-		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+config, "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true",
+		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+config,
 			"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER=x11", "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
+		cmd.Env = append(cmd.Env, a.effectiveHardwareProfile().EnvVars()...)
 		if !pairing {
 			cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", display.X, display.Y, display.Current.Width, display.Current.Height))
 		}
@@ -337,7 +338,7 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 		defer reader.Close()
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
-		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != ""}
+		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != "", softwareOK: a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode}
 		for scanner.Scan() {
 			line := scanner.Text()
 			a.appendPlayerLog(logPrefix + line)
@@ -396,13 +397,14 @@ func (a *Agent) startOutputWithFallbackLocked(in outputRequest, display Display,
 		} else if pairing && session.restorePairing == nil {
 			restoreBackup()
 		}
-		// Controlled single-attempt fallback for Win64 HEVC/4:4:4 startup failure:
-		// retry once with safe H.264 4:2:0 hardware decode inside the same lease and display binding.
-		if !pairing && a.platformPlayer != "" && !session.fallbackCompat && session.State == "starting" && code == "PLAYER_EXIT" &&
+		// Controlled single-attempt fallback for Win64 HEVC/4:4:4 or Linux modern HEVC startup failure:
+		// retry once with safe H.264 4:2:0 decode inside the same lease and display binding.
+		canFallback := a.platformPlayer != "" || a.effectiveHardwareProfile().HasCodec("HEVC")
+		if !pairing && canFallback && !session.fallbackCompat && session.State == "starting" && code == "PLAYER_EXIT" &&
 			a.lease.Explicit && !a.lease.Expired(time.Now()) {
 			actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
 			if ok && in.Generation == a.status.Generation {
-				a.appendPlayerLog(logPrefix + "Win64 auto-fallback to H.264 4:2:0 hardware decode")
+				a.appendPlayerLog(logPrefix + "auto-fallback to H.264 4:2:0 decode")
 				if session.timer != nil {
 					session.timer.Stop()
 					session.timer = nil
@@ -504,6 +506,7 @@ func matchesDecodedFrameSize(line string, expectedWidth, expectedHeight int) boo
 type playerEvidence struct {
 	width, height      int
 	windows            bool
+	softwareOK         bool
 	positioned, frames bool
 }
 
@@ -518,7 +521,7 @@ func (e *playerEvidence) observe(line string) bool {
 		}
 	} else {
 		e.positioned = e.positioned || strings.Contains(line, "Wyse pinned output ready")
-		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) && strings.Contains(line, "pix_fmt: vaapi") {
+		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) && (e.softwareOK || strings.Contains(line, "pix_fmt: vaapi")) {
 			e.frames = true
 		}
 	}
@@ -526,15 +529,36 @@ func (e *playerEvidence) observe(line string) bool {
 }
 
 func streamArguments(videoHost string, profile Profile, isWindows bool, fallbackCompat bool) []string {
+	return streamArgumentsWithHardware(videoHost, profile, isWindows, defaultLinuxHardwareProfile(), fallbackCompat)
+}
+
+func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bool, hw HardwareProfile, fallbackCompat bool) []string {
+	decoder := "hardware"
+	if !isWindows && !hw.HardwareDecode {
+		decoder = "software"
+	}
+	bitrate := profile.Bitrate
+	if !isWindows && hw.MaxBitrateKbps > 0 && bitrate > hw.MaxBitrateKbps {
+		bitrate = hw.MaxBitrateKbps
+	}
 	args := []string{"stream", videoHost, "Desktop", "--resolution", fmt.Sprintf("%dx%d", profile.Width, profile.Height),
-		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(profile.Bitrate),
-		"--video-decoder", "hardware", "--display-mode", "fullscreen", "--capture-system-keys", "never", "--audio-on-host", "--no-game-optimization"}
-	if !isWindows || fallbackCompat {
-		// Wyse 3040 (Cherry Trail i965) and Win64 fallback path stay strictly locked to H.264 8-bit 4:2:0.
-		args = append(args, "--video-codec", "H.264", "--no-yuv444", "--no-hdr")
-		if !isWindows && profile.QualityMode == "low_latency" {
+		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(bitrate),
+		"--video-decoder", decoder, "--display-mode", "fullscreen", "--capture-system-keys", "never", "--audio-on-host", "--no-game-optimization"}
+	if !isWindows {
+		if fallbackCompat || !hw.HardwareDecode || !hw.HasCodec("HEVC") {
+			// Legacy i965 (e.g. Wyse 3040 Cherry Trail), software decode, and fallback stay strictly locked to H.264 8-bit 4:2:0.
+			args = append(args, "--video-codec", "H.264", "--no-yuv444", "--no-hdr")
+		} else {
+			// Modern Debian GPUs with probed HEVC VLD (e.g. Intel iHD / AMD radeonsi) allow auto H.264/HEVC negotiation.
+			args = append(args, "--video-codec", "auto", "--no-yuv444", "--no-hdr")
+		}
+		if profile.QualityMode == "low_latency" {
 			args = append(args, "--no-vsync", "--no-frame-pacing")
 		}
+		return args
+	}
+	if fallbackCompat {
+		args = append(args, "--video-codec", "H.264", "--no-yuv444", "--no-hdr")
 		return args
 	}
 	// Win64 receiver allows HEVC 4:2:0 negotiation via auto (host advertises H.264/HEVC, AV1 disabled)

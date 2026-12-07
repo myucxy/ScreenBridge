@@ -107,7 +107,7 @@ sealed partial class MainWindow
         {
             "windows" => "Win64",
             "android" => "Android",
-            _ => "Wyse"
+            _ => "Debian"
         };
 
     List<UnifiedDisplayRow> CollectUnifiedRows(string? addressFilter = null, Dictionary<string, ReceiverPreferences>? prefCache = null)
@@ -687,9 +687,9 @@ sealed partial class MainWindow
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException) { }
         finally
         {
-            if (isLegacy && _desiredVideoPort != 0) _capture.Stop();
+            if (isLegacy && _desiredVideoPort != 0) await _capture.StopAsync();
             if (isLegacy) ReleaseLegacyDisplay();
-            ctrl.Stop();
+            await ctrl.StopAsync();
             await ReleaseReceiverLease(client);
             if (_inventories.TryGetValue(address, out var inv))
             {

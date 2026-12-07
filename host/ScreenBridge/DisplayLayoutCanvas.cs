@@ -17,15 +17,36 @@ sealed class DisplayLayoutCanvas : Control
 {
     readonly List<CanvasDisplayTile> _tiles = [];
     readonly List<SnapGuide> _guides = [];
+    readonly System.Windows.Forms.Timer _edgePanTimer = new() { Interval = 25 };
     string? _selectedId;
     string? _hoveredId;
     string? _draggingId;
-    Point _dragStartScreen;
+    Point _lastDragCursor;
+    double _dragGrabOffsetWorldX;
+    double _dragGrabOffsetWorldY;
     DisplayRect _dragOriginRect;
+    DisplayRect? _ghostDropRect;
+    bool _panning;
+    Point _panStartScreen;
+    float _panStartOffsetX;
+    float _panStartOffsetY;
+    double _fitScale = 0.1;
     double _scale = 0.1;
+    double _zoomFactor = 1.0;
     float _offsetX;
     float _offsetY;
     bool _viewportLocked;
+    bool _userTransformedViewport;
+    int _hoveredHudButton = -1; // 0 = -, 1 = +, 2 = Fit
+    RectangleF _hudMinusRect;
+    RectangleF _hudPlusRect;
+    RectangleF _hudFitRect;
+    RectangleF _hudBarRect;
+
+    const double MinScale = 0.015;
+    const double MaxScale = 0.45;
+    const double MinZoomFactor = 0.40;
+    const double MaxZoomFactor = 2.50;
 
     internal event EventHandler? LayoutChanged;
     internal event EventHandler<CanvasDisplayTile?>? SelectionChanged;
@@ -43,6 +64,49 @@ sealed class DisplayLayoutCanvas : Control
         BackColor = ScreenBridgeTheme.DetailFill;
         ForeColor = ScreenBridgeTheme.Ink;
         TabStop = true;
+        _edgePanTimer.Tick += (_, _) => OnEdgePanTick();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _edgePanTimer.Stop();
+            _edgePanTimer.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+
+    internal int ZoomPercent => Math.Max(10, (int)Math.Round(_zoomFactor * 100.0));
+    internal double CurrentScale => _scale;
+    internal DisplayRect? GhostDropRect => _ghostDropRect;
+    internal bool IsDragging => _draggingId is not null || _panning;
+
+    internal void ZoomIn() => ZoomAt(new PointF(ClientSize.Width / 2f, ClientSize.Height / 2f), 1.22);
+    internal void ZoomOut() => ZoomAt(new PointF(ClientSize.Width / 2f, ClientSize.Height / 2f), 1.0 / 1.22);
+
+    internal void ResetView()
+    {
+        _zoomFactor = 1.0;
+        _userTransformedViewport = false;
+        ComputeViewport();
+        Invalidate();
+    }
+
+    internal void ZoomAt(PointF anchorCanvas, double factor)
+    {
+        if (_tiles.Count == 0 || _fitScale <= 0) return;
+        var worldX = (anchorCanvas.X - _offsetX) / _scale;
+        var worldY = (anchorCanvas.Y - _offsetY) / _scale;
+
+        var nextZoom = Math.Clamp(_zoomFactor * factor, MinZoomFactor, MaxZoomFactor);
+        var nextScale = Math.Clamp(_fitScale * nextZoom, MinScale, MaxScale);
+        _scale = nextScale;
+        _zoomFactor = _fitScale > 0 ? Math.Clamp(_scale / _fitScale, MinZoomFactor, MaxZoomFactor) : 1.0;
+        _offsetX = anchorCanvas.X - (float)(worldX * _scale);
+        _offsetY = anchorCanvas.Y - (float)(worldY * _scale);
+        _userTransformedViewport = Math.Abs(_zoomFactor - 1.0) > 0.01;
+        Invalidate();
     }
 
     internal IReadOnlyList<CanvasDisplayTile> Tiles => _tiles;
@@ -52,16 +116,50 @@ sealed class DisplayLayoutCanvas : Control
 
     internal void SetTiles(IEnumerable<CanvasDisplayTile> tiles, string? preserveSelectionId = null)
     {
+        var incoming = tiles.ToList();
+        var sameTopology = _tiles.Count == incoming.Count &&
+            _tiles.Zip(incoming).All(pair =>
+                StringComparer.Ordinal.Equals(pair.First.Id, pair.Second.Id) &&
+                pair.First.Rect == pair.Second.Rect &&
+                pair.First.Physical == pair.Second.Physical &&
+                pair.First.Primary == pair.Second.Primary);
+
         var previousSelected = preserveSelectionId ?? _selectedId;
+        var savedZoom = _zoomFactor;
+        var savedOffsetX = _offsetX;
+        var savedOffsetY = _offsetY;
+        var savedTransformed = _userTransformedViewport;
+
         _tiles.Clear();
-        _tiles.AddRange(tiles);
+        _tiles.AddRange(incoming);
         _guides.Clear();
-        _draggingId = null;
+        if (_draggingId is not null || _panning)
+        {
+            _draggingId = null;
+            _panning = false;
+            Capture = false;
+            Cursor = Cursors.Default;
+        }
+        _ghostDropRect = null;
+        _edgePanTimer.Stop();
         _viewportLocked = false;
         _selectedId = previousSelected is not null && _tiles.Any(t => StringComparer.Ordinal.Equals(t.Id, previousSelected))
             ? previousSelected
             : _tiles.FirstOrDefault(t => !t.Physical)?.Id ?? _tiles.FirstOrDefault()?.Id;
-        ComputeViewport();
+
+        if (sameTopology && savedTransformed)
+        {
+            _zoomFactor = savedZoom;
+            _userTransformedViewport = true;
+            _offsetX = savedOffsetX;
+            _offsetY = savedOffsetY;
+        }
+        else
+        {
+            _zoomFactor = 1.0;
+            _userTransformedViewport = false;
+            ComputeViewport();
+        }
         Invalidate();
         SelectionChanged?.Invoke(this, SelectedTile);
     }
@@ -72,7 +170,7 @@ sealed class DisplayLayoutCanvas : Control
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
-        if (!_viewportLocked) ComputeViewport();
+        if (!_viewportLocked && !_userTransformedViewport) ComputeViewport();
         Invalidate();
     }
 
@@ -80,6 +178,7 @@ sealed class DisplayLayoutCanvas : Control
     {
         if (_tiles.Count == 0 || ClientSize.Width <= 20 || ClientSize.Height <= 20)
         {
+            _fitScale = 0.1;
             _scale = 0.1;
             _offsetX = ClientSize.Width / 2f;
             _offsetY = ClientSize.Height / 2f;
@@ -91,25 +190,33 @@ sealed class DisplayLayoutCanvas : Control
         var maxX = _tiles.Max(t => t.Rect.Right);
         var maxY = _tiles.Max(t => t.Rect.Bottom);
 
-        var worldW = Math.Max(640, maxX - minX);
-        var worldH = Math.Max(480, maxY - minY);
+        // Reserve generous virtual drag headroom around existing tiles so users can drag screens
+        // freely above, below, left, or right of the primary monitor without hitting the canvas border.
+        var avgW = Math.Max(640, (int)Math.Round(_tiles.Average(t => t.Rect.Width)));
+        var avgH = Math.Max(480, (int)Math.Round(_tiles.Average(t => t.Rect.Height)));
+        var hasExtended = _tiles.Any(t => !t.Physical);
+        var headroomX = hasExtended ? (int)(avgW * 0.55) : (int)(avgW * 0.25);
+        var headroomY = hasExtended ? (int)(avgH * 0.55) : (int)(avgH * 0.25);
 
-        // Generous padding so user has room to drag tiles to left/right/top/bottom of existing monitors,
-        // and reserve bottom breathing room for the empty-state hint when no extended screens are connected.
-        var padX = Math.Max(42, (int)(ClientSize.Width * 0.12));
-        var padTop = Math.Clamp((int)(ClientSize.Height * 0.10), 12, 28);
-        var reserveHint = _tiles.All(t => t.Physical) ? LogicalToDeviceUnits(38) : 0;
-        var padBottom = Math.Max(12, padTop) + reserveHint;
+        var worldMinX = minX - headroomX;
+        var worldMinY = minY - headroomY;
+        var worldW = Math.Max(640, (maxX - minX) + headroomX * 2);
+        var worldH = Math.Max(480, (maxY - minY) + headroomY * 2);
+
+        var padX = Math.Max(20, (int)(ClientSize.Width * 0.05));
+        var padTop = Math.Clamp((int)(ClientSize.Height * 0.05), 10, 20);
+        var reserveBottom = _tiles.All(t => t.Physical) ? LogicalToDeviceUnits(38) : LogicalToDeviceUnits(28);
+        var padBottom = Math.Max(10, padTop) + reserveBottom;
         var availW = Math.Max(80, ClientSize.Width - padX * 2);
         var availH = Math.Max(24, ClientSize.Height - padTop - padBottom);
 
-        _scale = Math.Min((double)availW / worldW, (double)availH / worldH);
-        _scale = Math.Clamp(_scale, 0.02, 0.32);
+        _fitScale = Math.Clamp(Math.Min((double)availW / worldW, (double)availH / worldH), MinScale, 0.30);
+        _scale = Math.Clamp(_fitScale * _zoomFactor, MinScale, MaxScale);
 
         var drawnW = (float)(worldW * _scale);
         var drawnH = (float)(worldH * _scale);
-        _offsetX = (ClientSize.Width - drawnW) / 2f - (float)(minX * _scale);
-        _offsetY = padTop + (availH - drawnH) / 2f - (float)(minY * _scale);
+        _offsetX = (ClientSize.Width - drawnW) / 2f - (float)(worldMinX * _scale);
+        _offsetY = padTop + (availH - drawnH) / 2f - (float)(worldMinY * _scale);
     }
 
     RectangleF WorldToCanvas(DisplayRect r) => new(
@@ -134,14 +241,60 @@ sealed class DisplayLayoutCanvas : Control
         return null;
     }
 
+    int HitTestHud(Point pt)
+    {
+        if (_hudMinusRect.Contains(pt)) return 0;
+        if (_hudPlusRect.Contains(pt)) return 1;
+        if (_hudFitRect.Contains(pt)) return 2;
+        return -1;
+    }
+
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        if (_tiles.Count == 0 || e.Delta == 0) return;
+        var steps = e.Delta / 120.0;
+        var factor = Math.Pow(1.15, steps);
+        ZoomAt(e.Location, factor);
+        if (_draggingId is not null)
+            UpdateDragPosition(_lastDragCursor);
+    }
+
+    protected override void OnMouseDoubleClick(MouseEventArgs e)
+    {
+        base.OnMouseDoubleClick(e);
+        if (e.Button != MouseButtons.Left) return;
+        if (HitTestHud(e.Location) >= 0) return;
+        if (HitTest(e.Location) is null) ResetView();
+    }
+
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
         Focus();
+
+        if (e.Button == MouseButtons.Middle)
+        {
+            StartPan(e.Location);
+            return;
+        }
         if (e.Button != MouseButtons.Left) return;
 
+        var hud = HitTestHud(e.Location);
+        if (hud >= 0)
+        {
+            if (hud == 0) ZoomOut();
+            else if (hud == 1) ZoomIn();
+            else ResetView();
+            return;
+        }
+
         var hit = HitTest(e.Location);
-        if (hit is null) return;
+        if (hit is null)
+        {
+            StartPan(e.Location);
+            return;
+        }
 
         _selectedId = hit.Id;
         SelectionChanged?.Invoke(this, hit);
@@ -149,37 +302,133 @@ sealed class DisplayLayoutCanvas : Control
         if (!hit.Physical)
         {
             _draggingId = hit.Id;
-            _dragStartScreen = e.Location;
+            _lastDragCursor = e.Location;
             _dragOriginRect = hit.Rect;
+            _dragGrabOffsetWorldX = (e.X - _offsetX) / _scale - hit.Rect.X;
+            _dragGrabOffsetWorldY = (e.Y - _offsetY) / _scale - hit.Rect.Y;
+            _ghostDropRect = ComputeDropPreviewRect(hit.Id);
             _viewportLocked = true;
             Capture = true;
             Cursor = Cursors.SizeAll;
+            _edgePanTimer.Start();
         }
         Invalidate();
+    }
+
+    void StartPan(Point location)
+    {
+        _panning = true;
+        _panStartScreen = location;
+        _panStartOffsetX = _offsetX;
+        _panStartOffsetY = _offsetY;
+        Capture = true;
+        Cursor = Cursors.Hand;
+    }
+
+    void UpdateDragPosition(Point cursor)
+    {
+        if (_draggingId is null) return;
+        var idx = _tiles.FindIndex(t => StringComparer.Ordinal.Equals(t.Id, _draggingId));
+        if (idx < 0) return;
+
+        var tile = _tiles[idx];
+        var cursorWorldX = (cursor.X - _offsetX) / _scale;
+        var cursorWorldY = (cursor.Y - _offsetY) / _scale;
+        var rawX = (int)Math.Round(cursorWorldX - _dragGrabOffsetWorldX);
+        var rawY = (int)Math.Round(cursorWorldY - _dragGrabOffsetWorldY);
+
+        var others = _tiles.Where(t => !StringComparer.Ordinal.Equals(t.Id, tile.Id)).Select(t => t.Rect).ToArray();
+        var snapped = DisplayTopologyEngine.SnapDrag(rawX, rawY, tile.Rect.Width, tile.Rect.Height, others, _scale);
+
+        _tiles[idx] = tile with { Rect = new DisplayRect(snapped.X, snapped.Y, tile.Rect.Width, tile.Rect.Height) };
+        _guides.Clear();
+        _guides.AddRange(snapped.Guides);
+        _ghostDropRect = ComputeDropPreviewRect(tile.Id);
+        SelectionChanged?.Invoke(this, _tiles[idx]);
+        Invalidate();
+    }
+
+    void OnEdgePanTick()
+    {
+        if (_draggingId is null || IsDisposed || ClientSize.Width <= 40 || ClientSize.Height <= 40)
+        {
+            _edgePanTimer.Stop();
+            return;
+        }
+        var idx = _tiles.FindIndex(t => StringComparer.Ordinal.Equals(t.Id, _draggingId));
+        if (idx < 0) return;
+
+        // Drive edge-pan strictly from cursor proximity to canvas borders so moving the pointer back
+        // toward the interior stops scrolling immediately (never runaway-scrolls on tile edges).
+        var margin = Math.Max(22f, LogicalToDeviceUnits(28));
+        var panX = 0f;
+        var panY = 0f;
+
+        if (_lastDragCursor.X < margin)
+            panX = Math.Clamp((margin - _lastDragCursor.X) * 0.45f, 3f, 18f);
+        else if (_lastDragCursor.X > ClientSize.Width - margin)
+            panX = -Math.Clamp((_lastDragCursor.X - (ClientSize.Width - margin)) * 0.45f, 3f, 18f);
+
+        if (_lastDragCursor.Y < margin)
+            panY = Math.Clamp((margin - _lastDragCursor.Y) * 0.45f, 3f, 18f);
+        else if (_lastDragCursor.Y > ClientSize.Height - margin)
+            panY = -Math.Clamp((_lastDragCursor.Y - (ClientSize.Height - margin)) * 0.45f, 3f, 18f);
+
+        if (Math.Abs(panX) > 0.1f || Math.Abs(panY) > 0.1f)
+        {
+            _offsetX += panX;
+            _offsetY += panY;
+
+            // If all tiles together no longer fit comfortably in the viewport while dragging outward,
+            // gently zoom out anchored at the cursor so both anchors and dragged tile stay visible.
+            var allMinX = _tiles.Min(t => t.Rect.X);
+            var allMinY = _tiles.Min(t => t.Rect.Y);
+            var allMaxX = _tiles.Max(t => t.Rect.Right);
+            var allMaxY = _tiles.Max(t => t.Rect.Bottom);
+            var spanW = (allMaxX - allMinX) * _scale;
+            var spanH = (allMaxY - allMinY) * _scale;
+            if ((spanW > ClientSize.Width * 0.86 || spanH > ClientSize.Height * 0.82) && _scale > MinScale * 1.15)
+            {
+                var anchor = new PointF(_lastDragCursor.X, _lastDragCursor.Y);
+                var worldAx = (anchor.X - _offsetX) / _scale;
+                var worldAy = (anchor.Y - _offsetY) / _scale;
+                _scale = Math.Max(MinScale, _scale * 0.985);
+                if (_fitScale > 0) _zoomFactor = Math.Clamp(_scale / _fitScale, MinZoomFactor, MaxZoomFactor);
+                _offsetX = anchor.X - (float)(worldAx * _scale);
+                _offsetY = anchor.Y - (float)(worldAy * _scale);
+            }
+            UpdateDragPosition(_lastDragCursor);
+        }
     }
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
+        if (_panning)
+        {
+            _offsetX = _panStartOffsetX + (e.X - _panStartScreen.X);
+            _offsetY = _panStartOffsetY + (e.Y - _panStartScreen.Y);
+            _userTransformedViewport = true;
+            Invalidate();
+            return;
+        }
         if (_draggingId is not null)
         {
-            var idx = _tiles.FindIndex(t => StringComparer.Ordinal.Equals(t.Id, _draggingId));
-            if (idx < 0) return;
+            _lastDragCursor = e.Location;
+            UpdateDragPosition(e.Location);
+            return;
+        }
 
-            var tile = _tiles[idx];
-            var dxWorld = (int)Math.Round((e.X - _dragStartScreen.X) / _scale);
-            var dyWorld = (int)Math.Round((e.Y - _dragStartScreen.Y) / _scale);
-            var rawX = _dragOriginRect.X + dxWorld;
-            var rawY = _dragOriginRect.Y + dyWorld;
-
-            var others = _tiles.Where(t => !StringComparer.Ordinal.Equals(t.Id, tile.Id)).Select(t => t.Rect).ToArray();
-            var snapped = DisplayTopologyEngine.SnapDrag(rawX, rawY, tile.Rect.Width, tile.Rect.Height, others, _scale);
-
-            _tiles[idx] = tile with { Rect = new DisplayRect(snapped.X, snapped.Y, tile.Rect.Width, tile.Rect.Height) };
-            _guides.Clear();
-            _guides.AddRange(snapped.Guides);
-            SelectionChanged?.Invoke(this, _tiles[idx]);
+        var hud = HitTestHud(e.Location);
+        if (hud != _hoveredHudButton)
+        {
+            _hoveredHudButton = hud;
             Invalidate();
+        }
+        if (hud >= 0)
+        {
+            if (_hoveredId is not null) { _hoveredId = null; Invalidate(); }
+            Cursor = Cursors.Hand;
             return;
         }
 
@@ -196,6 +445,13 @@ sealed class DisplayLayoutCanvas : Control
     protected override void OnMouseUp(MouseEventArgs e)
     {
         base.OnMouseUp(e);
+        if (_panning)
+        {
+            _panning = false;
+            Capture = false;
+            Cursor = Cursors.Default;
+            return;
+        }
         if (_draggingId is null) return;
         CommitDrag();
     }
@@ -203,6 +459,11 @@ sealed class DisplayLayoutCanvas : Control
     protected override void OnMouseCaptureChanged(EventArgs e)
     {
         base.OnMouseCaptureChanged(e);
+        if (_panning && !Capture)
+        {
+            _panning = false;
+            Cursor = Cursors.Default;
+        }
         if (_draggingId is not null && !Capture)
             CommitDrag();
     }
@@ -211,6 +472,8 @@ sealed class DisplayLayoutCanvas : Control
     {
         var draggedId = _draggingId;
         _draggingId = null;
+        _ghostDropRect = null;
+        _edgePanTimer.Stop();
         _viewportLocked = false;
         _guides.Clear();
         Capture = false;
@@ -219,11 +482,40 @@ sealed class DisplayLayoutCanvas : Control
         if (draggedId is not null)
         {
             var moved = CompactTiles(draggedId);
-            ComputeViewport();
+            if (!_userTransformedViewport)
+            {
+                _zoomFactor = 1.0;
+                ComputeViewport();
+            }
             Invalidate();
             SelectionChanged?.Invoke(this, SelectedTile);
             if (moved) LayoutChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    DisplayRect? ComputeDropPreviewRect(string draggedId)
+    {
+        var physicals = _tiles.Where(t => t.Physical).ToArray();
+        if (physicals.Length == 0) return null;
+        var primary = (physicals.FirstOrDefault(p => p.Primary) ?? physicals[0]).Rect;
+        var fixedAnchors = physicals.Select(p => p.Rect).ToArray();
+        var extended = _tiles.Where(t => !t.Physical).ToArray();
+        var dragged = extended.FirstOrDefault(t => StringComparer.Ordinal.Equals(t.Id, draggedId));
+        if (dragged is null) return null;
+        var stationary = extended.Where(t => !StringComparer.Ordinal.Equals(t.Id, draggedId)).ToArray();
+
+        if (stationary.Length > 0 && AreValidlyAnchored(fixedAnchors, stationary.Select(t => t.Rect).ToArray()))
+        {
+            var obstacles = fixedAnchors.Concat(stationary.Select(t => t.Rect)).ToArray();
+            var resolved = DisplayTopologyEngine.ResolveAndCompact(
+                obstacles,
+                primary,
+                [new MovableDisplay(dragged.Id, dragged.Rect, HasSavedPosition: true)]);
+            return resolved[0].Rect;
+        }
+        var movables = extended.Select(t => new MovableDisplay(t.Id, t.Rect, HasSavedPosition: true)).ToArray();
+        var all = DisplayTopologyEngine.ResolveAndCompact(fixedAnchors, primary, movables);
+        return all.FirstOrDefault(r => StringComparer.Ordinal.Equals(r.Id, draggedId))?.Rect;
     }
 
     protected override bool IsInputKey(Keys keyData) =>
@@ -378,6 +670,23 @@ sealed class DisplayLayoutCanvas : Control
             }
         }
 
+        // Draw live ghost drop preview behind the dragged tile so the user sees the exact snap target before releasing.
+        if (_draggingId is not null && _ghostDropRect is { } ghost)
+        {
+            var ghostCanvas = WorldToCanvas(ghost);
+            using var ghostPath = RoundedPath(ghostCanvas, 8f);
+            if (!highContrast)
+            {
+                using var ghostFill = new SolidBrush(Color.FromArgb(46, ScreenBridgeTheme.Accent.R, ScreenBridgeTheme.Accent.G, ScreenBridgeTheme.Accent.B));
+                g.FillPath(ghostFill, ghostPath);
+            }
+            using var ghostPen = new Pen(highContrast ? SystemColors.Highlight : ScreenBridgeTheme.Accent, 1.8f)
+            {
+                DashStyle = DashStyle.Dash
+            };
+            g.DrawPath(ghostPen, ghostPath);
+        }
+
         // Draw physical tiles first, then non-dragged extended tiles, then dragged tile on top.
         var drawOrder = _tiles
             .OrderBy(t => StringComparer.Ordinal.Equals(t.Id, _draggingId) ? 2 : t.Physical ? 0 : 1)
@@ -385,6 +694,10 @@ sealed class DisplayLayoutCanvas : Control
 
         foreach (var tile in drawOrder)
             DrawTile(g, tile, highContrast);
+
+        // Draw floating zoom controls in bottom-right corner when tiles exist.
+        if (_tiles.Count > 0 && ClientSize.Width >= LogicalToDeviceUnits(220) && ClientSize.Height >= LogicalToDeviceUnits(80))
+            DrawZoomHud(g, highContrast);
 
         // Helpful subtle footer hint when no extended screens are connected yet.
         if (_tiles.All(t => t.Physical))
@@ -508,6 +821,57 @@ sealed class DisplayLayoutCanvas : Control
                     TextFormatFlags.Left | TextFormatFlags.Top | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPadding);
             }
         }
+    }
+
+    void DrawZoomHud(Graphics g, bool highContrast)
+    {
+        var pad = LogicalToDeviceUnits(10);
+        var btnW = LogicalToDeviceUnits(26);
+        var btnH = LogicalToDeviceUnits(24);
+        var pctW = LogicalToDeviceUnits(42);
+        var fitW = LogicalToDeviceUnits(44);
+        var gap = LogicalToDeviceUnits(4);
+        var innerPad = LogicalToDeviceUnits(4);
+        var barW = innerPad * 2 + btnW + gap + pctW + gap + btnW + gap + fitW;
+        var barH = btnH + innerPad * 2;
+        var barX = ClientSize.Width - pad - barW;
+        var barY = ClientSize.Height - pad - barH;
+        if (_tiles.All(t => t.Physical)) barY = Math.Max(pad, barY - LogicalToDeviceUnits(32));
+
+        _hudBarRect = new RectangleF(barX, barY, barW, barH);
+        _hudMinusRect = new RectangleF(barX + innerPad, barY + innerPad, btnW, btnH);
+        var pctRect = new RectangleF(_hudMinusRect.Right + gap, barY + innerPad, pctW, btnH);
+        _hudPlusRect = new RectangleF(pctRect.Right + gap, barY + innerPad, btnW, btnH);
+        _hudFitRect = new RectangleF(_hudPlusRect.Right + gap, barY + innerPad, fitW, btnH);
+
+        using var barPath = RoundedPath(_hudBarRect, 8f);
+        var barBg = highContrast ? SystemColors.Control : Color.FromArgb(228, 16, 26, 40);
+        var barBorder = highContrast ? SystemColors.WindowFrame : ScreenBridgeTheme.Border;
+        using (var bgBrush = new SolidBrush(barBg)) g.FillPath(bgBrush, barPath);
+        using (var borderPen = new Pen(barBorder, 1f)) g.DrawPath(borderPen, barPath);
+
+        using var hudFont = new Font(Font.FontFamily, Math.Clamp(Font.Size - 1f, 8f, 9f), FontStyle.Bold);
+        var ink = highContrast ? SystemColors.ControlText : ScreenBridgeTheme.Ink;
+        var muted = highContrast ? SystemColors.GrayText : ScreenBridgeTheme.SecondaryInk;
+
+        void DrawHudBtn(RectangleF rect, string label, int id)
+        {
+            var hovered = _hoveredHudButton == id;
+            using var p = RoundedPath(rect, 5f);
+            var fill = hovered
+                ? (highContrast ? SystemColors.Highlight : ScreenBridgeTheme.ButtonHover)
+                : (highContrast ? SystemColors.ButtonFace : ScreenBridgeTheme.ButtonSurface);
+            using (var b = new SolidBrush(fill)) g.FillPath(b, p);
+            TextRenderer.DrawText(g, label, hudFont, Rectangle.Round(rect),
+                hovered && highContrast ? SystemColors.HighlightText : ink,
+                TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        }
+
+        DrawHudBtn(_hudMinusRect, "−", 0);
+        TextRenderer.DrawText(g, $"{ZoomPercent}%", hudFont, Rectangle.Round(pctRect), muted,
+            TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+        DrawHudBtn(_hudPlusRect, "+", 1);
+        DrawHudBtn(_hudFitRect, Text("适配", "Fit"), 2);
     }
 
     static GraphicsPath RoundedPath(RectangleF bounds, float radius)

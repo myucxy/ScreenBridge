@@ -41,40 +41,87 @@ sealed partial class MainWindow
         using var injection = new ReceiverTouchInjector();
         try
         {
-            if (!(await client.Info(stop.Token)).TouchReturn)
+            var receiverInfo = await client.Info(stop.Token);
+            if (!receiverInfo.TouchReturn)
             {
                 MessageBox.Show(this, Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."), Text("触控回传", "Touch return"));
                 return;
             }
             string? epoch = null;
+            bool HandleBatch(ReceiverTouchBatch batch)
+            {
+                if (!StillAuthorized()) return false;
+                if (epoch != batch.Epoch) { injection.Reset(); epoch = batch.Epoch; }
+                if (batch.Frames is not { } frames) return true;
+                if (frames.Length > 32)
+                {
+                    SetStatus(() => Text("触控已停止，接收端返回了过多触点帧。", "Touch stopped because the receiver sent too many frames."));
+                    return false;
+                }
+                foreach (var frame in frames)
+                {
+                    if (frame?.Canceled == true) { injection.Reset(); continue; }
+                    if (!injection.Submit(frame?.Contacts, target.Target.Bounds))
+                    {
+                        SetStatus(() => Text("触控已停止，Windows 无法注入触点。", "Touch stopped because Windows rejected the contacts."));
+                        return false;
+                    }
+                }
+                return true;
+            }
+
+            var useStream = receiverInfo.TouchStream;
             while (StillAuthorized())
             {
+                if (useStream)
+                {
+                    var keepRunning = true;
+                    try
+                    {
+                        await foreach (var streamBatch in client.StreamTouchAsync(target.Connector, target.Port, lease, stop.Token))
+                        {
+                            keepRunning = HandleBatch(streamBatch);
+                            if (!keepRunning) break;
+                        }
+                    }
+                    catch (BoxRequestException error) when (error.Code is "UNKNOWN_ENDPOINT" or "HTTP 404")
+                    {
+                        // Older receiver without streaming touch support: fall back seamlessly to long-poll.
+                        useStream = false;
+                        continue;
+                    }
+                    catch (BoxRequestException error) when (error.Code is "TOUCH_NOT_READY" or "TOUCH_POLL_BUSY")
+                    {
+                        injection.Reset();
+                        epoch = null;
+                        await Task.Delay(250, stop.Token);
+                        continue;
+                    }
+                    catch (OperationCanceledException) when (!stop.IsCancellationRequested)
+                    {
+                        // Stream read heartbeat timeout: reset gesture and re-establish cleanly.
+                        injection.Reset();
+                        epoch = null;
+                        await Task.Delay(150, stop.Token);
+                        continue;
+                    }
+                    if (!keepRunning) break;
+                    injection.Reset();
+                    epoch = null;
+                    await Task.Delay(150, stop.Token);
+                    continue;
+                }
+
                 ReceiverTouchBatch batch;
                 try { batch = await client.PollTouch(target.Connector, target.Port, lease, stop.Token); }
                 catch (BoxRequestException error) when (error.Code is "TOUCH_NOT_READY" or "TOUCH_POLL_BUSY")
                 {
                     injection.Reset();
                     epoch = null;
-                    await Task.Delay(250,stop.Token);
+                    await Task.Delay(250, stop.Token);
                     continue;
                 }
-                if (!StillAuthorized()) break;
-                if (epoch != batch.Epoch) { injection.Reset(); epoch = batch.Epoch; }
-                if (batch.Frames is not { } frames) continue;
-                if (frames.Length > 32)
-                {
-                    SetStatus(() => Text("触控已停止，接收端返回了过多触点帧。", "Touch stopped because the receiver sent too many frames."));
-                    break;
-                }
-                foreach (var frame in frames)
-                {
-                    if (frame?.Canceled == true) { injection.Reset(); continue; }
-                    if (!injection.Submit(frame?.Contacts,target.Target.Bounds))
-                    {
-                        SetStatus(() => Text("触控已停止，Windows 无法注入触点。", "Touch stopped because Windows rejected the contacts."));
-                        return;
-                    }
-                }
+                if (!HandleBatch(batch)) break;
             }
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException or System.Text.Json.JsonException) { }

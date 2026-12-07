@@ -808,7 +808,8 @@ func (r *dlnaRenderer) startPlayback(reqCtx context.Context, target Display, med
 	args = append(args, "--", safeURL)
 
 	cmd := exec.CommandContext(r.ctx, r.mpvPath, args...)
-	cmd.Env = append(os.Environ(), "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true", "LC_ALL=C.UTF-8")
+	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+	cmd.Env = append(cmd.Env, r.agent.effectiveHardwareProfile().EnvVars()...)
 	configureChildProcess(cmd)
 	cmd.WaitDelay = 3 * time.Second
 	if err := cmd.Start(); err != nil {

@@ -1,13 +1,17 @@
-Package: wyse-3040-receiver
-Version: 0.2.16-1
+Package: screenbridge-receiver
+Version: 0.3.0-1
 Section: net
 Priority: optional
 Architecture: amd64
-Maintainer: Wyse Receiver Local Packaging <local@wyse-receiver.invalid>
-Depends: python3 (>= 3.11), python3-tk, ca-certificates, xserver-xorg, xserver-xorg-video-intel, xinit, openbox, x11-xserver-utils, iproute2, edid-decode, vainfo, i965-va-driver-shaders, libva2, libva-drm2, libva-x11-2, libgl1, libopengl0, libgpg-error0, libegl1, libgl1-mesa-dri, libxkbcommon-x11-0, libxcb-cursor0, libpulse0, libasound2t64, fonts-noto-cjk
-Recommends: uxplay, avahi-daemon, mpv, xdotool, gstreamer1.0-vaapi, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-x, gstreamer1.0-alsa
-Description: ScreenBridge receiver for Wyse 3040 and Debian 13
+Replaces: wyse-3040-receiver (<< 0.3.0~)
+Breaks: wyse-3040-receiver (<< 0.3.0~)
+Provides: wyse-3040-receiver
+Maintainer: ScreenBridge Maintainers <maintainers@screenbridge.invalid>
+Depends: python3 (>= 3.11), python3-tk, ca-certificates, xserver-xorg, xinit, openbox, x11-xserver-utils, iproute2, edid-decode, vainfo, libva2, libva-drm2, libva-x11-2, libgl1, libopengl0, libgpg-error0, libegl1, libgl1-mesa-dri, libxkbcommon-x11-0, libxcb-cursor0, libpulse0, libasound2t64, fonts-noto-cjk
+Recommends: intel-media-va-driver, i965-va-driver-shaders | i965-va-driver, mesa-va-drivers, xserver-xorg-video-intel, xinput, uxplay, avahi-daemon, mpv, xdotool, gstreamer1.0-vaapi, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-x, gstreamer1.0-alsa
+Description: ScreenBridge receiver for Debian 13 (amd64)
  Shows the pairing and standby screen in an Xorg session and receives
- a Windows display over the local network with Sunshine and Moonlight.
- Includes display detection, idle display standby and i965 diagnostics.
- The upstream Moonlight AppImage is fetched and SHA-256 verified on first use.
+ Windows extended displays over the local network with Sunshine and Moonlight.
+ Automatically probes GPU/VA-API hardware decode (Intel iHD, AMD radeonsi,
+ Intel i965, or software fallback) and multi-touch input devices.
+ Currently tested and adapted on Dell Wyse 3040 as the primary Debian reference device.

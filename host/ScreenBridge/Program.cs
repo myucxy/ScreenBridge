@@ -298,6 +298,7 @@ sealed partial class MainWindow : Form
         _dashboardTips.Dispose();
         _settingsWindow?.Dispose();
         _brandImage?.Dispose();
+        _receiverRowBoldFont?.Dispose();
         _titleFont?.Dispose();
         _baseFont?.Dispose();
         _capture.Dispose();
@@ -466,34 +467,44 @@ sealed partial class MainWindow : Form
             var existingKeys=_outputList.Rows.Cast<DataGridViewRow>()
                 .Select(r=>(r.Tag as UnifiedRowTag)?.RowKey)
                 .ToArray();
-            if(!existingKeys.SequenceEqual(rowKeys))
+            var rowsRebuilt=!existingKeys.SequenceEqual(rowKeys);
+            if(rowsRebuilt)
             {
+                _outputList.SuspendLayout();
                 _outputList.Rows.Clear();
                 foreach(var _ in filtered)_outputList.Rows.Add();
+                _outputList.ResumeLayout(false);
             }
 
+            var highContrast=SystemInformation.HighContrast;
             for(var index=0;index<filtered.Count;index++)
             {
                 var item=filtered[index];
                 var row=_outputList.Rows[index];
-                row.Tag=new UnifiedRowTag(item.Address,item.Fingerprint,item.Selection,item.RowKey,item.Checkable,item.ActionKind);
-                row.Cells[0].Value=item.Checked;
-                row.Cells[0].ReadOnly=!item.Checkable;
-                row.Cells[1].Value=$"{item.Address}\n{item.PlatformTag}";
-                row.Cells[1].ToolTipText=$"{item.Address} ({item.PlatformTag})";
-                row.Cells[2].Value=item.DisplayLabel;
-                row.Cells[2].ToolTipText=item.DisplayTooltip;
-                row.Cells[3].Value=item.OutputText;
-                row.Cells[3].ToolTipText=item.OutputTooltip;
-                row.Cells[4].Value=item.StatusText;
-                row.Cells[4].ToolTipText=item.StatusText;
-                row.Cells[5].Value=item.ActionText;
-                if(!SystemInformation.HighContrast)
+                var nextTag=new UnifiedRowTag(item.Address,item.Fingerprint,item.Selection,item.RowKey,item.Checkable,item.ActionKind);
+                if(!Equals(row.Tag,nextTag))row.Tag=nextTag;
+                if(!Equals(row.Cells[0].Value,item.Checked))row.Cells[0].Value=item.Checked;
+                if(row.Cells[0].ReadOnly!=!item.Checkable)row.Cells[0].ReadOnly=!item.Checkable;
+                var receiverCell=$"{item.Address}\n{item.PlatformTag}";
+                if(!Equals(row.Cells[1].Value,receiverCell))row.Cells[1].Value=receiverCell;
+                var receiverTip=$"{item.Address} ({item.PlatformTag})";
+                if(row.Cells[1].ToolTipText!=receiverTip)row.Cells[1].ToolTipText=receiverTip;
+                if(!Equals(row.Cells[2].Value,item.DisplayLabel))row.Cells[2].Value=item.DisplayLabel;
+                if(row.Cells[2].ToolTipText!=item.DisplayTooltip)row.Cells[2].ToolTipText=item.DisplayTooltip;
+                if(!Equals(row.Cells[3].Value,item.OutputText))row.Cells[3].Value=item.OutputText;
+                if(row.Cells[3].ToolTipText!=item.OutputTooltip)row.Cells[3].ToolTipText=item.OutputTooltip;
+                if(!Equals(row.Cells[4].Value,item.StatusText))row.Cells[4].Value=item.StatusText;
+                if(row.Cells[4].ToolTipText!=item.StatusText)row.Cells[4].ToolTipText=item.StatusText;
+                if(!Equals(row.Cells[5].Value,item.ActionText))row.Cells[5].Value=item.ActionText;
+                if(!highContrast)
                 {
-                    row.DefaultCellStyle.BackColor=item.Checked&&item.Online?Color.FromArgb(20,40,58):Color.FromArgb(16,30,50);
-                    row.DefaultCellStyle.SelectionBackColor=Color.FromArgb(30,51,72);
-                    row.DefaultCellStyle.ForeColor=item.Checkable||item.Running?ScreenBridgeTheme.Ink:ScreenBridgeTheme.Muted;
-                    row.Cells[4].Style.ForeColor=item.StatusColor;
+                    var backColor=item.Checked&&item.Online?Color.FromArgb(20,40,58):Color.FromArgb(16,30,50);
+                    var selColor=Color.FromArgb(30,51,72);
+                    var foreColor=item.Checkable||item.Running?ScreenBridgeTheme.Ink:ScreenBridgeTheme.Muted;
+                    if(row.DefaultCellStyle.BackColor!=backColor)row.DefaultCellStyle.BackColor=backColor;
+                    if(row.DefaultCellStyle.SelectionBackColor!=selColor)row.DefaultCellStyle.SelectionBackColor=selColor;
+                    if(row.DefaultCellStyle.ForeColor!=foreColor)row.DefaultCellStyle.ForeColor=foreColor;
+                    if(row.Cells[4].Style.ForeColor!=item.StatusColor)row.Cells[4].Style.ForeColor=item.StatusColor;
                 }
             }
         }

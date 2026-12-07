@@ -164,8 +164,17 @@ type Agent struct {
 	receiverRelease                *receiverRelease
 	receiverDownload               receiverDownload
 	touchGrant                     *touchGrant
+	linuxTouch                     *linuxTouchManager
 	cast                           *castManager
 	externalCast                   *CastStatus
+	hwProfile                      *HardwareProfile
+}
+
+func (a *Agent) effectiveHardwareProfile() HardwareProfile {
+	if a.hwProfile != nil {
+		return *a.hwProfile
+	}
+	return defaultLinuxHardwareProfile()
 }
 
 var outputLine = regexp.MustCompile(`^(\S+)\s+connected(?:\s+(primary))?(?:\s+(\d+)x(\d+)([+-]\d+)([+-]\d+))?`)
@@ -609,7 +618,7 @@ func ensureTLS(dir string) (tls.Certificate, string, error) {
 			return tls.Certificate{}, "", e
 		}
 		now := time.Now()
-		template := x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "Wyse Receiver"}, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(15, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+		template := x509.Certificate{SerialNumber: serial, Subject: pkix.Name{CommonName: "ScreenBridge Receiver"}, NotBefore: now.Add(-time.Hour), NotAfter: now.AddDate(15, 0, 0), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
 		der, e := x509.CreateCertificate(rand.Reader, &template, &template, &key.PublicKey, key)
 		if e != nil {
 			return tls.Certificate{}, "", e
@@ -703,7 +712,8 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 	configureChildProcess(cmd)
 	cmd.WaitDelay = 3 * time.Second
 	cmd.Dir = filepath.Dir(player)
-	cmd.Env = append(os.Environ(), "LIBVA_DRIVER_NAME=i965", "LIBGL_KOPPER_DISABLE=true", "SDL_AUDIODRIVER=dummy")
+	cmd.Env = append(os.Environ(), "SDL_AUDIODRIVER=dummy")
+	cmd.Env = append(cmd.Env, a.effectiveHardwareProfile().EnvVars()...)
 	if owner := a.lease.Owner; owner != "" && owner != a.saved.TokenHash {
 		config := filepath.Join(a.videoRootLocked(owner), "legacy")
 		if err := os.MkdirAll(config, 0700); err != nil {
@@ -937,8 +947,17 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			info["playback_supported"] = playback
 			info["alternate_streaming"] = playback
 			info["exact_output_modes"] = playback
-			info["touch_return"] = a.touchCapable()
+			touch := a.touchCapable()
+			info["touch_return"] = touch
+			info["touch_stream"] = touch
 		} else {
+			info["platform"] = "linux"
+			if a.hwProfile != nil {
+				info["hardware"] = a.hwProfile
+			}
+			touch := a.touchCapable()
+			info["touch_return"] = touch
+			info["touch_stream"] = touch
 			if staged := a.readStagedUpdate(); staged != nil {
 				info["staged_update"] = staged
 			}
@@ -968,7 +987,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
 		!((a.platformPlayer != "" || a.androidPlayback != nil) &&
-			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll")) {
+			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll" || route == "POST /v3/touch/stream")) {
 		a.mu.Lock()
 		authorized := a.auth(r)
 		a.mu.Unlock()
@@ -1034,6 +1053,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	switch route {
 	case "POST /v3/touch/poll":
 		a.pollTouch(w, r)
+	case "POST /v3/touch/stream":
+		a.streamTouch(w, r)
 	case "GET /v1/status":
 		a.mu.Lock()
 		owner, legacy := a.authenticateLocked(r)
@@ -1335,7 +1356,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.status.Profile = &in.Profile
 		a.status.Layout = in.Layout
 		a.status.LastError = ""
-		args := streamArguments(videoHost, in.Profile, a.platformPlayer != "", false)
+		args := streamArgumentsWithHardware(videoHost, in.Profile, a.platformPlayer != "", a.effectiveHardwareProfile(), false)
 		if e := a.startLocked(args, false); e != nil {
 			if a.previous.Width != 0 {
 				_ = localMode(a.status.Display, a.previous)
@@ -1414,9 +1435,17 @@ func main() {
 	if data == "" {
 		data = filepath.Join(home, ".local", "share")
 	}
-	a := &Agent{stateDir: filepath.Join(config, "wyse-receiver"), dataDir: filepath.Join(data, "wyse-receiver")}
+	stateDir, dataDir := resolveReceiverDirs(config, data)
+	a := &Agent{stateDir: stateDir, dataDir: dataDir}
 	if e = configurePlatform(a); e != nil {
 		log.Fatal(e)
+	}
+	if !a.controlOnly {
+		probed := probeLinuxHardware()
+		a.hwProfile = &probed
+		log.Printf("ScreenBridge hardware profile: vendor=%s vaapi=%q hw=%v codecs=%v max_bitrate=%d model=%q",
+			probed.Vendor, probed.VAAPIDriver, probed.HardwareDecode, probed.Codecs, probed.MaxBitrateKbps, probed.Model)
+		a.linuxTouch = newLinuxTouchManager()
 	}
 	if e = os.MkdirAll(a.stateDir, 0700); e != nil {
 		log.Fatal(e)
@@ -1451,7 +1480,7 @@ func main() {
 		a.status.State = "paused"
 	}
 	a.rotatePINLocked()
-	if !a.controlOnly && os.Getenv("WYSE_MANAGE_DPMS") == "1" && os.Getenv("DISPLAY") != "" {
+	if !a.controlOnly && (os.Getenv("SCREENBRIDGE_MANAGE_DPMS") == "1" || os.Getenv("WYSE_MANAGE_DPMS") == "1") && os.Getenv("DISPLAY") != "" {
 		a.power.run = xset
 		a.power.initialize()
 		a.manageStandbyOutputs = true
@@ -1459,7 +1488,10 @@ func main() {
 	a.cast = newCastManager(a)
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	address := os.Getenv("WYSE_CONTROL_LISTEN")
+	address := os.Getenv("SCREENBRIDGE_CONTROL_LISTEN")
+	if address == "" {
+		address = os.Getenv("WYSE_CONTROL_LISTEN")
+	}
 	if address == "" {
 		address = ":47995"
 		if a.controlOnly {
@@ -1512,7 +1544,7 @@ func main() {
 			a.cast.shutdown()
 		}
 	}()
-	log.Printf("Wyse control service listening on %s", address)
+	log.Printf("ScreenBridge control service listening on %s", address)
 	e = server.ServeTLS(listener, "", "")
 	stopSignals()
 	<-refreshDone

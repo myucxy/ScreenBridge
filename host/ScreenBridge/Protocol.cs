@@ -22,9 +22,11 @@ public sealed record StagedUpdateInfo(string Version, string Asset, string Sha25
 public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
 public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);
 public sealed record UpdateApplyResponse(bool Ok, string JobId, string Version);
+public sealed record HardwareProfileInfo(string? Vendor = null, string? VaapiDriver = null, string[]? Codecs = null, bool HardwareDecode = true, int MaxBitrateKbps = 0, string? Model = null, bool LegacyIntelXorg = false);
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
-    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false);
+    StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
+    HardwareProfileInfo? Hardware=null, bool TouchStream=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null);
 public sealed record VideoPairing(string VideoPin);
 
@@ -188,6 +190,69 @@ public sealed class BoxClient : IDisposable
 
     internal Task<ReceiverTouchBatch> PollTouch(string connector,int videoPort,string leaseId,CancellationToken cancellation) =>
         Send<ReceiverTouchBatch>(HttpMethod.Post,"/v3/touch/poll",new {connector,video_port=videoPort},cancellation,leaseId,TimeSpan.FromMilliseconds(900));
+
+    internal async IAsyncEnumerable<ReceiverTouchBatch> StreamTouchAsync(
+        string connector,
+        int videoPort,
+        string leaseId,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellation = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/v3/touch/stream")
+        {
+            Content = JsonContent.Create(new { connector, video_port = videoPort }, options: Json)
+        };
+        if (_token.Length != 0) request.Headers.Authorization = new("Bearer", _token);
+        if (!string.IsNullOrEmpty(leaseId)) request.Headers.Add("X-ScreenBridge-Lease", leaseId);
+
+        using var connectTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        connectTimeout.CancelAfter(TimeSpan.FromSeconds(4));
+        using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, connectTimeout.Token).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            string? code = null;
+            try
+            {
+                var body = await response.Content.ReadFromJsonAsync<Dictionary<string, string>>(Json, connectTimeout.Token).ConfigureAwait(false);
+                if (body is not null) body.TryGetValue("error", out code);
+            }
+            catch (JsonException) { }
+            throw new BoxRequestException(string.IsNullOrWhiteSpace(code) ? $"HTTP {(int)response.StatusCode}" : code);
+        }
+
+        await using var stream = await response.Content.ReadAsStreamAsync(cancellation).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096);
+        while (!cancellation.IsCancellationRequested)
+        {
+            using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+            readDeadline.CancelAfter(TimeSpan.FromSeconds(3));
+            var line = await ReadBoundedLineAsync(reader, maxChars: 65_536, readDeadline.Token).ConfigureAwait(false);
+            if (line is null) break;
+            if (string.IsNullOrWhiteSpace(line)) continue;
+            var batch = JsonSerializer.Deserialize<ReceiverTouchBatch>(line, Json);
+            if (batch is null) continue;
+            yield return batch;
+        }
+    }
+
+    static async Task<string?> ReadBoundedLineAsync(StreamReader reader, int maxChars, CancellationToken cancellation)
+    {
+        var sb = new System.Text.StringBuilder(256);
+        var buf = new char[1];
+        while (true)
+        {
+            var n = await reader.ReadAsync(buf.AsMemory(), cancellation).ConfigureAwait(false);
+            if (n == 0) return sb.Length == 0 ? null : sb.ToString();
+            var ch = buf[0];
+            if (ch == '\n')
+            {
+                if (sb.Length > 0 && sb[^1] == '\r') sb.Length--;
+                return sb.ToString();
+            }
+            if (sb.Length >= maxChars)
+                throw new InvalidOperationException("Touch stream frame exceeded maximum allowed size.");
+            sb.Append(ch);
+        }
+    }
 
     internal async Task AcquireLease(CancellationToken cancellation)
     {

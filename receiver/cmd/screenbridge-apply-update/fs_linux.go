@@ -150,7 +150,8 @@ func findReceiverSessionPIDs() []int {
 		}
 		args := bytes.Split(bytes.TrimRight(cmdline, "\x00"), []byte{0})
 		for _, arg := range args {
-			if string(arg) == "/usr/bin/wyse-receiver-session" {
+			s := string(arg)
+			if s == "/usr/bin/screenbridge-receiver-session" || s == "/usr/bin/wyse-receiver-session" {
 				pids = append(pids, pid)
 				break
 			}

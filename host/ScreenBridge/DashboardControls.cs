@@ -6,6 +6,11 @@ sealed class DisplayGrid : DataGridView
 {
     internal event Action<object>? DetailsRequested;
 
+    internal DisplayGrid()
+    {
+        DoubleBuffered = true;
+    }
+
     protected override void OnCellPainting(DataGridViewCellPaintingEventArgs e)
     {
         base.OnCellPainting(e);
@@ -47,7 +52,8 @@ sealed class DisplayGrid : DataGridView
         var count=Math.Min(8,Rows.Count);
         var height=ColumnHeadersHeight;
         for(var row=0;row<count;row++)height+=Rows[row].Height;
-        Height=Math.Max(height,LogicalToDeviceUnits(36));
+        var next=Math.Max(height,LogicalToDeviceUnits(36));
+        if(Height!=next)Height=next;
     }
 
     internal void ApplyDpiMetrics()

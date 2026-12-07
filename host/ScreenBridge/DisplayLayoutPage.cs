@@ -73,8 +73,8 @@ sealed partial class MainWindow
         Bind(title, "显示布局", "Display layout");
         var subtitle = new Label { AutoSize = true, Margin = new Padding(0, 4, 0, 0) };
         Bind(subtitle,
-            "统一管理本机主屏与当前已勾选连接的扩展屏；拖动扩展屏可吸附对齐，新扩展屏默认放在最右侧。",
-            "Arrange local displays and currently connected extended screens together. Drag extended screens to snap; new displays default to the right.");
+            "统一管理本机主屏与当前已勾选连接的扩展屏；拖动扩展屏可实时预览吸附落点，支持滚轮缩放与拖动空白平移。",
+            "Arrange local and extended displays together. Drag extended screens with live snap preview; use mouse wheel to zoom and drag empty space to pan.");
         _layoutDraftBadge.Anchor = AnchorStyles.Right;
         _layoutDraftBadge.Margin = new Padding(12, 0, 0, 0);
         Bind(_layoutDraftBadge, "未应用更改", "Unapplied changes");
@@ -324,6 +324,7 @@ sealed partial class MainWindow
     void SwitchView(DashboardView view)
     {
         _activeView = view;
+        _lastReceiverPickerSignature = null;
         var showLayout = view == DashboardView.DisplayLayout;
         _receiverScroll.Visible = !showLayout;
         _displayLayoutPage.Visible = showLayout;
@@ -345,7 +346,7 @@ sealed partial class MainWindow
     void RefreshDisplayLayoutPageIfClean()
     {
         if (IsDisposed || _displayLayoutPage is null) return;
-        if (_activeView != DashboardView.DisplayLayout || _layoutDirty) return;
+        if (_activeView != DashboardView.DisplayLayout || _layoutDirty || _layoutCanvas.IsDragging) return;
         RefreshDisplayLayoutPage(force: false);
     }
 

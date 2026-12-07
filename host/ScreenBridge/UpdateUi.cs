@@ -14,6 +14,10 @@ sealed partial class MainWindow
     bool _updateBusy;
     string? _clientUpdateProgress;
     string? _receiverUpdateProgress;
+    string? _receiverUpdateTargetAddress;
+    string? _lastReceiverUpdateListSignature;
+    int _updateCheckGeneration;
+    Font? _receiverRowBoldFont;
 
     RoundedButton? _openSettingsButton;
     RoundedButton? _updateSettingsTab;
@@ -34,11 +38,8 @@ sealed partial class MainWindow
     RoundedCard _receiverUpdateCard = null!;
     RoundedLabel _receiverVersionBadge = null!;
     Label _receiverUpdateStatus = null!;
-    RoundedButton _stageReceiverBootBtn = null!;
-    RoundedButton _upgradeReceiverNowBtn = null!;
+    TableLayoutPanel _receiverUpdateRowsPanel = null!;
     RoundedButton _uploadLocalDebBtn = null!;
-    RoundedButton _applyStagedReceiverBtn = null!;
-    RoundedButton _cancelStagedReceiverBtn = null!;
 
     internal EventWaitHandle? TakeExitUpdateGate()
     {
@@ -112,11 +113,12 @@ sealed partial class MainWindow
         }
         _checkUpdatesBtn = MakeBtn("CheckUpdatesButton", "检查更新", "Check for updates", () => CheckForUpdatesAsync(forceNetwork: true, silent: false));
         _downloadClientUpdateBtn = MakeBtn("DownloadClientUpdateButton", "下载更新", "Download update", DownloadClientUpdateAsync);
+        _downloadClientUpdateBtn.Selected = true;
         _restartClientUpdateBtn = MakeBtn("RestartClientUpdateButton", "立即重启并更新", "Restart and update", RestartToApplyClientUpdateAsync);
         _restartClientUpdateBtn.Selected = true;
         _applyOnExitClientBtn = MakeBtn("ApplyOnExitClientButton", "退出时自动更新", "Update on exit", ToggleApplyClientUpdateOnExitAsync);
         _releaseNotesBtn = MakeBtn("ReleaseNotesButton", "更新说明", "Release notes", ShowReleaseNotesAsync);
-        actions.Controls.AddRange([_checkUpdatesBtn, _downloadClientUpdateBtn, _restartClientUpdateBtn, _applyOnExitClientBtn, _releaseNotesBtn]);
+        actions.Controls.AddRange([_downloadClientUpdateBtn, _restartClientUpdateBtn, _applyOnExitClientBtn, _checkUpdatesBtn, _releaseNotesBtn]);
         card.Controls.Add(actions, 0, 2);
 
         card.Controls.Add(SettingsDivider(), 0, 3);
@@ -137,6 +139,9 @@ sealed partial class MainWindow
         {
             var current = _updates.ReadPreferences();
             _updates.SavePreferences(current with { IncludePrereleases = _prereleaseSwitch.Checked });
+            _updateCheckGeneration++;
+            _latestRelease = _updates.ReadCachedLatestRelease(_prereleaseSwitch.Checked);
+            RefreshUpdateUi();
             if (!_updateBusy) await RunUpdateActionAsync(() => CheckForUpdatesAsync(forceNetwork: false, silent: true));
         };
         card.Controls.Add(_prereleaseSwitch, 0, 5);
@@ -273,7 +278,7 @@ sealed partial class MainWindow
             Dock = DockStyle.Top,
             AutoSize = true,
             ColumnCount = 1,
-            Padding = new Padding(16, 12, 16, 12),
+            Padding = new Padding(16, 12, 16, 14),
             Margin = new Padding(0, 0, 0, 10)
         };
         _receiverUpdateCard.ColumnStyles.Add(new(SizeType.Percent, 100));
@@ -281,7 +286,7 @@ sealed partial class MainWindow
         var header = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, 6) };
         header.ColumnStyles.Add(new(SizeType.Percent, 100));
         header.ColumnStyles.Add(new(SizeType.AutoSize));
-        var title = SectionTitle("接收端更新", "Receiver update");
+        var title = SectionTitle("接收端版本与更新", "Receiver versions and updates");
         title.Margin = new Padding(0, 2, 0, 0);
         _receiverVersionBadge = new RoundedLabel
         {
@@ -299,25 +304,41 @@ sealed partial class MainWindow
         _receiverUpdateStatus = new Label { Tag = "SettingsHint", AutoSize = true, Margin = new Padding(0, 0, 0, 8) };
         _receiverUpdateCard.Controls.Add(_receiverUpdateStatus, 0, 1);
 
-        var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = Padding.Empty };
-        RoundedButton MakeBtn(string name, string zh, string en, Func<Task> handler)
+        _receiverUpdateRowsPanel = new TableLayoutPanel
         {
-            var btn = new RoundedButton { Name = name, AutoSize = true, Margin = new Padding(0, 0, 8, 6), MinimumSize = new Size(0, 32) };
-            Bind(btn, zh, en);
-            btn.Click += async (_, _) => await RunUpdateActionAsync(handler);
-            _receiverSettings.Add(btn);
-            return btn;
-        }
-        _stageReceiverBootBtn = MakeBtn("StageReceiverBootButton", "下载并下次重启升级", "Stage for next reboot", () => StageReceiverFromReleaseAsync(applyNow: false));
-        _upgradeReceiverNowBtn = MakeBtn("UpgradeReceiverNowButton", "下载并立即升级", "Update receiver now", () => StageReceiverFromReleaseAsync(applyNow: true));
-        _uploadLocalDebBtn = MakeBtn("UploadLocalDebButton", "上传本地 .deb…", "Upload local .deb…", UploadLocalDebAsync);
-        _applyStagedReceiverBtn = MakeBtn("ApplyStagedReceiverButton", "立即安装已暂存版本", "Install staged now", ApplyExistingStagedReceiverAsync);
-        _cancelStagedReceiverBtn = MakeBtn("CancelStagedReceiverButton", "取消暂存", "Cancel staged", CancelStagedReceiverAsync);
-        actions.Controls.AddRange([_stageReceiverBootBtn, _upgradeReceiverNowBtn, _uploadLocalDebBtn, _applyStagedReceiverBtn, _cancelStagedReceiverBtn]);
-        _receiverUpdateCard.Controls.Add(actions, 0, 2);
+            Name = "ReceiverUpdateListPanel",
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            ColumnCount = 1,
+            Margin = Padding.Empty,
+            Padding = Padding.Empty
+        };
+        _receiverUpdateRowsPanel.ColumnStyles.Add(new(SizeType.Percent, 100));
+        _receiverUpdateCard.Controls.Add(_receiverUpdateRowsPanel, 0, 2);
+
+        // Fallback disabled button shown when no receiver is paired (also keeps automation/test discovery stable).
+        _uploadLocalDebBtn = new RoundedButton
+        {
+            Name = "UploadLocalDebButton",
+            AutoSize = true,
+            Margin = new Padding(0, 4, 8, 2),
+            MinimumSize = new Size(0, 32),
+            Enabled = false
+        };
+        Bind(_uploadLocalDebBtn, "上传本地 .deb…", "Upload local .deb…");
+        _uploadLocalDebBtn.Click += async (_, _) =>
+        {
+            if (_client is { } target) await RunUpdateActionAsync(() => UploadLocalDebAsync(target));
+        };
+        _receiverUpdateCard.Controls.Add(_uploadLocalDebBtn, 0, 3);
 
         _receiverUpdateCard.SizeChanged += (_, _) =>
-            _receiverUpdateStatus.MaximumSize = new Size(Math.Max(1, _receiverUpdateCard.ClientSize.Width - _receiverUpdateCard.Padding.Horizontal), 0);
+        {
+            var maxW = Math.Max(1, _receiverUpdateCard.ClientSize.Width - _receiverUpdateCard.Padding.Horizontal);
+            _receiverUpdateStatus.MaximumSize = new Size(maxW, 0);
+            foreach (var lbl in Children(_receiverUpdateRowsPanel).OfType<Label>().Where(l => l.Tag is "ReceiverRowStatus"))
+                lbl.MaximumSize = new Size(Math.Max(1, maxW - 24), 0);
+        };
         return _receiverUpdateCard;
     }
 
@@ -356,6 +377,7 @@ sealed partial class MainWindow
             _updateBusy = false;
             _clientUpdateProgress = null;
             _receiverUpdateProgress = null;
+            _receiverUpdateTargetAddress = null;
             if (!IsDisposed) RefreshUpdateUi(reloadPending: true);
         }
     }
@@ -373,6 +395,49 @@ sealed partial class MainWindow
         _ => code
     };
 
+    void HydrateCachedRelease()
+    {
+        if (_latestRelease is not null) return;
+        var prefs = _updates.ReadPreferences();
+        var cached = _updates.ReadCachedLatestRelease(prefs.IncludePrereleases);
+        if (cached is not null) _latestRelease = cached;
+    }
+
+    void OnUpdatesTabOpened()
+    {
+        HydrateCachedRelease();
+        RefreshUpdateUi(reloadPending: true);
+        if (!_updateBusy && IsHandleCreated && !IsDisposed)
+        {
+            if (_latestRelease is null)
+            {
+                _ = RunUpdateActionAsync(() => CheckForUpdatesAsync(forceNetwork: false, silent: true));
+            }
+            else if (_pairedReceivers.Count > 0)
+            {
+                // Independently refresh receiver versions so external upgrades never stay stale.
+                _ = RefreshAllReceiverInfosForUpdatesAsync();
+            }
+        }
+    }
+
+    async Task RefreshAllReceiverInfosForUpdatesAsync()
+    {
+        var targets = _pairedReceivers.ToArray();
+        if (targets.Length == 0) return;
+        await Task.WhenAll(targets.Select(async pair =>
+        {
+            try
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                var info = await pair.Value.Info(deadline.Token);
+                _receiverInfo[pair.Key] = info;
+            }
+            catch { }
+        }));
+        if (!IsDisposed) RefreshUpdateUi();
+    }
+
     void ScheduleStartupUpdateCheck()
     {
         SelfUpdateManager.CleanupBackupAfterBoot();
@@ -384,21 +449,27 @@ sealed partial class MainWindow
             _ = Act(DashboardConnect, userAction: false);
         }
         var prefs = _updates.ReadPreferences();
+        // Hydrate any cached GitHub Release immediately so detected updates show the Download button right away.
+        _latestRelease ??= _updates.ReadCachedLatestRelease(prefs.IncludePrereleases);
+        RefreshUpdateUi();
         if (!prefs.AutoCheckUpdates)
         {
-            RefreshUpdateUi();
             return;
         }
+        var gen = ++_updateCheckGeneration;
         _ = Task.Run(async () =>
         {
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(4)).ConfigureAwait(false);
                 if (IsDisposed || !IsHandleCreated) return;
-                var latest = await _updates.CheckLatestReleaseAsync(prefs.IncludePrereleases, forceNetwork: false).ConfigureAwait(false);
+                var latestPrefs = _updates.ReadPreferences();
+                var latest = await _updates.CheckLatestReleaseAsync(latestPrefs.IncludePrereleases, forceNetwork: false).ConfigureAwait(false);
                 if (IsDisposed || !IsHandleCreated) return;
                 BeginInvoke(() =>
                 {
+                    // Guard against overwriting a newer manual check or channel switch.
+                    if (gen != _updateCheckGeneration) return;
                     _latestRelease = latest;
                     RefreshUpdateUi();
                 });
@@ -409,19 +480,16 @@ sealed partial class MainWindow
 
     async Task CheckForUpdatesAsync(bool forceNetwork, bool silent)
     {
+        var gen = ++_updateCheckGeneration;
         var prefs = _updates.ReadPreferences();
         try
         {
             _clientUpdateProgress = Text("正在检查 GitHub Release…", "Checking GitHub Releases…");
             RefreshUpdateUi();
             var latest = await _updates.CheckLatestReleaseAsync(prefs.IncludePrereleases, forceNetwork);
-            _latestRelease = latest;
+            if (gen == _updateCheckGeneration) _latestRelease = latest;
             _pendingClientUpdate = _updates.ReadPendingClientUpdate();
-            if (_client is not null)
-            {
-                try { _receiverInfo[_client.Address.ToString()] = await _client.Info(); }
-                catch { }
-            }
+            await RefreshAllReceiverInfosForUpdatesAsync();
             if (!silent && latest is null)
                 _settingsStatus.Text = Text("未在 GitHub Releases 找到符合当前通道的发布版本。", "No matching releases were found on GitHub.");
         }
@@ -437,14 +505,37 @@ sealed partial class MainWindow
     }
 
     bool HasNewerClientRelease() =>
-        _latestRelease?.WindowsAsset is not null &&
-        UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, UpdateVersion.CurrentWindowsVersion()) > 0;
+        _latestRelease is { WindowsAsset: not null, ChecksumsAsset: not null, SignatureAsset: not null } rel &&
+        UpdateVersion.CompareSemVer(rel.CleanVersion, UpdateVersion.CurrentWindowsVersion()) > 0;
 
-    bool HasNewerReceiverRelease(BoxInfo? info) =>
-        info is not null &&
-        _latestRelease?.ReceiverDebVersion is { } debVer &&
-        !string.IsNullOrWhiteSpace(info.Version) &&
-        UpdateVersion.CompareDebian(debVer, info.Version) > 0;
+    bool HasNewerReceiverRelease(BoxInfo? info)
+    {
+        if (info is null || _latestRelease is null || string.IsNullOrWhiteSpace(info.Version)) return false;
+        if (info.Platform == "windows")
+            return !_latestRelease.Prerelease && _latestRelease.WindowsReceiverAsset is not null &&
+                UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, info.Version) > 0;
+        if (info.Platform == "android")
+            return !_latestRelease.Prerelease && _latestRelease.AndroidReceiverAsset is not null &&
+                UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, info.Version) > 0;
+        return _latestRelease.ReceiverDebVersion is { } debVer &&
+            _latestRelease.ChecksumsAsset is not null && _latestRelease.SignatureAsset is not null &&
+            UpdateVersion.CompareDebian(debVer, info.Version) > 0;
+    }
+
+    string? TargetReleaseVersionForReceiver(BoxInfo? info)
+    {
+        if (_latestRelease is null) return null;
+        if (info?.Platform is "windows" or "android") return $"v{_latestRelease.CleanVersion}";
+        return _latestRelease.ReceiverDebVersion;
+    }
+
+    void OpenLatestReleasePage()
+    {
+        if (_latestRelease is { HtmlUrl: { Length: > 0 } url } && UpdateService.IsAllowedReleasePageUrl(url))
+        {
+            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+        }
+    }
 
     void RefreshUpdateUi(bool reloadPending = false)
     {
@@ -452,20 +543,31 @@ sealed partial class MainWindow
         if (reloadPending) _pendingClientUpdate = _updates.ReadPendingClientUpdate();
         var currentWin = UpdateVersion.CurrentWindowsVersion();
         var winUpdateAvail = HasNewerClientRelease();
-        var info = _client is null ? null : _receiverInfo.GetValueOrDefault(_client.Address.ToString());
-        var recvUpdateAvail = HasNewerReceiverRelease(info);
+
+        var orderedReceivers = _pairedReceivers.Keys.Order(StringComparer.Ordinal).ToArray();
+        var receiverUpdateCount = 0;
+        var stagedCount = 0;
+        foreach (var addr in orderedReceivers)
+        {
+            var rInfo = _receiverInfo.GetValueOrDefault(addr);
+            if (rInfo?.StagedUpdate is not null) stagedCount++;
+            if (!_offlineReceivers.Contains(addr) && !_repairReasons.ContainsKey(addr) && HasNewerReceiverRelease(rInfo))
+                receiverUpdateCount++;
+        }
 
         if (_openSettingsButton is not null)
         {
-            var hasAny = _pendingClientUpdate is not null || winUpdateAvail || recvUpdateAvail;
-            _openSettingsButton.Text = hasAny
+            var hasAny = _pendingClientUpdate is not null || winUpdateAvail || receiverUpdateCount > 0 || stagedCount > 0;
+            var settingsText = hasAny
                 ? Text("设置 · 有更新", "Settings · Update")
                 : Text("设置", "Settings");
+            if (_openSettingsButton.Text != settingsText) _openSettingsButton.Text = settingsText;
             if (_updateSettingsTab is not null)
             {
-                _updateSettingsTab.Text = hasAny
+                var tabText = hasAny
                     ? Text("软件更新 · 有新版本", "Updates · New")
                     : Text("软件更新", "Updates");
+                if (_updateSettingsTab.Text != tabText) _updateSettingsTab.Text = tabText;
             }
         }
 
@@ -496,8 +598,9 @@ sealed partial class MainWindow
                 _clientVersionBadge.ForeColor = ScreenBridgeTheme.LiveInk;
             }
             _clientUpdateStatus.Text = Text(
-                $"当前版本 v{currentWin}，检测到新版 v{rel.CleanVersion}（{(rel.Prerelease ? "预发布" : "正式版")}）。",
-                $"Current v{currentWin}. New version v{rel.CleanVersion} ({(rel.Prerelease ? "pre-release" : "stable")}) is available.");
+                $"当前版本 v{currentWin}，已检测到新版 v{rel.CleanVersion}（{(rel.Prerelease ? "预发布" : "正式版")}），可直接点击下方按钮下载。",
+                $"Current v{currentWin}. New version v{rel.CleanVersion} ({(rel.Prerelease ? "pre-release" : "stable")}) is ready to download.");
+            _downloadClientUpdateBtn.Text = Text($"下载新版 v{rel.CleanVersion}", $"Download v{rel.CleanVersion}");
         }
         else
         {
@@ -508,13 +611,15 @@ sealed partial class MainWindow
                 _clientVersionBadge.ForeColor = ScreenBridgeTheme.SecondaryInk;
             }
             _clientUpdateStatus.Text = _latestRelease is null
-                ? Text($"当前版本 v{currentWin}。点击「检查更新」查看 GitHub Releases。", $"Current version v{currentWin}. Click Check for updates to query GitHub Releases.")
+                ? Text($"当前版本 v{currentWin}。正在自动查询 GitHub Releases，或点击「检查更新」。", $"Current version v{currentWin}. Querying GitHub Releases or click Check for updates.")
                 : Text($"当前版本 v{currentWin} 已是所选通道最新版本。", $"Current version v{currentWin} is up to date.");
+            _downloadClientUpdateBtn.Text = Text("下载更新", "Download update");
         }
 
         _checkUpdatesBtn.Enabled = !_updateBusy;
         _downloadClientUpdateBtn.Visible = _pendingClientUpdate is null && winUpdateAvail;
         _downloadClientUpdateBtn.Enabled = !_updateBusy;
+        _downloadClientUpdateBtn.Selected = _downloadClientUpdateBtn.Visible;
         _restartClientUpdateBtn.Visible = _pendingClientUpdate is not null;
         _restartClientUpdateBtn.Enabled = !_updateBusy;
         _applyOnExitClientBtn.Visible = _pendingClientUpdate is not null;
@@ -525,81 +630,269 @@ sealed partial class MainWindow
         _autoCheckSwitch.Enabled = !_updateBusy;
         _prereleaseSwitch.Enabled = !_updateBusy;
 
-        // Receiver update card
-        var hasClient = _client is not null;
-        var staged = info?.StagedUpdate;
-        var supported = info?.UpdateSupported == true;
-        if (!hasClient)
+        // Per-receiver update list card
+        RefreshReceiverUpdateList(orderedReceivers, receiverUpdateCount, stagedCount);
+        RefreshDesktopIntegrationUi();
+    }
+
+    void RefreshReceiverUpdateList(string[] orderedReceivers, int receiverUpdateCount, int stagedCount)
+    {
+        if (orderedReceivers.Length == 0)
         {
-            _receiverVersionBadge.Text = Text("未选择接收端", "No receiver");
+            _receiverVersionBadge.Text = Text("未添加接收端", "No receivers");
             if (!SystemInformation.HighContrast)
             {
                 _receiverVersionBadge.FillColor = ScreenBridgeTheme.NeutralFill;
                 _receiverVersionBadge.ForeColor = ScreenBridgeTheme.Muted;
             }
-            _receiverUpdateStatus.Text = Text("选择已配对的接收端后可管理接收端版本升级。", "Select a paired receiver to manage receiver updates.");
-        }
-        else
-        {
-            var curVer = string.IsNullOrWhiteSpace(info?.Version) ? Text("旧版（未知）", "Legacy") : info!.Version!;
-            _receiverVersionBadge.Text = staged is not null
-                ? Text($"{curVer} → {staged.Version}", $"{curVer} → {staged.Version}")
-                : curVer;
-            if (!SystemInformation.HighContrast)
+            _receiverUpdateStatus.Text = Text("添加已配对的接收端后，这里会逐台展示版本检测结果与对应平台的更新方案。", "Add paired receivers to view per-device versions and platform-tailored update options here.");
+            _uploadLocalDebBtn.Visible = true;
+            _uploadLocalDebBtn.Enabled = false;
+            if (_receiverUpdateRowsPanel.Controls.Count > 0)
             {
-                var highlight = staged is not null || recvUpdateAvail;
-                _receiverVersionBadge.FillColor = highlight ? ScreenBridgeTheme.LiveFill : ScreenBridgeTheme.NeutralFill;
-                _receiverVersionBadge.ForeColor = highlight ? ScreenBridgeTheme.LiveInk : ScreenBridgeTheme.SecondaryInk;
+                var toDispose = _receiverUpdateRowsPanel.Controls.Cast<Control>().ToArray();
+                _receiverUpdateRowsPanel.Controls.Clear();
+                foreach (var old in toDispose) old.Dispose();
+                _receiverUpdateRowsPanel.RowStyles.Clear();
+                _receiverUpdateRowsPanel.RowCount = 0;
+                _lastReceiverUpdateListSignature = "__empty__";
             }
-            if (_receiverUpdateProgress is not null)
-            {
-                _receiverUpdateStatus.Text = _receiverUpdateProgress;
-            }
-            else if (info?.Updating == true)
-            {
-                _receiverUpdateStatus.Text = Text("接收端正在安装更新并重载会话…", "Receiver is installing an update and reloading its session…");
-            }
-            else if (staged is not null)
-            {
-                _receiverUpdateStatus.Text = Text(
-                    $"已暂存新版本 {staged.Version}，将在接收端下次重启时自动升级；也可点击立即安装。",
-                    $"Update {staged.Version} is staged and will install automatically on next reboot, or install now.");
-            }
-            else if (!supported)
-            {
-                _receiverUpdateStatus.Text = Text(
-                    "当前接收端版本尚未启用免 SSH 远程升级，请先在接收端执行一次 sudo apt install 升级至支持远程升级的新版。",
-                    "This receiver does not support remote upgrades yet. Install a newer .deb once with sudo apt install on the receiver.");
-            }
-            else if (recvUpdateAvail && _latestRelease?.ReceiverDebVersion is { } newDebVer)
-            {
-                _receiverUpdateStatus.Text = Text(
-                    $"检测到接收端新版 {newDebVer}。优先由接收端直连下载，若无法联网将自动由本机下载并上传。",
-                    $"Receiver update {newDebVer} is available. The receiver downloads directly when online, or falls back to Windows upload.");
-            }
-            else
-            {
-                var lastNote = info?.LastUpdate is { Status: "failed" } failed
-                    ? Text($"（上次升级失败：{TranslateUpdateError(failed.Error ?? "FAILED")}）", $" (Last update failed: {TranslateUpdateError(failed.Error ?? "FAILED")})")
-                    : "";
-                _receiverUpdateStatus.Text = Text(
-                    $"接收端当前版本 {curVer}。支持从 Release 推送或上传本地已签名 .deb。{lastNote}",
-                    $"Receiver version {curVer}. Supports Release push or signed local .deb upload.{lastNote}");
-            }
+            return;
         }
 
-        var canOperateReceiver = hasClient && supported && !_updateBusy && info?.Updating != true;
-        var hasReleaseDeb = _latestRelease?.ReceiverAsset is not null;
-        _stageReceiverBootBtn.Visible = hasReleaseDeb;
-        _stageReceiverBootBtn.Enabled = canOperateReceiver;
-        _upgradeReceiverNowBtn.Visible = hasReleaseDeb;
-        _upgradeReceiverNowBtn.Enabled = canOperateReceiver;
-        _uploadLocalDebBtn.Enabled = canOperateReceiver;
-        _applyStagedReceiverBtn.Visible = staged is not null;
-        _applyStagedReceiverBtn.Enabled = canOperateReceiver;
-        _cancelStagedReceiverBtn.Visible = staged is not null;
-        _cancelStagedReceiverBtn.Enabled = canOperateReceiver;
-        RefreshDesktopIntegrationUi();
+        _uploadLocalDebBtn.Visible = false;
+        _receiverVersionBadge.Text = receiverUpdateCount > 0
+            ? Text($"{receiverUpdateCount} 台可升级", $"{receiverUpdateCount} update{(receiverUpdateCount == 1 ? "" : "s")}")
+            : stagedCount > 0
+                ? Text($"{stagedCount} 台已暂存", $"{stagedCount} staged")
+                : Text($"已配对 {orderedReceivers.Length} 台", $"{orderedReceivers.Length} paired");
+        if (!SystemInformation.HighContrast)
+        {
+            var highlight = receiverUpdateCount > 0 || stagedCount > 0;
+            _receiverVersionBadge.FillColor = highlight ? ScreenBridgeTheme.LiveFill : ScreenBridgeTheme.NeutralFill;
+            _receiverVersionBadge.ForeColor = highlight ? ScreenBridgeTheme.LiveInk : ScreenBridgeTheme.SecondaryInk;
+        }
+        _receiverUpdateStatus.Text = Text(
+            "按每台接收端的系统平台分别显示当前版本与更新方式：Debian 支持免 SSH 远程升级，Windows / Android 支持端内等待页更新。",
+            "Per-receiver versions and tailored upgrade actions: Debian supports SSH-free remote OTA; Windows & Android update from their standby screen.");
+
+        var sig = new System.Text.StringBuilder(256);
+        sig.Append(UiLanguage.Current).Append('|').Append(_updateBusy ? '1' : '0').Append('|')
+            .Append(_latestRelease?.TagName).Append('|').Append(_latestRelease?.ReceiverDebVersion).Append('|')
+            .Append(_receiverUpdateTargetAddress).Append('|').Append(_receiverUpdateProgress);
+        foreach (var addr in orderedReceivers)
+        {
+            var info = _receiverInfo.GetValueOrDefault(addr);
+            sig.Append(';').Append(addr).Append('|')
+                .Append(_offlineReceivers.Contains(addr) ? 'O' : '1').Append('|')
+                .Append(_repairReasons.ContainsKey(addr) ? 'R' : '0').Append('|')
+                .Append(info?.Platform).Append('|').Append(info?.Version).Append('|')
+                .Append(info?.UpdateSupported).Append('|').Append(info?.Updating).Append('|')
+                .Append(info?.StagedUpdate?.Version).Append('|').Append(info?.LastUpdate?.Status).Append('|').Append(info?.LastUpdate?.Error);
+        }
+        var nextSig = sig.ToString();
+        if (string.Equals(nextSig, _lastReceiverUpdateListSignature, StringComparison.Ordinal))
+            return;
+        _lastReceiverUpdateListSignature = nextSig;
+
+        _receiverUpdateRowsPanel.SuspendLayout();
+        try
+        {
+            var oldControls = _receiverUpdateRowsPanel.Controls.Cast<Control>().ToArray();
+            _receiverUpdateRowsPanel.Controls.Clear();
+            foreach (var existing in oldControls) existing.Dispose();
+            _receiverUpdateRowsPanel.RowStyles.Clear();
+            _receiverUpdateRowsPanel.RowCount = orderedReceivers.Length;
+            _receiverRowBoldFont ??= new Font(_baseFont ?? Font, FontStyle.Bold);
+            var statusMaxW = Math.Max(ScaleWidth(180), _receiverUpdateCard.ClientSize.Width - _receiverUpdateCard.Padding.Horizontal - ScaleWidth(28));
+
+            for (var i = 0; i < orderedReceivers.Length; i++)
+            {
+                var address = orderedReceivers[i];
+                var client = _pairedReceivers[address];
+                var info = _receiverInfo.GetValueOrDefault(address);
+                var offline = _offlineReceivers.Contains(address);
+                var needsRepair = _repairReasons.ContainsKey(address);
+                var platformTag = PlatformTagFor(address);
+                var isDebian = info?.Platform is not ("windows" or "android");
+                var supported = isDebian && info?.UpdateSupported == true;
+                var staged = info?.StagedUpdate;
+                var newer = !offline && !needsRepair && HasNewerReceiverRelease(info);
+                var targetVer = TargetReleaseVersionForReceiver(info);
+                var isTargetProgress = string.Equals(_receiverUpdateTargetAddress, address, StringComparison.Ordinal) && _receiverUpdateProgress is not null;
+
+                var rowCard = new RoundedCard
+                {
+                    Name = $"ReceiverUpdateRow_{address}",
+                    Dock = DockStyle.Top,
+                    AutoSize = true,
+                    ColumnCount = 1,
+                    Padding = new Padding(12, 10, 12, 10),
+                    Margin = new Padding(0, 0, 0, i == orderedReceivers.Length - 1 ? 0 : 8),
+                    CornerRadius = 10,
+                    SurfaceColor = ScreenBridgeTheme.DetailFill,
+                    OutlineColor = newer || staged is not null ? ScreenBridgeTheme.HeaderBorder : ScreenBridgeTheme.Border
+                };
+                rowCard.ColumnStyles.Add(new(SizeType.Percent, 100));
+
+                var rowHeader = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 2, Margin = new Padding(0, 0, 0, 4) };
+                rowHeader.ColumnStyles.Add(new(SizeType.Percent, 100));
+                rowHeader.ColumnStyles.Add(new(SizeType.AutoSize));
+
+                var hostLabel = new Label
+                {
+                    AutoSize = true,
+                    Font = _receiverRowBoldFont,
+                    Text = $"{address}  ·  {platformTag}",
+                    Anchor = AnchorStyles.Left,
+                    Margin = new Padding(0, 2, 8, 0)
+                };
+
+                var curVer = string.IsNullOrWhiteSpace(info?.Version) ? Text("未知版本", "Unknown") : info!.Version!;
+                var badgeText = needsRepair ? Text("需重新配对", "Re-pair needed") :
+                    offline ? Text("离线", "Offline") :
+                    staged is not null ? $"{curVer} → {staged.Version}" :
+                    newer && targetVer is not null ? $"{curVer} → {targetVer}" :
+                    curVer;
+                var badge = new RoundedLabel
+                {
+                    AutoSize = true,
+                    TextAlign = ContentAlignment.MiddleCenter,
+                    Padding = new Padding(8, 3, 8, 3),
+                    Margin = Padding.Empty,
+                    Anchor = AnchorStyles.Right,
+                    Text = badgeText
+                };
+                if (!SystemInformation.HighContrast)
+                {
+                    hostLabel.ForeColor = ScreenBridgeTheme.Ink;
+                    badge.FillColor = needsRepair ? ScreenBridgeTheme.DangerSurface :
+                        (staged is not null || newer) ? ScreenBridgeTheme.LiveFill : ScreenBridgeTheme.NeutralFill;
+                    badge.ForeColor = needsRepair ? ScreenBridgeTheme.Warning :
+                        (staged is not null || newer) ? ScreenBridgeTheme.LiveInk : ScreenBridgeTheme.SecondaryInk;
+                }
+                rowHeader.Controls.Add(hostLabel, 0, 0);
+                rowHeader.Controls.Add(badge, 1, 0);
+                rowCard.Controls.Add(rowHeader, 0, 0);
+
+                string statusMsg;
+                if (isTargetProgress)
+                {
+                    statusMsg = _receiverUpdateProgress!;
+                }
+                else if (needsRepair)
+                {
+                    statusMsg = Text("此接收端需要重新配对后才能读取版本与执行更新。", "Re-pair this receiver to read its version and manage updates.");
+                }
+                else if (offline)
+                {
+                    statusMsg = Text("当前离线，设备上线后将自动读取版本并检查更新。", "Currently offline. Version and update status will refresh when it comes online.");
+                }
+                else if (info?.Updating == true)
+                {
+                    statusMsg = Text("接收端正在安装更新并重载会话…", "Receiver is installing an update and reloading its session…");
+                }
+                else if (staged is not null)
+                {
+                    statusMsg = Text(
+                        $"已暂存新版 {staged.Version}，下次重启自动升级，也可点击下方立即安装。",
+                        $"Version {staged.Version} is staged for next reboot, or install immediately.");
+                }
+                else if (!isDebian)
+                {
+                    var platformName = info?.Platform == "windows" ? "Windows" : "Android";
+                    statusMsg = newer && targetVer is not null
+                        ? Text($"检测到新版 {targetVer}。请在 {platformName} 接收端等待页查看更新提示，或前往 Release 下载新版覆盖安装。",
+                               $"New version {targetVer} is available. Update from the {platformName} standby screen or download from GitHub Releases.")
+                        : Text($"{platformName} 接收端当前版本 {curVer}" + (_latestRelease is not null ? "（已是最新）。" : "。"),
+                               $"{platformName} receiver {curVer}" + (_latestRelease is not null ? " (up to date)." : "."));
+                }
+                else if (!supported)
+                {
+                    statusMsg = Text(
+                        "当前 Debian 接收端版本尚未启用免 SSH 远程升级，请在该设备执行一次 sudo apt install 升级至新版。",
+                        "This Debian receiver does not support remote OTA yet. Install a newer .deb once with sudo apt install on the device.");
+                }
+                else if (newer && _latestRelease?.ReceiverDebVersion is { } newDebVer)
+                {
+                    statusMsg = Text(
+                        $"检测到新版 {newDebVer}（优先接收端直连下载，无外网时自动由本机下载并上传）。",
+                        $"Update {newDebVer} available (direct receiver download, or automatic Windows relay when offline).");
+                }
+                else
+                {
+                    var lastNote = info?.LastUpdate is { Status: "failed" } failed
+                        ? Text($"（上次升级失败：{TranslateUpdateError(failed.Error ?? "FAILED")}）", $" (Last update failed: {TranslateUpdateError(failed.Error ?? "FAILED")})")
+                        : "";
+                    statusMsg = Text(
+                        $"Debian 接收端 {curVer}" + (_latestRelease is not null ? "，已是最新。支持手动上传已签名 .deb。" : "。支持从 Release 推送或上传本地 .deb。") + lastNote,
+                        $"Debian receiver {curVer}" + (_latestRelease is not null ? " (up to date). Local signed .deb upload supported." : ". Supports Release push or signed local .deb upload.") + lastNote);
+                }
+
+                var rowStatus = new Label
+                {
+                    Tag = "ReceiverRowStatus",
+                    AutoSize = true,
+                    MaximumSize = new Size(statusMaxW, 0),
+                    Margin = new Padding(0, 0, 0, 6),
+                    Text = statusMsg
+                };
+                if (!SystemInformation.HighContrast) rowStatus.ForeColor = ScreenBridgeTheme.Muted;
+                rowCard.Controls.Add(rowStatus, 0, 1);
+
+                var rowActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = Padding.Empty };
+                RoundedButton MakeRowBtn(string text, Func<Task> handler, bool primary = false, bool enabled = true)
+                {
+                    var btn = new RoundedButton
+                    {
+                        AutoSize = true,
+                        Text = text,
+                        Margin = new Padding(0, 0, 6, 4),
+                        MinimumSize = new Size(0, 29),
+                        Selected = primary,
+                        Enabled = enabled && !_updateBusy
+                    };
+                    ScreenBridgeTheme.Apply(btn, _primaryAction);
+                    btn.Click += async (_, _) => await RunUpdateActionAsync(handler);
+                    return btn;
+                }
+
+                var targetClient = client;
+                if (!offline && !needsRepair)
+                {
+                    if (isDebian && supported)
+                    {
+                        var canOperate = !_updateBusy && info?.Updating != true;
+                        if (staged is not null)
+                        {
+                            rowActions.Controls.Add(MakeRowBtn(Text($"立即安装 {staged.Version}", $"Install {staged.Version}"), () => ApplyExistingStagedReceiverAsync(targetClient), primary: true, enabled: canOperate));
+                            rowActions.Controls.Add(MakeRowBtn(Text("取消暂存", "Cancel staged"), () => CancelStagedReceiverAsync(targetClient), enabled: canOperate));
+                        }
+                        else if (newer && _latestRelease?.ReceiverAsset is not null)
+                        {
+                            var ver = _latestRelease.ReceiverDebVersion ?? "";
+                            rowActions.Controls.Add(MakeRowBtn(Text($"立即升级 {ver}", $"Upgrade now ({ver})"), () => StageReceiverFromReleaseAsync(targetClient, applyNow: true), primary: true, enabled: canOperate));
+                            rowActions.Controls.Add(MakeRowBtn(Text("下次重启升级", "Stage for reboot"), () => StageReceiverFromReleaseAsync(targetClient, applyNow: false), enabled: canOperate));
+                        }
+                        rowActions.Controls.Add(MakeRowBtn(Text("本地 .deb…", "Local .deb…"), () => UploadLocalDebAsync(targetClient), enabled: canOperate));
+                    }
+                    else if (!isDebian && newer && _latestRelease is { HtmlUrl: { Length: > 0 } })
+                    {
+                        rowActions.Controls.Add(MakeRowBtn(Text($"打开 {targetVer} 下载页", $"Open {targetVer} release"), () => { OpenLatestReleasePage(); return Task.CompletedTask; }, primary: true));
+                    }
+                }
+
+                if (rowActions.Controls.Count > 0)
+                    rowCard.Controls.Add(rowActions, 0, 2);
+
+                _receiverUpdateRowsPanel.RowStyles.Add(new(SizeType.AutoSize));
+                _receiverUpdateRowsPanel.Controls.Add(rowCard, 0, i);
+            }
+        }
+        finally
+        {
+            _receiverUpdateRowsPanel.ResumeLayout(true);
+        }
     }
 
     async Task DownloadClientUpdateAsync()
@@ -732,11 +1025,11 @@ sealed partial class MainWindow
         return Task.CompletedTask;
     }
 
-    async Task StageReceiverFromReleaseAsync(bool applyNow)
+    async Task StageReceiverFromReleaseAsync(BoxClient client, bool applyNow)
     {
-        var client = _client;
-        if (client is null || _latestRelease is not { ReceiverAsset: { } asset } rel) return;
+        if (_latestRelease is not { ReceiverAsset: { } asset } rel) return;
         var address = client.Address.ToString();
+        _receiverUpdateTargetAddress = address;
         if (applyNow)
         {
             var confirm = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
@@ -802,11 +1095,10 @@ sealed partial class MainWindow
         await ApplyReceiverUpdateAndRestoreAsync(client);
     }
 
-    async Task UploadLocalDebAsync()
+    async Task UploadLocalDebAsync(BoxClient client)
     {
-        var client = _client;
-        if (client is null) return;
         var address = client.Address.ToString();
+        _receiverUpdateTargetAddress = address;
         using var open = new OpenFileDialog
         {
             Title = Text("选择已签名的接收端 .deb 安装包", "Select a signed receiver .deb package"),
@@ -845,28 +1137,26 @@ sealed partial class MainWindow
             _settingsStatus.Text = Text($"已暂存 {debVer}，接收端下次重启将自动升级。", $"Staged {debVer} for next reboot.");
     }
 
-    async Task ApplyExistingStagedReceiverAsync()
+    async Task ApplyExistingStagedReceiverAsync(BoxClient client)
     {
-        var client = _client;
-        if (client is null) return;
+        _receiverUpdateTargetAddress = client.Address.ToString();
         var confirm = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
-            Text("立即安装已暂存的接收端更新包？接收端会话将短暂重启约 5 秒；当前投屏将在升级后自动恢复。",
-                 "Install the staged receiver update now? The receiver session will reload (~5s); active displays will reconnect automatically."),
+            Text($"立即安装已暂存的接收端（{client.Address}）更新包？接收端会话将短暂重启约 5 秒；当前投屏将在升级后自动恢复。",
+                 $"Install the staged update on {client.Address} now? The receiver session will reload (~5s); active displays will reconnect automatically."),
             Text("立即安装接收端更新", "Install staged receiver update"),
             MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
         if (confirm != DialogResult.OK) return;
         await ApplyReceiverUpdateAndRestoreAsync(client);
     }
 
-    async Task CancelStagedReceiverAsync()
+    async Task CancelStagedReceiverAsync(BoxClient client)
     {
-        var client = _client;
-        if (client is null) return;
+        _receiverUpdateTargetAddress = client.Address.ToString();
         await client.CancelStagedReceiverUpdate();
         _receiverInfo[client.Address.ToString()] = await client.Info();
         if (!IsDisposed)
         {
-            _settingsStatus.Text = Text("已取消接收端待重启更新。", "Canceled the staged receiver update.");
+            _settingsStatus.Text = Text($"已取消 {client.Address} 的待重启更新。", $"Canceled the staged update on {client.Address}.");
             RefreshUpdateUi();
         }
     }
@@ -874,7 +1164,8 @@ sealed partial class MainWindow
     async Task ApplyReceiverUpdateAndRestoreAsync(BoxClient client)
     {
         var address = client.Address.ToString();
-        var wasExtending = _desiredConnection || (_outputControllers.TryGetValue(address, out var ctrl) && ctrl.Requested);
+        _receiverUpdateTargetAddress = address;
+        var wasExtending = (_client == client && _desiredConnection) || (_outputControllers.TryGetValue(address, out var ctrl) && ctrl.Requested);
 
         _receiverUpdateProgress = Text("正在触发接收端升级…", "Triggering receiver upgrade…");
         RefreshUpdateUi();
@@ -883,7 +1174,7 @@ sealed partial class MainWindow
         // Pause local Windows virtual displays cleanly without wiping the saved display selection.
         if (wasExtending)
         {
-            PauseLocalCaptureWithoutClearingSelection(address, client);
+            await PauseLocalCaptureWithoutClearingSelectionAsync(address, client);
         }
         else
         {
@@ -933,32 +1224,42 @@ sealed partial class MainWindow
                 $"Receiver upgrade failed: {TranslateUpdateError(latestInfo.LastUpdate.Error ?? "FAILED")}"));
         }
 
-        await RefreshBox();
-        if (wasExtending && _client == client)
+        await RefreshSingleReceiverAsync(address, CancellationToken.None);
+        var restored = false;
+        if (wasExtending && _pairedReceivers.ContainsKey(address))
         {
             _receiverUpdateProgress = Text($"接收端已升级至 {latestInfo.Version ?? apply.Version}，正在按原配置恢复投屏…",
                 $"Receiver upgraded to {latestInfo.Version ?? apply.Version}. Restoring previous display streams…");
             RefreshUpdateUi();
+            var previousClient = _client;
+            if (_client != client) SelectReceiver(address);
             await Act(DashboardConnect, userAction: true);
+            restored = (_outputControllers.TryGetValue(address, out var postCtrl) && postCtrl.Requested) ||
+                (_client == client && _desiredConnection);
+            if (previousClient is not null && previousClient != client && _pairedReceivers.ContainsKey(previousClient.Address.ToString()))
+                SelectReceiver(previousClient.Address.ToString());
         }
 
         var finalVer = latestInfo.Version ?? apply.Version;
-        _settingsStatus.Text = wasExtending
-            ? Text($"接收端已升级至 {finalVer} 并恢复原投屏连接。", $"Receiver upgraded to {finalVer} and restored displays.")
-            : Text($"接收端已成功升级至 {finalVer}。", $"Receiver upgraded to {finalVer}.");
+        _settingsStatus.Text = restored
+            ? Text($"接收端 {address} 已升级至 {finalVer} 并恢复原投屏连接。", $"Receiver {address} upgraded to {finalVer} and restored displays.")
+            : Text($"接收端 {address} 已成功升级至 {finalVer}。", $"Receiver {address} upgraded to {finalVer}.");
         SetStatus(() => _settingsStatus.Text);
         RefreshUpdateUi();
     }
 
-    void PauseLocalCaptureWithoutClearingSelection(string address, BoxClient client)
+    async Task PauseLocalCaptureWithoutClearingSelectionAsync(string address, BoxClient client)
     {
-        _desiredConnection = false;
+        if (_client == client) _desiredConnection = false;
         if (_outputControllers.TryGetValue(address, out var controller) && controller.Requested)
         {
-            controller.Stop();
+            await controller.StopAsync();
         }
         client.ClearLocalLease();
-        _capture.Stop();
-        ReleaseLegacyDisplay();
+        if (_client == client)
+        {
+            await _capture.StopAsync();
+            ReleaseLegacyDisplay();
+        }
     }
 }

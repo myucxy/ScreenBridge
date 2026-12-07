@@ -52,15 +52,20 @@ trap handle_reload USR1
 while true; do
     reload=0
     agent=
-    if [ -x /usr/bin/wyse-receiver-agent ]; then
-        WYSE_MANAGE_DPMS=1 /usr/bin/wyse-receiver-agent &
+    if [ -x /usr/bin/screenbridge-receiver-agent ]; then
+        SCREENBRIDGE_MANAGE_DPMS=1 WYSE_MANAGE_DPMS=1 /usr/bin/screenbridge-receiver-agent &
+        agent=$!
+    elif [ -x /usr/bin/wyse-receiver-agent ]; then
+        SCREENBRIDGE_MANAGE_DPMS=1 WYSE_MANAGE_DPMS=1 /usr/bin/wyse-receiver-agent &
         agent=$!
     fi
+    receiver_bin=/usr/bin/screenbridge-receiver
+    [ -x "$receiver_bin" ] || receiver_bin=/usr/bin/wyse-receiver
     if [ -n "$agent" ]; then
-        /usr/bin/wyse-receiver panel --fullscreen --controller &
+        "$receiver_bin" panel --fullscreen --controller &
         panel=$!
     else
-        /usr/bin/wyse-receiver panel --fullscreen &
+        "$receiver_bin" panel --fullscreen &
         panel=$!
     fi
     # Wait for panel; if interrupted by SIGUSR1 (reload=1), loop and relaunch new binaries in place.

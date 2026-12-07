@@ -539,6 +539,7 @@ sealed partial class MainWindow
             _advanced.Visible=tab==1;
             updatesPage.Visible=tab==2;
             if(tab==1)_advanced.PerformLayout();
+            if(tab==2)OnUpdatesTabOpened();
             UpdateSettingsChoice(generalTab,tab==0);
             UpdateSettingsChoice(deviceTab,tab==1);
             UpdateSettingsChoice(updateTab,tab==2);
@@ -650,8 +651,9 @@ sealed partial class MainWindow
     {
         if(_settingsWindow.Visible)return;
         _settingsStatus.Text="";
+        HydrateCachedRelease();
         UpdateSettingsReceiver(_client?.Address.ToString());
-        RefreshUpdateUi();
+        RefreshUpdateUi(reloadPending:true);
         try { _settingsWindow.ShowDialog(this); }
         finally { if(!IsDisposed&&Controls.Find("OpenSettings",true).FirstOrDefault() is {CanFocus:true} entry)entry.Focus(); }
     }
@@ -925,8 +927,46 @@ sealed partial class MainWindow
         }
     }
 
+    string? _lastReceiverPickerSignature;
+
     void UpdateReceiverPicker()
     {
+        var orderedAddresses = _pairedReceivers.Keys.Order(StringComparer.Ordinal).ToArray();
+        var entries = new (string Address, string Text, string AccessibleName, bool Selected)[orderedAddresses.Length];
+        var sig = new System.Text.StringBuilder(256);
+        sig.Append((int)_activeView).Append('|').Append(_receiverFilter).Append('|').Append(_userBusy ? '1' : '0').Append('|').Append(UiLanguage.Current);
+        for (var i = 0; i < orderedAddresses.Length; i++)
+        {
+            var address = orderedAddresses[i];
+            var selected = _activeView == DashboardView.Receiver && _receiverFilter == address;
+            var ctrl = _outputControllers[address];
+            var active = ctrl.Requested || (_desiredConnection && _client?.Address.ToString() == address);
+            var platform = PlatformTagFor(address);
+            var inv = _inventories.GetValueOrDefault(address);
+            var dispCount = inv?.Displays?.Count(d => d.Modes is { Length: > 0 }) ?? 0;
+            var runningCount = ctrl.ActiveOutputs().Count;
+            var status = _repairReasons.ContainsKey(address) ? UiLanguage.Text("需重新配对", "Re-pair needed") :
+                _offlineReceivers.Contains(address) ? UiLanguage.Text("离线", "Offline") :
+                inv?.Usage == "busy" ? UiLanguage.Text("使用中", "In use") :
+                active ? (dispCount > 0 ? UiLanguage.Text($"扩展中 {Math.Max(1, runningCount)}/{dispCount}", $"Extending {Math.Max(1, runningCount)}/{dispCount}") : UiLanguage.Text("扩展桌面", "Extending")) :
+                inv is not null ? (dispCount > 0 ? UiLanguage.Text($"在线 {dispCount}/{dispCount}", $"Online {dispCount}/{dispCount}") : UiLanguage.Text("在线", "Online")) :
+                UiLanguage.Text("已配对", "Paired");
+            var label = $"{address}\n{platform} · {status}";
+            entries[i] = (address, label, $"{address}, {platform}, {status}", selected);
+            sig.Append(';').Append(address).Append('=').Append(label).Append(':').Append(selected ? '1' : '0');
+        }
+        if(_openAllDisplaysButton is not null)_openAllDisplaysButton.Selected=_activeView==DashboardView.Receiver&&_receiverFilter is null;
+        if(_openDisplayLayoutButton is not null)_openDisplayLayoutButton.Selected=_activeView==DashboardView.DisplayLayout;
+
+        var nextSig = sig.ToString();
+        if (string.Equals(nextSig, _lastReceiverPickerSignature, StringComparison.Ordinal) &&
+            _receiverButtons.Count == orderedAddresses.Length)
+        {
+            return;
+        }
+        _lastReceiverPickerSignature = nextSig;
+
+        var structureChanged = false;
         _receiverNavigation.SuspendLayout();
         try
         {
@@ -934,9 +974,11 @@ sealed partial class MainWindow
             {
                 _receiverButtons[address].Dispose();
                 _receiverButtons.Remove(address);
+                structureChanged = true;
             }
-            foreach(var address in _pairedReceivers.Keys.Order(StringComparer.Ordinal))
+            foreach(var entry in entries)
             {
+                var address = entry.Address;
                 if(!_receiverButtons.TryGetValue(address,out var button))
                 {
                     var initWidth=_receiverNavigation.ClientSize.Width>0?_receiverNavigation.ClientSize.Width:ScaleWidth(182);
@@ -986,30 +1028,19 @@ sealed partial class MainWindow
                     button.Disposed+=(_,_)=>menu.Dispose();
                     _receiverNavigation.Controls.Add(button);
                     _receiverButtons.Add(address,button);
+                    structureChanged = true;
                 }
-                var selected=_activeView==DashboardView.Receiver&&_receiverFilter==address;
-                var ctrl=_outputControllers[address];
-                var active=ctrl.Requested||(_desiredConnection&&_client?.Address.ToString()==address);
-                var platform=PlatformTagFor(address);
-                var inv=_inventories.GetValueOrDefault(address);
-                var dispCount=inv?.Displays?.Count(d=>d.Modes is {Length:>0})??0;
-                var runningCount=ctrl.ActiveOutputs().Count;
-                var status=_repairReasons.ContainsKey(address)?UiLanguage.Text("需重新配对","Re-pair needed"):
-                    _offlineReceivers.Contains(address)?UiLanguage.Text("离线","Offline"):
-                    inv?.Usage=="busy"?UiLanguage.Text("使用中","In use"):
-                    active?(dispCount>0?UiLanguage.Text($"扩展中 {Math.Max(1,runningCount)}/{dispCount}",$"Extending {Math.Max(1,runningCount)}/{dispCount}"):UiLanguage.Text("扩展桌面","Extending")):
-                    inv is not null?(dispCount>0?UiLanguage.Text($"在线 {dispCount}/{dispCount}",$"Online {dispCount}/{dispCount}"):UiLanguage.Text("在线","Online")):
-                    UiLanguage.Text("已配对","Paired");
-                button.Text=$"{address}\n{platform} · {status}";
-                button.AccessibleName=$"{address}, {platform}, {status}";
-                button.Enabled=!_userBusy;
-                button.Selected=selected;
+                if (button.Text != entry.Text) button.Text = entry.Text;
+                if (button.AccessibleName != entry.AccessibleName) button.AccessibleName = entry.AccessibleName;
+                var enabled = !_userBusy;
+                if (button.Enabled != enabled) button.Enabled = enabled;
+                if (button.Selected != entry.Selected) button.Selected = entry.Selected;
             }
         }
-        finally { _receiverNavigation.ResumeLayout(); }
+        finally { _receiverNavigation.ResumeLayout(structureChanged); }
         if(_openAllDisplaysButton is not null)_openAllDisplaysButton.Selected=_activeView==DashboardView.Receiver&&_receiverFilter is null;
         if(_openDisplayLayoutButton is not null)_openDisplayLayoutButton.Selected=_activeView==DashboardView.DisplayLayout;
-        SizeReceiverButtons();
+        if (structureChanged) SizeReceiverButtons();
     }
 
     async Task OpenReceiver(string address,bool toggleFilter=true)

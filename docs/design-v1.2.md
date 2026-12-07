@@ -861,3 +861,24 @@ Windows 首次需按手机和权限类别授权。Windows 主动在现有固定�
   - Android 与 Win64 触控均实现 120 Hz（8 ms）MOVE 合批且在边界事件前刷新预变更快照，Win64 待机窗口 `pointerTimer` 改为按播放/触控状态启停。
 - **Debian 双包名平滑升级桥接**：`updatesign`、`screenbridge-apply-update`、`receiver/update.go` 与 Windows `UpdateService` 同步白名单兼容旧包名 `wyse-3040-receiver_*_amd64.deb` 与新包名 `screenbridge-receiver_*_amd64.deb`，为下一阶段正式推出 Debian 通用接收端包名铺好零 SSH 在线升级通道。
 - **联审留档**：与 Codex 高级模型完成方案对抗复核与分支代码审查，结论及逐项修复记录留存于 `work/agy-review/20261207-perf-optimization-unified-consensus.md` 与 `work/agy-review/20261207-perf-branch-codex-code-review.md`。
+
+### 20.17 Debian 通用化自动探测、包名切换、Linux 触控与控制端交互性能重构（`v0.3.0`）
+
+- **控制端 UI 零卡顿重构**：
+  - 彻底移除 WinForms 主线程上的同步命名管道阻塞：`CaptureService.TryCheckRunningAsync` 区分确认停止与瞬态管道超时，`ManagedCapture.Running` 改为带代际号的非阻塞缓存并后台去重刷新，断开/切换走全异步 `StopAsync()`（保持 `reservations.Release()` 在 UI 线程安全执行，避免跨并发断开竞态）。
+  - `WindowsDisplay.FindVirtualDisplays` / `FindPhysicalDisplays` 增加带独立失效代际号的快照缓存（由 `WM_DISPLAYCHANGE` / `WM_DEVICECHANGE` 与全部显示变更原语即时失效）；触控注入授权（`MultiDisplay.TouchOutput`）与显示变更读回强制使用非缓存新鲜枚举并显式拒绝与物理主屏重叠。
+  - `ReceiverPreferenceStore`、`StreamingPerformanceStore` 与 `DesktopIntegration` 快捷方式状态引入写失效/代际校验缓存；`DisplayGrid` 开启双缓冲，`UpdateOutputList` 与侧边栏 `UpdateReceiverPicker` 引入指纹 Diff 与单元格级差量写入，消除 2 秒轮询导致的布局重排风暴。
+- **显示布局画布缩放、平移与防弹回优化**：
+  - `DisplayLayoutCanvas` 四周预留宽裕拖拽留白；支持鼠标滚轮以指针为锚点缩放（`40%–250%`）、空白区域/中键自由平移、双击空白复位与右下角浮动缩放条（`− / % / + / 适配`）。
+  - 拖动屏幕靠近画布边缘时仅由指针贴边触发平滑自动平移与以指针为锚点的温和退焦，并实时绘制松手吸附落点虚线框（Ghost Preview）；后台常规轮询在拖拽期间自动跳过且对相同拓扑保留用户缩放与平移视口。
+- **软件更新页即开即下与逐设备更新方案**：
+  - `UpdateService.ReadCachedLatestRelease` 在启动与打开设置页时同步水合已校验的本地 Release 缓存（校验白名单域名、文件名与官方 Release 页面路径），打开更新页即刻显示带版本号的「下载新版 vX.Y.Z」按钮；单调检查代际号避免启动延迟检查覆盖更新后的渠道切换或手动检查结果。
+  - 接收端更新区重构为**全部已配对接收端逐台卡片**，按实际平台与 Release 资产分别呈现状态与操作：Debian（`update_supported`）支持行内免 SSH 立即升级 / 下次重启升级 / 本地签名 `.deb` 上传并按被升级设备地址独立恢复原投屏；Win64 / Android 依据实际发布资产与正式版通道提示并支持一键跳转官方 Release 页面。
+- **Debian 通用硬件自动探测、包名更名与全项目去 Wyse 化**：
+  - 新增 `receiver/hw_probe.go`：自动探测 PCI GPU 厂商、`vainfo` 多 render 节点硬解驱动（`iHD` / `radeonsi` / `i965` / 软件回退）与 H.264/HEVC/AV1 解码能力，通过 `/v1/info` 上报控制端；Dell Wyse 3040（Intel CherryView）继续作为 Debian 主要测试与适配参考机型自动锁定 `i965 + H.264 + 32 Mbps`；现代 Debian GPU 支持 HEVC 自适应协商与单次 H.264 自动回退。
+  - 官方 Debian 软件包正式更名为 `screenbridge-receiver_<ver>_amd64.deb`（声明 `Replaces/Breaks/Provides: wyse-3040-receiver`），将 `i965-va-driver-shaders`、`xserver-xorg-video-intel`、`xinput` 等放宽为 `Recommends`，并由 `postinst` 仅在检测到 CherryView/Wyse 3040 时写入传统 Intel DDX Xorg 配置（`postrm purge` 仅清理未修改的默认模板），保护非 Intel Debian 主机；同时保留 `wyse-receiver*` 符号链接、`wyse-receiver` 配置目录内容探测兼容与 `ScreenBridge <id>` / `Wyse <id>` 双证书名匹配。
+  - `screenbridge-apply-update` 重载扫描同步识别 `/usr/bin/screenbridge-receiver-session` 与 `/usr/bin/wyse-receiver-session`；UI 平台标签由 `Wyse` 统一改为 `Debian`。
+- **Linux 直触屏自动适配与持久 TLS 触控流**：
+  - 新增 `receiver/touch_linux.go` 与 `touch_linux_logic.go`：基于 `INPUT_PROP_DIRECT` 与 `ABS_MT_*` 精确识别单台无歧义直触式触摸屏（严格排除触控板/键盘/鼠标），通过最小权限 udev 规则 `65-screenbridge-touch.rules` 仅授权 `ID_INPUT_TOUCHSCREEN=1` 节点，采用非阻塞 `SyscallConn.Control` 读取轴范围并支持 `SYN_DROPPED` 取消手势、按 `trackingID` 分配独立触点 ID 与 120 Hz MOVE 合并；无触屏设备零后台开销。
+  - 新增能力协商的持久 TLS NDJSON 触控流 `POST /v3/touch/stream`（`/v1/info` 广告 `touch_stream`），复用固定公钥 TLS 与独占租约鉴权，服务端逐帧设置 2 秒写超时、客户端限制单行 64 KiB 上限，旧版接收端自动无缝回退 `POST /v3/touch/poll`。
+- **独立审查留档**：Codex 高级模型独立代码审查及全部 7 项 High + 14 项 Medium 问题修复核对记录留存于 `work/agy-review/20261207-v0.3.0-codex-code-review.md`。

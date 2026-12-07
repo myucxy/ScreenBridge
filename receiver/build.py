@@ -11,18 +11,28 @@ import tarfile
 ROOT = Path(__file__).resolve().parent
 EPOCH = 1796428800
 FILES = {
-    "etc/X11/xorg.conf.d/90-wyse3040-intel.conf": ("intel-xorg.conf", 0o644),
+    "usr/share/screenbridge/90-wyse3040-intel.conf": ("intel-xorg.conf", 0o644),
     "etc/sudoers.d/screenbridge-updater": ("packaging/screenbridge-updater.sudoers", 0o440),
     "lib/systemd/system/screenbridge-updater.service": ("packaging/screenbridge-updater.service", 0o644),
     "lib/systemd/system/screenbridge-apply-now.service": ("packaging/screenbridge-apply-now.service", 0o644),
-    "usr/bin/wyse-receiver": ("receiver.py", 0o755),
-    "usr/bin/wyse-receiver-session": ("session.sh", 0o755),
-    "usr/share/applications/wyse-3040-receiver.desktop": ("desktop.entry", 0o644),
-    "usr/share/xsessions/wyse-3040-receiver.desktop": ("session.entry", 0o644),
-    "usr/share/doc/wyse-3040-receiver/README.md": ("README.md", 0o644),
-    "usr/share/doc/wyse-3040-receiver/copyright": ("copyright", 0o644),
+    "lib/udev/rules.d/65-screenbridge-touch.rules": ("packaging/65-screenbridge-touch.rules", 0o644),
+    "usr/bin/screenbridge-receiver": ("receiver.py", 0o755),
+    "usr/bin/screenbridge-receiver-session": ("session.sh", 0o755),
+    "usr/share/applications/screenbridge-receiver.desktop": ("desktop.entry", 0o644),
+    "usr/share/xsessions/screenbridge-receiver.desktop": ("session.entry", 0o644),
+    "usr/share/doc/screenbridge-receiver/README.md": ("README.md", 0o644),
+    "usr/share/doc/screenbridge-receiver/copyright": ("copyright", 0o644),
     "usr/share/screenbridge/release-signing.pub": ("release-signing.pub", 0o644),
-    "usr/bin/wyse-receiver-agent": ("wyse-receiver-agent", 0o755),
+    "usr/bin/screenbridge-receiver-agent": ("screenbridge-receiver-agent", 0o755),
+}
+
+# Preserve legacy command and xsession names as symlinks so existing Wyse 3040
+# autologin/xsession setups upgrade seamlessly without manual reconfiguration.
+SYMLINKS = {
+    "usr/bin/wyse-receiver": "screenbridge-receiver",
+    "usr/bin/wyse-receiver-session": "screenbridge-receiver-session",
+    "usr/bin/wyse-receiver-agent": "screenbridge-receiver-agent",
+    "usr/share/xsessions/wyse-3040-receiver.desktop": "screenbridge-receiver.desktop",
 }
 
 
@@ -30,12 +40,13 @@ def text_file(name):
     return (ROOT / name).read_text(encoding="utf-8").replace("\r\n", "\n").encode("utf-8")
 
 
-def compressed_tar(entries):
+def compressed_tar(entries, symlinks=None):
+    symlinks = symlinks or {}
     output = io.BytesIO()
     with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as zipped:
         with tarfile.open(fileobj=zipped, mode="w", format=tarfile.USTAR_FORMAT) as archive:
             directories = {"."}
-            for name in entries:
+            for name in list(entries) + list(symlinks):
                 directories.update(map(str, Path(name).parents))
             for path in sorted(directories):
                 name = path.replace("\\", "/")
@@ -52,6 +63,14 @@ def compressed_tar(entries):
                 entry.mtime = EPOCH
                 entry.uname = entry.gname = "root"
                 archive.addfile(entry, io.BytesIO(content))
+            for name, target in sorted(symlinks.items()):
+                link = tarfile.TarInfo(f"./{name}")
+                link.type = tarfile.SYMTYPE
+                link.linkname = target
+                link.mode = 0o777
+                link.mtime = EPOCH
+                link.uname = link.gname = "root"
+                archive.addfile(link)
     return output.getvalue()
 
 
@@ -60,8 +79,8 @@ def ar_member(name, data):
     return header + data + (b"\n" if len(data) % 2 else b"")
 
 
-def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent", apply_update=None):
-    payload = {target: (agent.read_bytes() if source == "wyse-receiver-agent" else text_file(source), mode)
+def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-agent", apply_update=None):
+    payload = {target: (agent.read_bytes() if source == "screenbridge-receiver-agent" else text_file(source), mode)
                for target, (source, mode) in FILES.items()}
     if apply_update and Path(apply_update).is_file():
         payload["usr/lib/screenbridge/apply-update"] = (Path(apply_update).read_bytes(), 0o755)
@@ -69,8 +88,8 @@ def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent", a
     if output_player:
         payload["usr/lib/screenbridge/moonlight-output"] = (output_player.read_bytes(), 0o755)
         patch = ROOT.parent / "moonlight-patch" / "0001-x11-pin-stream-window-to-output.patch"
-        payload["usr/share/doc/wyse-3040-receiver/moonlight-output.patch"] = (patch.read_bytes(), 0o644)
-        copyright_path = "usr/share/doc/wyse-3040-receiver/copyright"
+        payload["usr/share/doc/screenbridge-receiver/moonlight-output.patch"] = (patch.read_bytes(), 0o644)
+        copyright_path = "usr/share/doc/screenbridge-receiver/copyright"
         own_license = payload[copyright_path][0].split(b"\nComment:", 1)[0]
         payload[copyright_path] = (own_license + b"\n\nFiles: usr/lib/screenbridge/moonlight-output\n"
             b"Copyright: Moonlight Game Streaming Project contributors\nLicense: GPL-3+\n"
@@ -84,13 +103,13 @@ def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent", a
             b"qt6-qpa-plugins, qml6-module-qtqml-workerscript, qml6-module-qtquick, qml6-module-qtquick-controls, "
             b"qml6-module-qtquick-layouts, qml6-module-qtquick-templates, qml6-module-qtquick-window"
         )
-        control = control.replace(b"\nDescription:", b", " + render_runtime + b"\nDescription:")
+        control = control.replace(b"\nRecommends:", b", " + render_runtime + b"\nRecommends:")
         control += b" The separately compiled output player supports independent Xorg stream windows.\n"
     size = sum((len(content) + 1023) // 1024 for content, _ in payload.values())
     control = control.replace(b"Description:", f"Installed-Size: {size}\nDescription:".encode())
     hashes = "".join(f"{hashlib.md5(content, usedforsecurity=False).hexdigest()}  {name}\n"
                      for name, (content, _) in sorted(payload.items())).encode("ascii")
-    conffiles = b"/etc/X11/xorg.conf.d/90-wyse3040-intel.conf\n/etc/sudoers.d/screenbridge-updater\n"
+    conffiles = b"/etc/sudoers.d/screenbridge-updater\n"
     control_entries = {
         "control": (control, 0o644),
         "md5sums": (hashes, 0o644),
@@ -101,7 +120,7 @@ def build(destination, output_player=None, agent=ROOT / "wyse-receiver-agent", a
     }
     binary = b"!<arch>\n" + ar_member("debian-binary", b"2.0\n")
     binary += ar_member("control.tar.gz", compressed_tar(control_entries))
-    binary += ar_member("data.tar.gz", compressed_tar(payload))
+    binary += ar_member("data.tar.gz", compressed_tar(payload, SYMLINKS))
     destination.write_bytes(binary)
 
 
@@ -109,7 +128,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("output_player", type=Path, nargs="?")
-    parser.add_argument("--agent", type=Path, default=ROOT / "wyse-receiver-agent")
+    parser.add_argument("--agent", type=Path, default=ROOT / "screenbridge-receiver-agent")
     parser.add_argument("--apply-update", type=Path, default=None)
     options = parser.parse_args()
     build(options.destination, options.output_player, options.agent, options.apply_update)

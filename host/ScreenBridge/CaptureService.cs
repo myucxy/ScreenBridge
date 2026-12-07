@@ -238,15 +238,22 @@ static partial class CaptureService
         return resp is { Ok: true };
     }
 
-    internal static bool TryIsRunning(int videoPort)
+    internal static async Task<bool?> TryCheckRunningAsync(int videoPort, CancellationToken cancellation = default)
     {
         try
         {
-            var resp = SendAsync(new PipeRequest("status", videoPort), timeoutMs: 600, CancellationToken.None).GetAwaiter().GetResult();
-            return resp is { Ok: true, Running: true };
+            var resp = await SendAsync(new PipeRequest("status", videoPort), timeoutMs: 600, cancellation).ConfigureAwait(false);
+            if (resp is null || !resp.Ok) return null;
+            return resp.Running;
         }
-        catch { return false; }
+        catch { return null; }
     }
+
+    internal static async Task<bool> TryIsRunningAsync(int videoPort, CancellationToken cancellation = default) =>
+        await TryCheckRunningAsync(videoPort, cancellation).ConfigureAwait(false) == true;
+
+    internal static bool TryIsRunning(int videoPort) =>
+        TryIsRunningAsync(videoPort, CancellationToken.None).GetAwaiter().GetResult();
 
     static async Task<PipeResponse?> SendAsync(PipeRequest request, int timeoutMs, CancellationToken cancellation)
     {
@@ -481,7 +488,8 @@ static partial class CaptureService
         if (!Directory.Exists(SlotsDirectory) || HasReparsePoint(SlotsDirectory))
             return new PipeResponse(true);
 
-        var targetName = $"Wyse {deviceId}";
+        var targetName = $"ScreenBridge {deviceId}";
+        var legacyTargetName = $"Wyse {deviceId}";
         foreach (var slotDir in Directory.EnumerateDirectories(SlotsDirectory))
         {
             if (HasReparsePoint(slotDir)) continue;
@@ -495,7 +503,7 @@ static partial class CaptureService
                 var removed = false;
                 for (var i = certs.Count - 1; i >= 0; i--)
                 {
-                    if (certs[i]?["name"] is JsonValue val && val.TryGetValue<string>(out var name) && name == targetName)
+                    if (certs[i]?["name"] is JsonValue val && val.TryGetValue<string>(out var name) && (name == targetName || name == legacyTargetName))
                     {
                         certs.RemoveAt(i);
                         removed = true;

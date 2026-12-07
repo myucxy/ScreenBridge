@@ -98,15 +98,15 @@ jobs:
           mkdir -p ../dist/receiver
           DEB_VERSION="$(awk -F': ' '/^Version:/ {print $2; exit}' control)"
           GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
-            go build -buildvcs=false -trimpath -ldflags="-s -w -X main.agentVersion=${DEB_VERSION}" -o ../dist/receiver/wyse-receiver-agent .
+            go build -buildvcs=false -trimpath -ldflags="-s -w -X main.agentVersion=${DEB_VERSION}" -o ../dist/receiver/screenbridge-receiver-agent .
           GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=0 \
             go build -buildvcs=false -trimpath -ldflags="-s -w" -o ../dist/receiver/apply-update ./cmd/screenbridge-apply-update
           sudo visudo -cf packaging/screenbridge-updater.sudoers
-          DEB_PATH="../dist/receiver/wyse-3040-receiver_${DEB_VERSION}_amd64.deb"
+          DEB_PATH="../dist/receiver/screenbridge-receiver_${DEB_VERSION}_amd64.deb"
           if [[ -f ../assets/receiver/moonlight-output-final ]]; then
-            python3 build.py "${DEB_PATH}" ../assets/receiver/moonlight-output-final --agent ../dist/receiver/wyse-receiver-agent --apply-update ../dist/receiver/apply-update
+            python3 build.py "${DEB_PATH}" ../assets/receiver/moonlight-output-final --agent ../dist/receiver/screenbridge-receiver-agent --apply-update ../dist/receiver/apply-update
           else
-            python3 build.py "${DEB_PATH}" --agent ../dist/receiver/wyse-receiver-agent --apply-update ../dist/receiver/apply-update
+            python3 build.py "${DEB_PATH}" --agent ../dist/receiver/screenbridge-receiver-agent --apply-update ../dist/receiver/apply-update
           fi
           dpkg-deb --info "${DEB_PATH}"
           # GitHub normalizes tildes in asset names. Hash the name users will download.
@@ -289,7 +289,7 @@ jobs:
           (
             cd dist
             shopt -s nullglob
-            debs=(wyse-3040-receiver_*_amd64.deb)
+            debs=(screenbridge-receiver_*_amd64.deb)
             exes=(*.exe)
             apks=(*.apk)
             [[ "${#debs[@]}" == 1 && "${#exes[@]}" == 3 && "${#apks[@]}" == 1 ]]
@@ -334,10 +334,10 @@ jobs:
           set -euo pipefail
           [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$ && "$TAG" == "v$VERSION" ]]
           shopt -s nullglob
-          debs=(dist/wyse-3040-receiver_*_amd64.deb)
+          debs=(dist/screenbridge-receiver_*_amd64.deb)
           [[ "${#debs[@]}" == 1 ]]
           debian_asset="${debs[0]##*/}"
-          [[ "$debian_asset" =~ ^wyse-3040-receiver_[0-9A-Za-z.+~-]+_amd64\.deb$ ]]
+          [[ "$debian_asset" =~ ^screenbridge-receiver_[0-9A-Za-z.+~-]+_amd64\.deb$ ]]
           test -s dist/SHA256SUMS.txt.sig
           NOTES_FILE="$(mktemp)"
           sed -e "s/@TAG@/${TAG}/g" -e "s/@VERSION@/${VERSION}/g" -e "s/@COMMIT@/${GITHUB_SHA}/g" \

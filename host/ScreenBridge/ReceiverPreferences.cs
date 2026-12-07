@@ -33,13 +33,31 @@ sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool Resum
 
 sealed class ReceiverPreferenceStore(string settings)
 {
+    readonly System.Collections.Concurrent.ConcurrentDictionary<string, (long LastWriteUtcTicks, long Length, ReceiverPreferences Value)> _cache = new(StringComparer.OrdinalIgnoreCase);
+
     string LegacyPath(System.Net.IPAddress address) => Path.Combine(settings, "receivers", address.ToString(), "preferences.json");
     string PathFor(BoxClient receiver) => Path.Combine(settings, "receiver-plans", receiver.Fingerprint + ".json");
 
     static ReceiverPreferences ReadFile(string path) =>
         File.Exists(path) ? JsonSerializer.Deserialize<ReceiverPreferences>(File.ReadAllText(path)) ?? new() : new();
 
-    internal ReceiverPreferences Read(BoxClient receiver) => ReadFile(PathFor(receiver));
+    internal ReceiverPreferences Read(BoxClient receiver)
+    {
+        var path = PathFor(receiver);
+        var info = new FileInfo(path);
+        if (!info.Exists)
+        {
+            _cache.TryRemove(path, out _);
+            return new();
+        }
+        var ticks = info.LastWriteTimeUtc.Ticks;
+        var length = info.Length;
+        if (_cache.TryGetValue(path, out var cached) && cached.LastWriteUtcTicks == ticks && cached.Length == length)
+            return cached.Value;
+        var value = JsonSerializer.Deserialize<ReceiverPreferences>(File.ReadAllText(path)) ?? new();
+        _cache[path] = (ticks, length, value);
+        return value;
+    }
     internal bool HasLegacy(BoxClient receiver) => !File.Exists(PathFor(receiver)) && File.Exists(LegacyPath(receiver.Address));
 
     internal bool AdoptLegacy(BoxClient receiver)
@@ -73,14 +91,17 @@ sealed class ReceiverPreferenceStore(string settings)
         {
             File.WriteAllText(temporary, JsonSerializer.Serialize(preferences));
             File.Move(temporary, path, overwrite:true);
+            _cache.TryRemove(path, out _);
         }
         finally { File.Delete(temporary); }
     }
 
     internal void Remove(BoxClient receiver)
     {
+        var path = PathFor(receiver);
+        _cache.TryRemove(path, out _);
         DeleteIfPresent(LegacyPath(receiver.Address));
-        DeleteIfPresent(PathFor(receiver));
+        DeleteIfPresent(path);
     }
 
     static void DeleteIfPresent(string path)

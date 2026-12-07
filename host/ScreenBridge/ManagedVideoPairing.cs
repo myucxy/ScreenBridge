@@ -92,10 +92,11 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
     internal async Task Ensure(IPAddress receiver, string deviceId, Func<Task<VideoPairing>> requestPairing,CancellationToken cancellation=default)
     {
         using var sunshine = Open();
-        var name = $"Wyse {deviceId}";
+        var name = $"ScreenBridge {deviceId}";
+        var legacyName = $"Wyse {deviceId}";
         using var clients = await Get(sunshine, "clients/list",cancellation);
         if (clients.RootElement.GetProperty("named_certs").EnumerateArray().Any(entry =>
-            entry.GetProperty("name").GetString() == name && entry.GetProperty("enabled").GetBoolean()))
+            (entry.GetProperty("name").GetString() is var n && (n == name || n == legacyName)) && entry.GetProperty("enabled").GetBoolean()))
             return;
 
         using var csrf = await Get(sunshine, "csrf-token",cancellation);
@@ -146,7 +147,7 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
         using var sunshine=Open();
         using var clients=await Get(sunshine,"clients/list");
         var entries=clients.RootElement.GetProperty("named_certs").EnumerateArray()
-            .Where(entry=>entry.GetProperty("name").GetString()==$"Wyse {deviceId}").ToArray();
+            .Where(entry=>entry.GetProperty("name").GetString() is var n && (n==$"ScreenBridge {deviceId}" || n==$"Wyse {deviceId}")).ToArray();
         if(entries.Length==0)return;
         using var csrf=await Get(sunshine,"csrf-token");
         var token=csrf.RootElement.GetProperty("csrf_token").GetString()??throw PairingFailed();

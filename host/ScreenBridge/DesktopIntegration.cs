@@ -57,10 +57,42 @@ static class DesktopIntegration
     internal static string StartMenuGroupShortcutPath() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ScreenBridge", ShortcutFileName);
 
-    internal static bool HasDesktopShortcut() => File.Exists(DesktopShortcutPath());
+    static readonly object _shortcutCacheGate = new();
+    static long _shortcutCacheGen = 1;
+    static long _shortcutCacheTick;
+    static bool _desktopShortcutCached;
+    static bool _startMenuShortcutCached;
+    const long ShortcutCacheTtlMs = 5_000;
 
-    internal static bool HasStartMenuShortcut() =>
-        File.Exists(StartMenuShortcutPath()) || File.Exists(StartMenuGroupShortcutPath());
+    internal static void InvalidateShortcutCache()
+    {
+        Interlocked.Increment(ref _shortcutCacheGen);
+        lock (_shortcutCacheGate) _shortcutCacheTick = 0;
+    }
+
+    static void EnsureShortcutCache()
+    {
+        var now = Environment.TickCount64;
+        var gen = Volatile.Read(ref _shortcutCacheGen);
+        lock (_shortcutCacheGate)
+        {
+            if (_shortcutCacheTick != 0 && now - _shortcutCacheTick < ShortcutCacheTtlMs)
+                return;
+        }
+        var desktop = File.Exists(DesktopShortcutPath());
+        var start = File.Exists(StartMenuShortcutPath()) || File.Exists(StartMenuGroupShortcutPath());
+        lock (_shortcutCacheGate)
+        {
+            if (Volatile.Read(ref _shortcutCacheGen) != gen) return;
+            _desktopShortcutCached = desktop;
+            _startMenuShortcutCached = start;
+            _shortcutCacheTick = now == 0 ? 1 : now;
+        }
+    }
+
+    internal static bool HasDesktopShortcut() { EnsureShortcutCache(); return _desktopShortcutCached; }
+
+    internal static bool HasStartMenuShortcut() { EnsureShortcutCache(); return _startMenuShortcutCached; }
 
     internal static void CreateShortcut(string shortcutPath, string targetExe, string? description = null)
     {
@@ -72,6 +104,7 @@ static class DesktopIntegration
         if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
         {
             CreateShortcutCore(shortcutPath, targetExe, description);
+            InvalidateShortcutCache();
             return;
         }
         ExceptionDispatchInfo? captured = null;
@@ -84,6 +117,7 @@ static class DesktopIntegration
         sta.Start();
         sta.Join();
         captured?.Throw();
+        InvalidateShortcutCache();
     }
 
     static void CreateShortcutCore(string shortcutPath, string targetExe, string? description)
@@ -112,6 +146,7 @@ static class DesktopIntegration
             if (File.Exists(shortcutPath)) File.Delete(shortcutPath);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+        InvalidateShortcutCache();
     }
 
     internal static void RemoveAllStartMenuShortcuts()
