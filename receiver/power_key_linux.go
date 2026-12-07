@@ -18,21 +18,27 @@ import (
 type powerDevEvent struct {
 	dev  string
 	val  int32
+	at   time.Time
 	lost bool
 }
 
+type powerLocalCmd struct {
+	action     string
+	generation uint64
+}
+
 type powerKeyManager struct {
-	sm       powerKeyStateMachine
-	agent    *Agent
-	runner   func(action string) error
-	localCh  chan string
-	devices  []string
+	sm      powerKeyStateMachine
+	agent   *Agent
+	runner  func(action string) error
+	localCh chan powerLocalCmd
+	devices []string
 }
 
 func newPowerKeyManager(a *Agent) *powerKeyManager {
 	return &powerKeyManager{
 		agent:   a,
-		localCh: make(chan string, 16),
+		localCh: make(chan powerLocalCmd, 16),
 		runner: func(action string) error {
 			switch action {
 			case "reboot":
@@ -47,8 +53,16 @@ func newPowerKeyManager(a *Agent) *powerKeyManager {
 }
 
 // hasPowerKeyCapability verifies /sys/class/input/eventX/device/capabilities/key advertises KEY_POWER (116)
-// and does NOT advertise standard alphanumeric keyboard keys (e.g. KEY_A=30..KEY_Z).
+// and does NOT advertise standard alphanumeric keyboard keys (e.g. KEY_Q=16, KEY_A=30, KEY_SPACE=57).
 func hasPowerKeyCapability(sysPath string) bool {
+	nameBytes, err := os.ReadFile(filepath.Join(sysPath, "device", "name"))
+	if err != nil {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(string(nameBytes)))
+	if !strings.Contains(lower, "power button") && !strings.Contains(lower, "pwrbtn") {
+		return false
+	}
 	raw, err := os.ReadFile(filepath.Join(sysPath, "device", "capabilities", "key"))
 	if err != nil {
 		return false
@@ -71,7 +85,6 @@ func hasPowerKeyCapability(sysPath string) bool {
 	if !hasBit(keyPowerCode) {
 		return false
 	}
-	// Reject regular keyboards (KEY_Q=16, KEY_A=30, KEY_SPACE=57).
 	if hasBit(16) || hasBit(30) || hasBit(57) {
 		return false
 	}
@@ -85,14 +98,6 @@ func discoverPowerKeyDevices() []string {
 	}
 	var out []string
 	for _, sysPath := range entries {
-		nameBytes, err := os.ReadFile(filepath.Join(sysPath, "device", "name"))
-		if err != nil {
-			continue
-		}
-		lower := strings.ToLower(strings.TrimSpace(string(nameBytes)))
-		if !strings.Contains(lower, "power button") && !strings.Contains(lower, "pwrbtn") {
-			continue
-		}
 		if !hasPowerKeyCapability(sysPath) {
 			continue
 		}
@@ -126,6 +131,7 @@ func (m *powerKeyManager) Start(ctx context.Context) {
 func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<- powerDevEvent) {
 	eventSize := int(unsafe.Sizeof(syscall.Timeval{})) + 8
 	buf := make([]byte, eventSize*8)
+	sysPath := filepath.Join("/sys/class/input", filepath.Base(path))
 	emit := func(ev powerDevEvent) {
 		select {
 		case out <- ev:
@@ -133,6 +139,15 @@ func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<
 		}
 	}
 	for ctx.Err() == nil {
+		// Revalidate identity and KEY_POWER-only capability on every open/reopen.
+		if !hasPowerKeyCapability(sysPath) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(3 * time.Second):
+				continue
+			}
+		}
 		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			select {
@@ -154,13 +169,20 @@ func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<
 						continue
 					}
 				}
-				// Device error or disconnect: cancel any in-flight press so a lost release never confirms reboot/poweroff.
 				emit(powerDevEvent{dev: path, lost: true})
 				break
 			}
 			for offset := 0; offset+eventSize <= n; offset += eventSize {
-				if ok, val := parsePowerKeyEvent(buf[offset : offset+eventSize]); ok {
-					emit(powerDevEvent{dev: path, val: val})
+				ev := parseEvdevPowerEvent(buf[offset : offset+eventSize])
+				if ev.IsDropped {
+					// SYN_DROPPED: kernel event buffer overflowed — cancel any in-flight press immediately.
+					emit(powerDevEvent{dev: path, lost: true})
+				} else if ev.IsPowerKey {
+					at := ev.Timestamp
+					if at.IsZero() {
+						at = time.Now()
+					}
+					emit(powerDevEvent{dev: path, val: ev.Value, at: at})
 				}
 			}
 		}
@@ -177,54 +199,71 @@ func (m *powerKeyManager) loop(ctx context.Context, evCh <-chan powerDevEvent) {
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
 	activeDev := ""
+	handleDevEvent := func(ev powerDevEvent) {
+		inStandby := m.isInStandby()
+		if ev.lost {
+			if activeDev == ev.dev {
+				activeDev = ""
+				m.sm.pressed = false
+				m.sm.holdConsumed = false
+			}
+			return
+		}
+		now := ev.at
+		if now.IsZero() {
+			now = time.Now()
+		}
+		var res powerKeyEventResult
+		switch ev.val {
+		case 1:
+			if activeDev == "" {
+				activeDev = ev.dev
+				res = m.sm.OnPress(now, inStandby)
+			}
+		case 0:
+			if activeDev == ev.dev || activeDev == "" {
+				activeDev = ""
+				res = m.sm.OnRelease(now, inStandby)
+			}
+		}
+		m.applyResult(res)
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case ev := <-evCh:
-			now := time.Now()
-			inStandby := m.isInStandby()
-			if ev.lost {
-				if activeDev == ev.dev {
-					activeDev = ""
-					m.sm.pressed = false
-					m.sm.holdConsumed = false
-				}
-				continue
-			}
-			var res powerKeyEventResult
-			switch ev.val {
-			case 1:
-				if activeDev == "" {
-					activeDev = ev.dev
-					res = m.sm.OnPress(now, inStandby)
-				}
-			case 0:
-				if activeDev == ev.dev || activeDev == "" {
-					activeDev = ""
-					res = m.sm.OnRelease(now, inStandby)
-				}
-			}
-			m.applyResult(res)
-		case action := <-m.localCh:
+			handleDevEvent(ev)
+		case cmd := <-m.localCh:
 			now := time.Now()
 			var res powerKeyEventResult
-			switch action {
+			switch cmd.action {
 			case "open":
 				activeDev = ""
 				res = m.sm.OpenMenu(now)
 			case "cancel":
 				res = m.sm.CloseMenu()
 			case "reboot", "poweroff":
-				// Require menu to be visibly open so stale/duplicate clicks never trigger shutdown.
-				if m.sm.menuVisible {
+				// Strictly require matching active menu generation and unexpired deadline.
+				if m.sm.menuVisible && cmd.generation == m.sm.generation && now.Before(m.sm.menuExpiresAt) {
 					res = m.sm.CloseMenu()
-					res.Action = action
+					res.Action = cmd.action
 					res.Changed = true
 				}
 			}
 			m.applyResult(res)
 		case now := <-ticker.C:
+			// Drain any queued evdev release/loss events BEFORE evaluating hold timers so a queued
+			// release can never be beaten by a timer-based destructive confirmation.
+			drained := false
+			for !drained {
+				select {
+				case ev := <-evCh:
+					handleDevEvent(ev)
+				default:
+					drained = true
+				}
+			}
 			inStandby := m.isInStandby()
 			res := m.sm.OnTick(now, inStandby)
 			m.applyResult(res)
@@ -232,12 +271,12 @@ func (m *powerKeyManager) loop(ctx context.Context, evCh <-chan powerDevEvent) {
 	}
 }
 
-func (m *powerKeyManager) HandleLocalAction(action string) {
+func (m *powerKeyManager) HandleLocalAction(action string, generation uint64) {
 	if m == nil || m.localCh == nil {
 		return
 	}
 	select {
-	case m.localCh <- action:
+	case m.localCh <- powerLocalCmd{action: action, generation: generation}:
 	default:
 	}
 }

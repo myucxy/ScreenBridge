@@ -399,10 +399,15 @@ def show_standby(fullscreen):
         if current_update_tag:
             send_local_command({"action": "update", "tag": current_update_tag})
 
+    def on_power_opt_click(cmd):
+        pm = power_menu_state()
+        gen = int(pm.get("generation") or 0) if pm else 0
+        send_local_command({"action": "power_menu", "command": cmd, "generation": gen})
+
     canvas.tag_bind("update-btn", "<Button-1>", on_update_click)
     canvas.tag_bind("power-trigger", "<Button-1>", lambda _e: send_local_command({"action": "power_menu", "command": "open"}))
     for _opt in ("reboot", "poweroff", "cancel"):
-        canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: send_local_command({"action": "power_menu", "command": cmd}))
+        canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: on_power_opt_click(cmd))
 
     def current_version_label():
         raw = str(snapshot.get("current_version") or "0.4.0").strip()
@@ -503,7 +508,7 @@ def show_standby(fullscreen):
             osd_canvas.pack(fill="both", expand=True)
             for _opt in ("reboot", "poweroff", "cancel"):
                 osd_canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>",
-                                    lambda _e, cmd=_opt: send_local_command({"action": "power_menu", "command": cmd}))
+                                    lambda _e, cmd=_opt: on_power_opt_click(cmd))
             power_osd_window = (win, osd_canvas)
         win, osd_canvas = power_osd_window
         mode = (primary or {}).get("current") or {"width": 960, "height": 600}

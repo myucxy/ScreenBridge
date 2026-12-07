@@ -544,7 +544,7 @@ func (a *Agent) startStagedApplyLocked(owner string) (string, string, bool) {
 			clearFailure()
 			return
 		}
-		// Watchdog: if apply-update fails without reloading this agent, clear a.updating once last-update.json reports failure (or timeout).
+		// Watchdog: if apply-update finishes without reloading this agent, clear a.updating cleanly.
 		deadline := time.Now().Add(125 * time.Second)
 		for time.Now().Before(deadline) {
 			time.Sleep(500 * time.Millisecond)
@@ -552,7 +552,18 @@ func (a *Agent) startStagedApplyLocked(owner string) (string, string, bool) {
 			if last != nil && last.JobID == jobID && last.Status != "" {
 				if last.Status != "ok" {
 					clearFailure()
+					return
 				}
+				// Apply succeeded; give systemd reload up to 5s to stop this old process before clearing applying state.
+				time.Sleep(5 * time.Second)
+				a.mu.Lock()
+				a.updating = false
+				a.clearResumeReservationLocked()
+				if a.receiverDownload.State == "applying" {
+					a.receiverDownload.State = "staged"
+				}
+				a.publishLocked()
+				a.mu.Unlock()
 				return
 			}
 		}

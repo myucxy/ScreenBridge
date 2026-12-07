@@ -262,13 +262,18 @@ func selectSoloDisplay(outputs []Display) Display {
 }
 
 func displaySnapshot() []Display {
+	displays, _ := displaySnapshotChecked()
+	return displays
+}
+
+func displaySnapshotChecked() ([]Display, bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "xrandr", "--query", "--prop")
 	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	out, err := cmd.Output()
 	if err != nil {
-		return []Display{}
+		return []Display{}, false
 	}
 	displays := parseDisplayOutputs(string(out))
 	for index := range displays {
@@ -293,7 +298,7 @@ func displaySnapshot() []Display {
 		}
 		display.Native = edidNativeMode(raw)
 	}
-	return displays
+	return displays, true
 }
 
 func validEDID(raw []byte) bool {
@@ -452,7 +457,7 @@ func (a *Agent) isConnectorBusyByCastLocked(connector string) bool {
 func (a *Agent) tryBeginExternalCast(cast *CastStatus) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if cast == nil || a.proc != nil {
+	if cast == nil || a.proc != nil || a.updating {
 		return false
 	}
 	if a.externalCast != nil && (a.externalCast.Protocol != cast.Protocol || a.externalCast.Connector != cast.Connector) {
@@ -914,11 +919,11 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 	return nil
 }
 
-func (a *Agent) probeDisplaysUnlocked(platformFn func() []Display) []Display {
+func (a *Agent) probeDisplaysUnlocked(platformFn func() []Display) ([]Display, bool) {
 	if platformFn != nil {
-		return platformFn()
+		return platformFn(), true
 	}
-	return displaySnapshot()
+	return displaySnapshotChecked()
 }
 
 // wakeAndRefreshReleasingMuLocked runs slow DPMS wake / 250ms settle / xrandr probing WITHOUT holding a.mu,
@@ -942,8 +947,9 @@ func (a *Agent) wakeAndRefreshReleasingMuLocked(needWake bool) error {
 		}
 	}
 	var fresh []Display
+	var probeOK bool
 	if wakeErr == nil {
-		fresh = a.probeDisplaysUnlocked(platformFn)
+		fresh, probeOK = a.probeDisplaysUnlocked(platformFn)
 	}
 
 	a.mu.Lock()
@@ -960,7 +966,7 @@ func (a *Agent) wakeAndRefreshReleasingMuLocked(needWake bool) error {
 		a.power.idleFrom = time.Now()
 		a.power.sleepAt = time.Time{}
 	}
-	a.applyDisplaysLocked(fresh)
+	a.applyDisplaysLocked(fresh, probeOK)
 	return nil
 }
 
@@ -980,8 +986,9 @@ func (a *Agent) refresh() {
 	a.mu.Unlock()
 
 	var probed []Display
+	var probeOK bool
 	if needProbe {
-		probed = a.probeDisplaysUnlocked(platformFn)
+		probed, probeOK = a.probeDisplaysUnlocked(platformFn)
 	}
 	var standbyMonitorOn bool
 	if inStandby && powerRun != nil {
@@ -1000,7 +1007,7 @@ func (a *Agent) refresh() {
 		}
 		if a.power.state != "standby" {
 			if needProbe {
-				a.applyDisplaysLocked(probed)
+				a.applyDisplaysLocked(probed, probeOK)
 			}
 		} else if a.manageStandbyOutputs {
 			if a.noteHotplugLocked(probed) && !a.hostDisplayOff(time.Now()) {
@@ -1013,7 +1020,7 @@ func (a *Agent) refresh() {
 				}
 				if wakeErr == nil {
 					time.Sleep(250 * time.Millisecond)
-					probed = a.probeDisplaysUnlocked(platformFn)
+					probed, probeOK = a.probeDisplaysUnlocked(platformFn)
 				}
 				a.mu.Lock()
 				if wakeErr == nil && !a.hostDisplayOff(time.Now()) {
@@ -1021,7 +1028,7 @@ func (a *Agent) refresh() {
 					a.power.failures = 0
 					a.power.idleFrom = time.Now()
 					a.power.sleepAt = time.Time{}
-					a.applyDisplaysLocked(probed)
+					a.applyDisplaysLocked(probed, probeOK)
 				}
 			} else {
 				a.checkOutputsLocked(probed)

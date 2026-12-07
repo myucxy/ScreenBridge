@@ -368,18 +368,27 @@ func (a *Agent) watchLocalCommandFile(ctx context.Context) {
 	queueDir := filepath.Join(a.stateDir, "local-cmds")
 	legacyPath := filepath.Join(a.stateDir, "local-cmd.json")
 	processFile := func(path string) {
-		data, err := os.ReadFile(path)
-		if err != nil {
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 4096 {
+			if err == nil && info.Mode().IsRegular() && info.Size() > 4096 {
+				_ = os.Remove(path)
+			}
 			return
 		}
-		_ = os.Remove(path)
-		if len(data) > 4096 {
+		claimed := path + ".proc"
+		if err := os.Rename(path, claimed); err != nil {
+			return
+		}
+		data, err := os.ReadFile(claimed)
+		_ = os.Remove(claimed)
+		if err != nil || len(data) > 4096 {
 			return
 		}
 		var cmd struct {
-			Action  string `json:"action"`
-			Tag     string `json:"tag,omitempty"`
-			Command string `json:"command,omitempty"`
+			Action     string `json:"action"`
+			Tag        string `json:"tag,omitempty"`
+			Command    string `json:"command,omitempty"`
+			Generation uint64 `json:"generation,omitempty"`
 		}
 		if json.Unmarshal(data, &cmd) != nil {
 			return
@@ -391,7 +400,7 @@ func (a *Agent) watchLocalCommandFile(ctx context.Context) {
 			}
 		case "power_menu":
 			if a.powerKey != nil && cmd.Command != "" {
-				a.powerKey.HandleLocalAction(cmd.Command)
+				a.powerKey.HandleLocalAction(cmd.Command, cmd.Generation)
 			}
 		}
 	}

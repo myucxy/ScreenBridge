@@ -556,6 +556,13 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 				return
 			}
 			a.lease = controlcore.Lease{}
+			if !a.hostSleepUntil.IsZero() {
+				if a.hostSleeps == nil {
+					a.hostSleeps = make(map[string]time.Time)
+				}
+				a.hostSleeps[owner] = a.hostSleepUntil
+				a.hostSleepUntil = time.Time{}
+			}
 		}
 		if a.leases == nil {
 			a.leases = make(map[string]*controlcore.Lease)
@@ -587,6 +594,10 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 			return
 		}
 		delete(a.leases, owner)
+		if until, ok := a.hostSleeps[owner]; ok {
+			a.hostSleepUntil = until
+			delete(a.hostSleeps, owner)
+		}
 	}
 	if !a.lease.Acquire(owner, peer, id, now, true) {
 		fail(w, 409, "RECEIVER_IN_USE")

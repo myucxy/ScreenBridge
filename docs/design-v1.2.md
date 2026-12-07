@@ -649,7 +649,7 @@ Debian `0.2.1~dev4-1` 把六位配对码移到等待页右侧的电脑图标内�
 - **客户端内置快捷方式与独立开机自启**：
   - 「设置 → 常规」新增「启动与快捷方式」卡片：提供与每台接收端「登录后自动连接」解耦的独立总开关「登录 Windows 时自动启动（静默进托盘）」（持久化于 `%LOCALAPPDATA%\ScreenBridge\startup.json`，与注册表 `Run` 联动，启动时自动校正指向当前程序路径），以及基于原生 Win32 COM `IShellLinkW` 的「创建/移除桌面快捷方式」「创建/移除开始菜单快捷方式」一键操作，并展示当前程序所在目录。
   - 左栏接收端列表容器 `_receiverNavigation` 取消默认外边距并按 `ClientSize.Width` 动态贴合按钮宽度，使接收端卡片左右边缘与上方「接收端 + `＋`」及下方「设置」按钮严格对齐（出现垂直滚动条时自动扣减宽度并预留间距）。
-  - GitHub Release 与本地 `Build-ScreenBridge.ps1` 同时产出安装版 `Setup-x64.exe` 与绿色单文件 `Windows-x64.exe` 并一并纳入 Ed25519 签名清单；客户端内置自更新沿用 `Windows-x64.exe` 原地替换当前运行路径。
+  - 自 `v0.4.0` 起停止产出绿色单文件 `Windows-x64.exe`，GitHub Release 与本地 `Build-ScreenBridge.ps1` 仅产出官方安装版 `Setup-x64.exe` 并纳入 Ed25519 签名清单；客户端内置自更新通过原桌面用户会话中的未提权临时助手等待父进程退出、锁定校验并静默执行 `Setup-x64.exe`，安装成功后以原用户身份拉起新版本（见第 22 节）。
 
 ### 19.6 设置三页签无滚动布局与锁屏常驻保活
 
@@ -899,4 +899,4 @@ Windows 首次需按手机和权限类别授权。Windows 主动在现有固定�
 - **Windows 控制端关闭到托盘与仅保留安装版发布**：
   - 控制端主窗口关闭按钮（`X`）拦截 `CloseReason.UserClosing` 并隐藏至系统托盘（妥善处理 `WM_ENDSESSION` 取消关机复位），仅托盘右键「退出」、更新重启或系统关机才真正退出。
   - 停止发布单文件绿色版（`ScreenBridge-*-Windows-x64.exe`），仅发布 `ScreenBridge-<ver>-Setup-x64.exe`；自更新器持只读共享锁（`FileShare.Read`）跨越 SHA-256 校验与进程启动消除 TOCTOU，Inno Setup 静默 `/RELAUNCH` 入口声明 `runasoriginaluser` 确保以原桌面用户身份恢复 DPAPI 配对数据。
-- **独立审查留档**：Codex 高级模型独立代码审查留存于 `work/agy-review/20261207-v0.4.0-codex-code-review.md`，全部 7 项 High 与关键 Medium/Low 问题（包括双主机 `Usage="owned"` 防误判失租、v1 独占隔离、DRM I2C 总线精确 DDC、休眠唤醒竞态补偿、休眠防泄屏、Win64 放置校验后再揭幕、以及安装器只读锁防 TOCTOU + `runasoriginaluser`）均已完成修复并通过全量 Go + `.NET 10` 验证。
+- **独立审查留档**：已完成两轮 Codex 高级模型独立代码审查（首轮 `work/agy-review/20261207-v0.4.0-codex-code-review.md` 与增量复核 `work/agy-review/20261207-v0.4.0-recheck-codex-review.md`）。针对两轮审查指出的关键阻塞项均已闭环修复：双主机 `Usage="owned"` 防误断、手动视频配对/v1 播放显式独占租约、DRM 实时连接与 EDID 校验的 I2C 总线 DDC、`Waking` 过渡占位与 `/v2/output/apply` 同步唤醒防竞态、Win64 `SDL_VIDEO_WINDOW_POS` 目标屏直启 + 实时 `GetWindowRect` 边界验证后再揭幕、Debian 电源键 `SYN_DROPPED` 取消 + 内核时间戳 + 菜单代际（`generation`）门控防陈旧点击、Win64 电源菜单默认安全选中「取消」且二次点击/Enter 确认、以及 Windows 安装版自更新改为「原未提权用户会话助手等待父 PID 退出 → `FileShare.Read` 锁定验签运行 `Setup-x64.exe` → 校验退出码后以原用户身份拉起新版本」。全部修改均通过 Go + `.NET 10` 全量单元测试与 Linux `amd64`/`arm64` `.deb` 打包验证。

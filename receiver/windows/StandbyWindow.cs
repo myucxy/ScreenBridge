@@ -201,7 +201,7 @@ sealed class StandbyWindow : Form
     void OpenPowerMenu()
     {
         powerMenuVisible = true;
-        powerMenuSelected = 0;
+        powerMenuSelected = PowerMenuOptions.Length - 1; // Default safely to Cancel
         powerMenuExpiresTick = Environment.TickCount64 + 5000;
         SyncPowerMenuOverlay();
         Invalidate();
@@ -215,14 +215,30 @@ sealed class StandbyWindow : Form
         Invalidate();
     }
 
-    void CyclePowerMenu()
+    void MovePowerMenuSelection(int delta)
     {
         if (!powerMenuVisible)
         {
             OpenPowerMenu();
             return;
         }
-        powerMenuSelected = (powerMenuSelected + 1) % PowerMenuOptions.Length;
+        powerMenuSelected = (powerMenuSelected + delta + PowerMenuOptions.Length) % PowerMenuOptions.Length;
+        powerMenuExpiresTick = Environment.TickCount64 + 5000;
+        SyncPowerMenuOverlay();
+        Invalidate();
+    }
+
+    void CyclePowerMenu() => MovePowerMenuSelection(1);
+
+    void ClickPowerMenuOption(int index)
+    {
+        if (index < 0 || index >= PowerMenuOptions.Length) return;
+        if (powerMenuSelected == index)
+        {
+            ExecutePowerOption(PowerMenuOptions[index]);
+            return;
+        }
+        powerMenuSelected = index;
         powerMenuExpiresTick = Environment.TickCount64 + 5000;
         SyncPowerMenuOverlay();
         Invalidate();
@@ -236,11 +252,13 @@ sealed class StandbyWindow : Form
         {
             case "reboot":
                 try { Process.Start(new ProcessStartInfo(shutdownExe, "/r /t 0") { CreateNoWindow = true, UseShellExecute = false }); }
-                catch (System.ComponentModel.Win32Exception) { }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+                { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
                 break;
             case "poweroff":
                 try { Process.Start(new ProcessStartInfo(shutdownExe, "/s /t 0") { CreateNoWindow = true, UseShellExecute = false }); }
-                catch (System.ComponentModel.Win32Exception) { }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+                { MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning); }
                 break;
             case "exit":
                 allowClose = true;
@@ -273,7 +291,11 @@ sealed class StandbyWindow : Form
             }
             return;
         }
-        floatingPowerOsd ??= new PowerMenuOverlayForm(ExecutePowerOption, ClosePowerMenu);
+        floatingPowerOsd ??= new PowerMenuOverlayForm(
+            onClickRow: ClickPowerMenuOption,
+            onMoveSelection: MovePowerMenuSelection,
+            onConfirm: () => ExecutePowerOption(PowerMenuOptions[powerMenuSelected]),
+            onClose: ClosePowerMenu);
         var rem = (int)Math.Max(0, Math.Ceiling((powerMenuExpiresTick - Environment.TickCount64) / 1000.0));
         floatingPowerOsd.UpdateState(chinese, powerMenuSelected, rem);
         if (!floatingPowerOsd.Visible)
@@ -294,7 +316,7 @@ sealed class StandbyWindow : Form
         {
             if (rects[i].Contains(e.Location))
             {
-                ExecutePowerOption(PowerMenuOptions[i]);
+                ClickPowerMenuOption(i);
                 return;
             }
         }
@@ -514,7 +536,10 @@ sealed class StandbyWindow : Form
             if (hwnd != 0 && player.Width >= 2 && player.Height >= 2)
             {
                 var targetRect = new Rectangle(player.X, player.Y, player.Width, player.Height);
-                var placed = placedPlayers.TryGetValue(player.Pid, out var prev) && prev.Hwnd == hwnd && prev.Bounds == targetRect;
+                var placed = placedPlayers.TryGetValue(player.Pid, out var prev) &&
+                             prev.Hwnd == hwnd &&
+                             prev.Bounds == targetRect &&
+                             TouchOverlay.IsWindowAtBounds(hwnd, targetRect);
                 if (!placed)
                 {
                     placed = TouchOverlay.PlacePlaybackWindow(hwnd, targetRect.X, targetRect.Y, targetRect.Width, targetRect.Height);
@@ -797,7 +822,7 @@ sealed class StandbyWindow : Form
         using var leftFmt = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
 
         surface.DrawString(T("电源选项", "Power Options"), titleFont, inkBrush, new RectangleF(x0, y0 + 22f * scale, boxW, 34f * scale), centerFmt);
-        surface.DrawString(T($"方向键/点击切换 · Enter 确认 · {rem} 秒后自动关闭", $"Arrows/Click switch · Enter confirm · {rem}s"),
+        surface.DrawString(T($"方向键/单击选择 · 再次点击或 Enter 确认 · {rem} 秒关闭", $"Select with Arrows/Click · Click again or Enter · {rem}s"),
             subFont, mutedBrush, new RectangleF(x0, y0 + 62f * scale, boxW, 24f * scale), centerFmt);
 
         var rects = GetPowerMenuOptionRects();
@@ -994,15 +1019,19 @@ sealed class StandbyWindow : Form
 
     sealed class PowerMenuOverlayForm : Form
     {
-        readonly Action<string> onExecute;
+        readonly Action<int> onClickRow;
+        readonly Action<int> onMoveSelection;
+        readonly Action onConfirm;
         readonly Action onClose;
         bool zh = true;
         int selected;
         int remaining = 5;
 
-        internal PowerMenuOverlayForm(Action<string> onExecute, Action onClose)
+        internal PowerMenuOverlayForm(Action<int> onClickRow, Action<int> onMoveSelection, Action onConfirm, Action onClose)
         {
-            this.onExecute = onExecute;
+            this.onClickRow = onClickRow;
+            this.onMoveSelection = onMoveSelection;
+            this.onConfirm = onConfirm;
             this.onClose = onClose;
             FormBorderStyle = FormBorderStyle.None;
             StartPosition = FormStartPosition.Manual;
@@ -1017,7 +1046,7 @@ sealed class StandbyWindow : Form
                 for (var i = 0; i < PowerMenuOptions.Length; i++)
                 {
                     var r = new Rectangle(32, 106 + i * 60, Width - 64, 50);
-                    if (r.Contains(e.Location)) { this.onExecute(PowerMenuOptions[i]); return; }
+                    if (r.Contains(e.Location)) { this.onClickRow(i); return; }
                 }
                 this.onClose();
             };
@@ -1029,16 +1058,14 @@ sealed class StandbyWindow : Form
             {
                 case Keys.Down:
                 case Keys.Tab:
-                    selected = (selected + 1) % PowerMenuOptions.Length;
-                    Invalidate();
+                    onMoveSelection(1);
                     return true;
                 case Keys.Up:
-                    selected = (selected - 1 + PowerMenuOptions.Length) % PowerMenuOptions.Length;
-                    Invalidate();
+                    onMoveSelection(-1);
                     return true;
                 case Keys.Enter:
                 case Keys.Space:
-                    onExecute(PowerMenuOptions[selected]);
+                    onConfirm();
                     return true;
                 case Keys.Escape:
                     onClose();

@@ -361,6 +361,9 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	if a.platformPlayer != "" {
 		cmd.Dir = config
 		if !pairing {
+			// Bind SDL2 window creation directly to the target monitor's origin so Moonlight
+			// never flashes on a sibling monitor before the receiver shell verifies bounds.
+			cmd.Env = append(os.Environ(), fmt.Sprintf("SDL_VIDEO_WINDOW_POS=%d,%d", display.X, display.Y))
 			// The touch window is composed over the SDL client area in Windows.
 			mode := "borderless"
 			if a.platformWindowMode == "windowed" {
@@ -801,7 +804,10 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		leaseID = lease.ID
 	}
 	if sleep := a.sleepingOutputs[in.Connector]; sleep != nil && sleep.Owner == owner {
-		a.wakeConnectorLocked(owner, in.Connector)
+		if err := a.wakeConnectorSynchronouslyReleasingMuLocked(owner, in.Connector); err != nil {
+			fail(w, 503, "DISPLAY_WAKE_FAILED")
+			return
+		}
 	}
 	// Always perform a fresh display probe (and DPMS wake if in standby) outside a.mu so stale
 	// cached bindings are rejected without blocking control/touch traffic on xrandr/xset.
@@ -905,11 +911,12 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 }
 
 func (a *Agent) refreshOutputsLocked() {
-	a.applyDisplaysLocked(a.probeDisplaysUnlocked(a.platformDisplays))
+	displays, ok := a.probeDisplaysUnlocked(a.platformDisplays)
+	a.applyDisplaysLocked(displays, ok)
 }
 
-func (a *Agent) applyDisplaysLocked(displays []Display) {
-	displays = a.mergeSleepingDisplaysLocked(displays)
+func (a *Agent) applyDisplaysLocked(displays []Display, probeOK bool) {
+	displays = a.mergeSleepingDisplaysLocked(displays, probeOK)
 	if a.platformDisplays != nil {
 		if a.platformPlayer != "" && len(a.platformPlaybackBlockers(displays)) != 0 {
 			a.checkOutputsLocked(nil)

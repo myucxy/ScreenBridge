@@ -596,7 +596,7 @@ sealed partial class MainWindow : Form
         var info=await client.Info();
         if(info.ExclusiveSession&&client.HasLease)
             throw new InvalidOperationException(Text("请先断开，再发起视频配对。","Disconnect before starting video pairing."));
-        await WithReceiverLease(client,info,CancellationToken.None,PairVideoCore,retain:false);
+        await WithReceiverLease(client,info,CancellationToken.None,PairVideoCore,retain:false,shared:false);
     }
 
     async Task PairVideoCore()
@@ -1227,13 +1227,14 @@ sealed partial class MainWindow : Form
         if(initial.Usage=="busy")throw new BoxRequestException("RECEIVER_IN_USE");
         if(initial.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(initial));
         var info=_receiverInfo[client.Address.ToString()];
-        await WithReceiverLease(client,info,cancellation,()=>ConnectPrepared(client,initial,info,cancellation,useDraft));
+        var useShared=SelectedLayout=="extend"&&VideoPort!=0&&info.AlternateStreaming&&info.OutputStreaming&&info.PerOutputSharing;
+        await WithReceiverLease(client,info,cancellation,()=>ConnectPrepared(client,initial,info,cancellation,useDraft),shared:useShared);
     }
 
     bool ReceiverLeaseLost(BoxClient client,BoxStatus status)=>
         status.Usage is not null&&(!client.HasLease||status.Usage!="owned");
 
-    async Task WithReceiverLease(BoxClient client,BoxInfo info,CancellationToken cancellation,Func<Task> action,bool retain=true)
+    async Task WithReceiverLease(BoxClient client,BoxInfo info,CancellationToken cancellation,Func<Task> action,bool retain=true,bool? shared=null)
     {
         if(_cleanedUp)return;
         if(!info.ExclusiveSession){await action();return;}
@@ -1242,7 +1243,7 @@ sealed partial class MainWindow : Form
         var success=false;
         try
         {
-            var useShared = SelectedLayout == "extend" && info.OutputStreaming && info.PerOutputSharing;
+            var useShared = shared ?? (SelectedLayout == "extend" && VideoPort != 0 && info.OutputStreaming && info.PerOutputSharing);
             await client.AcquireLease(cancellation, shared: useShared);
             acquired=true;
             cancellation.ThrowIfCancellationRequested();

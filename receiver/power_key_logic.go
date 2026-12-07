@@ -6,6 +6,8 @@ import (
 )
 
 const (
+	evSynType          = 0
+	synDroppedCode     = 3
 	evKeyType          = 1
 	keyPowerCode       = 116 // Linux KEY_POWER
 	powerKeyOpenHold   = 600 * time.Millisecond
@@ -18,10 +20,11 @@ var powerMenuOptions = []string{"reboot", "poweroff", "cancel"}
 
 // PowerMenuState is published in local.json so the standby UI renders the OSD overlay.
 type PowerMenuState struct {
-	Visible   bool     `json:"visible"`
-	Selected  int      `json:"selected"`
-	Options   []string `json:"options"`
-	ExpiresAt int64    `json:"expires_at,omitempty"`
+	Visible    bool     `json:"visible"`
+	Selected   int      `json:"selected"`
+	Options    []string `json:"options"`
+	ExpiresAt  int64    `json:"expires_at,omitempty"`
+	Generation uint64   `json:"generation,omitempty"`
 }
 
 // powerKeyEventResult describes the side-effect emitted by the pure power-key state machine.
@@ -33,12 +36,13 @@ type powerKeyEventResult struct {
 }
 
 type powerKeyStateMachine struct {
-	pressed         bool
-	pressedAt       time.Time
-	holdConsumed    bool // true once the current press already triggered open-menu or confirm
-	menuVisible     bool
-	selected        int
-	menuExpiresAt   time.Time
+	pressed       bool
+	pressedAt     time.Time
+	holdConsumed  bool // true once the current press already triggered open-menu or confirm
+	menuVisible   bool
+	selected      int
+	menuExpiresAt time.Time
+	generation    uint64
 }
 
 func (sm *powerKeyStateMachine) snapshot(now time.Time) *PowerMenuState {
@@ -51,10 +55,11 @@ func (sm *powerKeyStateMachine) snapshot(now time.Time) *PowerMenuState {
 		return nil
 	}
 	return &PowerMenuState{
-		Visible:   true,
-		Selected:  sm.selected,
-		Options:   append([]string(nil), powerMenuOptions...),
-		ExpiresAt: sm.menuExpiresAt.UnixMilli(),
+		Visible:    true,
+		Selected:   sm.selected,
+		Options:    append([]string(nil), powerMenuOptions...),
+		ExpiresAt:  sm.menuExpiresAt.UnixMilli(),
+		Generation: sm.generation,
 	}
 }
 
@@ -67,7 +72,6 @@ func (sm *powerKeyStateMachine) OnPress(now time.Time, inStandby bool) powerKeyE
 	sm.pressedAt = now
 	sm.holdConsumed = false
 	if sm.menuVisible {
-		// Keep menu alive while the user is actively holding down to confirm.
 		sm.menuExpiresAt = now.Add(powerMenuTimeout)
 		return powerKeyEventResult{Menu: sm.snapshot(now), Changed: true}
 	}
@@ -81,6 +85,7 @@ func (sm *powerKeyStateMachine) OnTick(now time.Time, inStandby bool) powerKeyEv
 		if !sm.menuVisible && held >= powerKeyOpenHold {
 			sm.holdConsumed = true
 			sm.menuVisible = true
+			sm.generation++
 			sm.selected = 0
 			sm.menuExpiresAt = now.Add(powerMenuTimeout)
 			res.WakeScreen = inStandby
@@ -123,6 +128,7 @@ func (sm *powerKeyStateMachine) OnRelease(now time.Time, inStandby bool) powerKe
 	if inStandby && !sm.menuVisible {
 		if held >= powerKeyOpenHold {
 			sm.menuVisible = true
+			sm.generation++
 			sm.selected = 0
 			sm.menuExpiresAt = now.Add(powerMenuTimeout)
 			return powerKeyEventResult{WakeScreen: true, Menu: sm.snapshot(now), Changed: true}
@@ -140,13 +146,13 @@ func (sm *powerKeyStateMachine) OnRelease(now time.Time, inStandby bool) powerKe
 			}
 			return res
 		}
-		// Short press while menu is open: cycle selection and reset 5-second countdown.
 		sm.selected = (sm.selected + 1) % len(powerMenuOptions)
 		sm.menuExpiresAt = now.Add(powerMenuTimeout)
 		return powerKeyEventResult{Menu: sm.snapshot(now), Changed: true}
 	}
 	if held >= powerKeyOpenHold {
 		sm.menuVisible = true
+		sm.generation++
 		sm.selected = 0
 		sm.menuExpiresAt = now.Add(powerMenuTimeout)
 		return powerKeyEventResult{Menu: sm.snapshot(now), Changed: true}
@@ -167,30 +173,56 @@ func (sm *powerKeyStateMachine) OpenMenu(now time.Time) powerKeyEventResult {
 	sm.pressed = false
 	sm.holdConsumed = false
 	sm.menuVisible = true
+	sm.generation++
 	sm.selected = 0
 	sm.menuExpiresAt = now.Add(powerMenuTimeout)
 	return powerKeyEventResult{Menu: sm.snapshot(now), Changed: true}
 }
 
-// parsePowerKeyEvent parses a 24-byte (64-bit) or 16-byte (32-bit) Linux input_event
-// and returns (isPowerKey, value) where value is 1=press, 0=release, 2=autorepeat.
-func parsePowerKeyEvent(raw []byte) (bool, int32) {
+type parsedEvdevEvent struct {
+	IsPowerKey bool
+	IsDropped  bool
+	Value      int32
+	Timestamp  time.Time
+}
+
+// parseEvdevPowerEvent parses a 24-byte (64-bit) or 16-byte (32-bit) Linux input_event
+// including its kernel timestamp, KEY_POWER transitions, and EV_SYN/SYN_DROPPED loss markers.
+func parseEvdevPowerEvent(raw []byte) parsedEvdevEvent {
+	var sec, usec int64
 	var evType, code uint16
 	var value int32
 	switch len(raw) {
 	case 24:
+		sec = int64(binary.LittleEndian.Uint64(raw[0:8]))
+		usec = int64(binary.LittleEndian.Uint64(raw[8:16]))
 		evType = binary.LittleEndian.Uint16(raw[16:18])
 		code = binary.LittleEndian.Uint16(raw[18:20])
 		value = int32(binary.LittleEndian.Uint32(raw[20:24]))
 	case 16:
+		sec = int64(int32(binary.LittleEndian.Uint32(raw[0:4])))
+		usec = int64(int32(binary.LittleEndian.Uint32(raw[4:8])))
 		evType = binary.LittleEndian.Uint16(raw[8:10])
 		code = binary.LittleEndian.Uint16(raw[10:12])
 		value = int32(binary.LittleEndian.Uint32(raw[12:16]))
 	default:
-		return false, 0
+		return parsedEvdevEvent{}
+	}
+	var ts time.Time
+	if sec > 0 && usec >= 0 && usec < 1_000_000 {
+		ts = time.Unix(sec, usec*1000)
+	}
+	if evType == evSynType && code == synDroppedCode {
+		return parsedEvdevEvent{IsDropped: true, Timestamp: ts}
 	}
 	if evType == evKeyType && code == keyPowerCode {
-		return true, value
+		return parsedEvdevEvent{IsPowerKey: true, Value: value, Timestamp: ts}
 	}
-	return false, 0
+	return parsedEvdevEvent{}
+}
+
+// parsePowerKeyEvent retains compatibility for unit tests checking KEY_POWER parsing.
+func parsePowerKeyEvent(raw []byte) (bool, int32) {
+	ev := parseEvdevPowerEvent(raw)
+	return ev.IsPowerKey, ev.Value
 }

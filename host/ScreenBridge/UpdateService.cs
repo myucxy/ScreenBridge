@@ -650,18 +650,120 @@ sealed class UpdateService : IDisposable
 static class SelfUpdateManager
 {
     internal const string ApplySwitch = "--apply-self-update";
+    internal const string SetupApplySwitch = "--run-setup-update";
 
     // Must run at the VERY START of Program.Main() BEFORE acquiring the single-instance Mutex.
     internal static int? TryRunSelfUpdate(string[] args)
     {
+        if (args.Length >= 7 && args[0] == SetupApplySwitch)
+        {
+            var eventName = args[1];
+            if (!int.TryParse(args[2], out var parentPid) || parentPid <= 0) return 6;
+            var setupPath = args[3];
+            var expectedSha = args[4];
+            var installDir = args[5];
+            var relaunch = args[6] == "1";
+            return ExecuteSetupHelper(eventName, parentPid, setupPath, expectedSha, installDir, relaunch);
+        }
         if (args.Length < 6 || args[0] != ApplySwitch) return null;
-        var eventName = args[1];
+        var legacyEventName = args[1];
         var targetExe = args[2];
         var stagedExe = args[3];
-        var expectedSha = args[4];
-        var relaunch = args[5] == "1";
+        var legacySha = args[4];
+        var legacyRelaunch = args[5] == "1";
         var deelevate = args.Length >= 7 && args[6] == "1";
-        return ExecuteSwap(eventName, targetExe, stagedExe, expectedSha, relaunch, deelevate, requireSelfPath: true);
+        return ExecuteSwap(legacyEventName, targetExe, stagedExe, legacySha, legacyRelaunch, deelevate, requireSelfPath: true);
+    }
+
+    internal static int ExecuteSetupHelper(string eventName, int parentPid, string setupPath, string expectedSha, string installDir, bool relaunch)
+    {
+        try
+        {
+            if (!Path.IsPathFullyQualified(setupPath) || !Path.IsPathFullyQualified(installDir) ||
+                !Path.GetFileName(setupPath).EndsWith("-Setup-x64.exe", StringComparison.OrdinalIgnoreCase))
+                return 6;
+
+            // 1. Wait for parent ScreenBridge.exe to finish cleaning up leases/streams and signal exit.
+            try
+            {
+                using var gate = EventWaitHandle.OpenExisting(eventName);
+                gate.WaitOne(TimeSpan.FromSeconds(30));
+            }
+            catch (WaitHandleCannotBeOpenedException) { }
+
+            // 2. Wait for the exact parent PID to exit so Inno Setup never kills ScreenBridge mid-cleanup.
+            try
+            {
+                using var parent = Process.GetProcessById(parentPid);
+                parent.WaitForExit(15_000);
+            }
+            catch (ArgumentException) { }
+            catch (InvalidOperationException) { }
+
+            if (!File.Exists(setupPath)) return 2;
+
+            // 3. Hold read-only FileShare.Read lock across SHA-256 verification and Setup launch.
+            int setupExitCode;
+            using (var locked = new FileStream(setupPath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                var actualSha = Convert.ToHexString(SHA256.HashData(locked)).ToLowerInvariant();
+                if (!string.Equals(actualSha, expectedSha, StringComparison.OrdinalIgnoreCase))
+                    return 3;
+
+                var needsElevation = Directory.Exists(installDir) && !CanWriteDirectory(installDir);
+                var psi = new ProcessStartInfo(setupPath)
+                {
+                    Arguments = $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR=\"{installDir}\"",
+                    UseShellExecute = needsElevation,
+                    Verb = needsElevation ? "runas" : "",
+                    CreateNoWindow = !needsElevation
+                };
+                using var setupProc = Process.Start(psi);
+                if (setupProc is null) return 4;
+                setupProc.WaitForExit(180_000);
+                setupExitCode = setupProc.HasExited ? setupProc.ExitCode : 4;
+            }
+            if (setupExitCode != 0) return setupExitCode;
+
+            // 4. Relaunch directly from this original unelevated desktop user session so DPAPI credentials work.
+            if (relaunch)
+            {
+                var launchedExe = Path.Combine(installDir, "ScreenBridge.exe");
+                if (File.Exists(launchedExe))
+                {
+                    Process.Start(new ProcessStartInfo(launchedExe)
+                    {
+                        WorkingDirectory = installDir,
+                        UseShellExecute = false
+                    });
+                }
+            }
+            return 0;
+        }
+        catch
+        {
+            return 5;
+        }
+    }
+
+    internal static string ResolveSetupInstallDir(string currentExe)
+    {
+        try
+        {
+            using var key = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\ScreenBridge");
+            var registered = key?.GetValue("InstallDir") as string;
+            if (!string.IsNullOrWhiteSpace(registered) && Path.IsPathFullyQualified(registered))
+                return registered;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException) { }
+
+        if (string.Equals(Path.GetFileName(currentExe), "ScreenBridge.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            var dir = Path.GetDirectoryName(currentExe);
+            if (!string.IsNullOrWhiteSpace(dir)) return dir;
+        }
+        // Portable executables (e.g. run from Downloads) migrate cleanly into the standard per-user Programs folder.
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ScreenBridge");
     }
 
     internal static int ExecuteSwap(string eventName, string targetExe, string stagedExe, string expectedSha, bool relaunch, bool deelevate, bool requireSelfPath = true)
@@ -782,17 +884,24 @@ static class SelfUpdateManager
             var installDir = Path.GetDirectoryName(currentExe) ?? ".";
             if (pending.AssetName.EndsWith("-Setup-x64.exe", StringComparison.OrdinalIgnoreCase))
             {
-                // Run the verified Inno Setup installer silently over the current install directory.
-                var args = $"/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /DIR=\"{installDir}\"";
-                if (relaunch) args += " /RELAUNCH";
-                var setupStart = new ProcessStartInfo(pending.FilePath)
+                // Spawn an unelevated temporary copy of ScreenBridge.exe in the original desktop user session
+                // to wait for exact parent PID exit, run Setup-x64.exe silently, check exit code, and relaunch unelevated.
+                var targetDir = ResolveSetupInstallDir(currentExe);
+                var helperPath = Path.Combine(Path.GetTempPath(), $"ScreenBridge-SetupHelper-{Guid.NewGuid():N}.exe");
+                File.Copy(currentExe, helperPath, overwrite: true);
+                var helperStart = new ProcessStartInfo(helperPath)
                 {
-                    Arguments = args,
-                    UseShellExecute = !CanWriteDirectory(installDir),
-                    Verb = !CanWriteDirectory(installDir) ? "runas" : "",
+                    UseShellExecute = false,
                     CreateNoWindow = true
                 };
-                if (Process.Start(setupStart) is null)
+                helperStart.ArgumentList.Add(SetupApplySwitch);
+                helperStart.ArgumentList.Add(eventName);
+                helperStart.ArgumentList.Add(Environment.ProcessId.ToString());
+                helperStart.ArgumentList.Add(pending.FilePath);
+                helperStart.ArgumentList.Add(pending.Sha256);
+                helperStart.ArgumentList.Add(targetDir);
+                helperStart.ArgumentList.Add(relaunch ? "1" : "0");
+                if (Process.Start(helperStart) is null)
                     throw new InvalidOperationException(Text("无法启动安装更新程序。", "Could not start the setup updater."));
                 return gate;
             }
@@ -823,6 +932,11 @@ static class SelfUpdateManager
             if (string.IsNullOrEmpty(currentExe)) return;
             var backup = currentExe + ".bak";
             if (File.Exists(backup)) File.Delete(backup);
+            foreach (var helper in Directory.GetFiles(Path.GetTempPath(), "ScreenBridge-SetupHelper-*.exe"))
+            {
+                try { File.Delete(helper); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
     }

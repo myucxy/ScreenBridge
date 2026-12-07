@@ -112,8 +112,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 #ifdef SetupAssetsDir
 Filename: "{app}\ScreenBridge.exe"; Parameters: "--setup-environment"; StatusMsg: "{cm:StatusPrepareEnv}"; Flags: waituntilterminated skipifsilent; Tasks: prepareenv
 #endif
-Filename: "{app}\ScreenBridge.exe"; Description: "{cm:LaunchAfter}"; Flags: nowait postinstall skipifsilent runasoriginaluser
-Filename: "{app}\ScreenBridge.exe"; Flags: nowait skipifnotsilent runasoriginaluser; Check: HasRelaunchParam
+Filename: "{app}\ScreenBridge.exe"; Description: "{cm:LaunchAfter}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\ScreenBridge.exe"; Flags: nowait skipifnotsilent; Check: HasRelaunchParam
 
 [Code]
 function HasRelaunchParam(): Boolean;

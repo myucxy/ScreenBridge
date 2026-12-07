@@ -19,10 +19,10 @@
   - **Win64 接收端**：因 Windows 内核不向用户态暴露实体电源键按下时长，提供完全同款的 5 秒电源菜单 OSD，可通过右上角「电源」按钮或全局快捷键 `Ctrl+Alt+Shift+P`（串流中亦可唤出）打开，支持方向键/点击切换与确认，执行重启电脑、关闭电脑或退出接收端。
 - **控制端关闭到托盘与仅保留安装版发布。**
   - 点击控制端窗口右上角 `×` 时不再直接退出，而是隐藏至系统托盘并在后台保持连接与服务运行（首次提示托盘说明），仅通过托盘右键「退出」、更新重启或 Windows 关机才真正退出。
-  - 自 `v0.4.0` 起停止发布 Windows 单文件绿色版（`ScreenBridge-*-Windows-x64.exe`），仅发布官方安装版 `ScreenBridge-@VERSION@-Setup-x64.exe`，应用内自更新升级为校验后只读锁定启动 `Setup-x64.exe /VERYSILENT /RELAUNCH`（并以 `runasoriginaluser` 还原原桌面用户身份拉起）。
+  - 自 `v0.4.0` 起停止发布 Windows 单文件绿色版（`ScreenBridge-*-Windows-x64.exe`），仅发布官方安装版 `ScreenBridge-@VERSION@-Setup-x64.exe`；应用内自更新通过原桌面用户会话中的未提权临时助手等待原进程完全退出、持 `FileShare.Read` 只读锁完成 SHA-256 校验并静默执行 `Setup-x64.exe`，校验安装退出码为 0 后直接以原桌面用户身份重新拉起（确保 DPAPI 配对凭据与原会话一致）。
   - **从 `v0.3.0` 升级说明**：由于旧版 `v0.3.0` 客户端内置更新器仅识别已移除的单文件绿色版，首次从 `v0.3.0` 升级至 `v0.4.0` 请手动下载并运行 `ScreenBridge-@VERSION@-Setup-x64.exe`；安装 `v0.4.0` 后，后续版本将自动通过安装版静默自更新。
 - **验证范围**。
-  - 已通过全量 Go 单元测试（含多主机并发按屏共享、归属隔离、单屏独立息屏与整机 DPMS 切换、传统独占租约兼容、电源键状态机与 `evdev` 解析、Linux 发布包 Ed25519 验签测试）、Linux `amd64` 交叉编译与 `screenbridge-receiver` `.deb` 打包检查、Windows 控制端与 Win64 接收端全量 `.NET 10` 编译与单元测试（0 警告 0 错误），以及 Codex 高级模型独立代码审查（全部 7 项 High 及关键 Medium/Low 发现均已修复并复测通过）。
+  - 已通过全量 Go 单元测试（含多主机并发按屏共享、归属隔离、单屏独立息屏与整机 DPMS 切换、传统独占租约兼容、电源键状态机与 `evdev` 解析、Linux 发布包 Ed25519 验签测试）、Linux `amd64`/`arm64` 交叉编译与 `screenbridge-receiver` `.deb` 打包检查、Windows 控制端与 Win64 接收端全量 `.NET 10` 编译与单元测试（0 警告 0 错误），并完成两轮 Codex 高级模型独立代码审查与关键阻塞项闭环修复。
 
 ### 下载
 
@@ -48,10 +48,10 @@
   - **Win64**: Because Windows does not expose physical power-button hold durations to user-mode Win32 apps, Win64 provides a matching 5-second Power Menu OSD (`Reboot / Power Off / Exit Receiver / Cancel`) accessible via the top-right Power button or global hotkey `Ctrl+Alt+Shift+P` (including during active playback).
 - **Host close-to-tray & installer-only Windows sender releases.**
   - Clicking `×` on the Windows Host main window minimizes to the system tray instead of exiting (with a one-time notification); exiting occurs only via Tray Exit, update restart, or Windows shutdown (properly resetting if shutdown is canceled).
-  - Starting with `v0.4.0`, the portable single-file sender (`ScreenBridge-*-Windows-x64.exe`) is discontinued in favor of `ScreenBridge-@VERSION@-Setup-x64.exe`. In-app self-update holds a write-blocking file lock across SHA-256 verification and silent installer launch (`/VERYSILENT /RELAUNCH`) with `runasoriginaluser` relaunch.
+  - Starting with `v0.4.0`, the portable single-file sender (`ScreenBridge-*-Windows-x64.exe`) is discontinued in favor of `ScreenBridge-@VERSION@-Setup-x64.exe`. In-app self-update spawns an unelevated temporary helper in the original desktop user session that waits for the exact parent PID to exit, holds a write-blocking `FileShare.Read` lock across SHA-256 verification and silent `Setup-x64.exe` execution, verifies exit code `0`, and relaunches under the original unelevated user token so DPAPI pairings remain intact.
   - **Upgrading from `v0.3.0`**: Existing `v0.3.0` hosts only detect the retired portable filename; download and run `ScreenBridge-@VERSION@-Setup-x64.exe` once manually to upgrade to `v0.4.0`, after which future releases self-update automatically via the installer.
 - **Verification scope.**
-  - Verified with full Go unit tests (multi-host per-output sharing, privacy redaction, per-display independent sleep & global DPMS fallback, legacy exclusive compatibility, power-key state machine & evdev parser, Linux release Ed25519 verification), Linux `amd64` cross-compile and `.deb` packaging verification, full `.NET 10` Host and Win64 Receiver builds and unit tests (0 warnings, 0 errors), and independent Codex high-model code review (all 7 High and key Medium/Low findings resolved and re-verified).
+  - Verified with full Go unit tests (multi-host per-output sharing, privacy redaction, per-display independent sleep & global DPMS fallback, legacy exclusive compatibility, power-key state machine & evdev parser, Linux release Ed25519 verification), Linux `amd64`/`arm64` cross-compile and `.deb` packaging verification, full `.NET 10` Host and Win64 Receiver builds and unit tests (0 warnings, 0 errors), and two rounds of independent Codex high-model code review with all release-blocking findings resolved and re-verified.
 
 ### Downloads
 

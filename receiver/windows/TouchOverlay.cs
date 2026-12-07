@@ -140,15 +140,20 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
         return result;
     }
 
+    internal static bool IsWindowAtBounds(nint playback, Rectangle expected)
+    {
+        if (playback == 0 || !GetWindowRect(playback, out var actual)) return false;
+        return Math.Abs(actual.X - expected.X) <= 4 && Math.Abs(actual.Y - expected.Y) <= 4 &&
+               Math.Abs((actual.Right - actual.X) - expected.Width) <= 4 &&
+               Math.Abs((actual.Bottom - actual.Y) - expected.Height) <= 4;
+    }
+
     internal static bool PlacePlaybackWindow(nint playback, int x, int y, int width, int height)
     {
         if (playback == 0 || width < 2 || height < 2) return false;
         const uint SwpShowWindow = 0x0040;
         if (!SetWindowPos(playback, 0, x, y, width, height, NoActivate | SwpShowWindow)) return false;
-        if (!GetWindowRect(playback, out var actual)) return false;
-        return Math.Abs(actual.X - x) <= 4 && Math.Abs(actual.Y - y) <= 4 &&
-               Math.Abs((actual.Right - actual.X) - width) <= 4 &&
-               Math.Abs((actual.Bottom - actual.Y) - height) <= 4;
+        return IsWindowAtBounds(playback, new Rectangle(x, y, width, height));
     }
 
     internal static bool RevealPlayback(nint standby,nint playback,bool keepCover)

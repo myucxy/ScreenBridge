@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"math"
@@ -22,7 +24,8 @@ type sleepingOutput struct {
 	Connector    string  `json:"connector"`
 	Display      Display `json:"-"`
 	Method       string  `json:"method"` // "ddc", "xrandr", or "blackout"
-	BusNum       int     `json:"-"`
+	Waking       bool    `json:"waking,omitempty"`
+	LastError    string  `json:"last_error,omitempty"`
 	TransitionID uint64  `json:"-"`
 }
 
@@ -38,23 +41,25 @@ func (a *Agent) sleepingConnectorsLocked() []string {
 	return list
 }
 
-func (a *Agent) mergeSleepingDisplaysLocked(live []Display) []Display {
+func (a *Agent) mergeSleepingDisplaysLocked(live []Display, probeOK bool) []Display {
 	if len(a.sleepingOutputs) == 0 {
 		return live
 	}
-	liveByConn := make(map[string]int, len(live))
-	for i, d := range live {
-		liveByConn[d.Connector] = i
-	}
-	// Invalidate stale sleeping reservations if the monitor was physically unplugged or replaced.
-	for conn, sleep := range a.sleepingOutputs {
-		idx, present := liveByConn[conn]
-		if !present {
-			delete(a.sleepingOutputs, conn)
-			continue
+	// Only invalidate reservations when a live probe SUCCEEDED (a transient xrandr error returns empty live).
+	if probeOK {
+		liveByConn := make(map[string]int, len(live))
+		for i, d := range live {
+			liveByConn[d.Connector] = i
 		}
-		if sleep.Display.EDIDHash != "" && live[idx].EDIDHash != "" && live[idx].EDIDHash != sleep.Display.EDIDHash {
-			delete(a.sleepingOutputs, conn)
+		for conn, sleep := range a.sleepingOutputs {
+			idx, present := liveByConn[conn]
+			if !present {
+				delete(a.sleepingOutputs, conn)
+				continue
+			}
+			if sleep.Display.EDIDHash != "" && live[idx].EDIDHash != "" && live[idx].EDIDHash != sleep.Display.EDIDHash {
+				delete(a.sleepingOutputs, conn)
+			}
 		}
 	}
 	if len(a.sleepingOutputs) == 0 {
@@ -77,9 +82,9 @@ func (a *Agent) mergeSleepingDisplaysLocked(live []Display) []Display {
 	return merged
 }
 
-// resolveConnectorDDCBus resolves the exact Linux i2c bus number bound to a DRM connector
-// via /sys/class/drm/card*-<connector>/ddc so ddcutil never addresses the wrong monitor.
-func resolveConnectorDDCBus(connector string) (int, bool) {
+// resolveVerifiedConnectorDDCBus validates connector connected status, optional EDID hash,
+// and resolves the exact Linux i2c bus bound to that DRM connector right before every DDC command.
+func resolveVerifiedConnectorDDCBus(connector, expectedEDID string) (int, bool) {
 	if runtime.GOOS != "linux" || connector == "" {
 		return 0, false
 	}
@@ -87,11 +92,26 @@ func resolveConnectorDDCBus(connector string) (int, bool) {
 	if strings.HasPrefix(name, "HDMI-") && !strings.HasPrefix(name, "HDMI-A-") {
 		name = strings.Replace(name, "HDMI-", "HDMI-A-", 1)
 	}
-	paths, err := filepath.Glob(filepath.Join("/sys/class/drm", "card*-"+name, "ddc"))
-	if err != nil || len(paths) != 1 {
+	connDirs, err := filepath.Glob(filepath.Join("/sys/class/drm", "card*-"+name))
+	if err != nil || len(connDirs) != 1 {
 		return 0, false
 	}
-	target, err := os.Readlink(paths[0])
+	connDir := connDirs[0]
+	statusRaw, err := os.ReadFile(filepath.Join(connDir, "status"))
+	if err != nil || strings.TrimSpace(string(statusRaw)) != "connected" {
+		return 0, false
+	}
+	if expectedEDID != "" {
+		edidRaw, err := os.ReadFile(filepath.Join(connDir, "edid"))
+		if err != nil || !validEDID(edidRaw) {
+			return 0, false
+		}
+		sum := sha256.Sum256(edidRaw)
+		if hex.EncodeToString(sum[:]) != expectedEDID {
+			return 0, false
+		}
+	}
+	target, err := os.Readlink(filepath.Join(connDir, "ddc"))
 	if err != nil {
 		return 0, false
 	}
@@ -108,27 +128,30 @@ func resolveConnectorDDCBus(connector string) (int, bool) {
 }
 
 // sleepOutputHardware attempts per-display hardware sleep on Linux without disturbing other active monitors.
-// Order: 1) DDC/CI via exact DRM-verified I2C bus (VCP 0xD6 = 0x04), 2) atomic xrandr --off using a fresh
+// Order: 1) DDC/CI via live DRM-verified I2C bus + EDID (VCP 0xD6 = 0x04), 2) atomic xrandr --off using a fresh
 // hardware snapshot excluding reserved sleepers, 3) pure-black software overlay fallback ("blackout").
-func sleepOutputHardware(target Display, reservedSleepers map[string]bool) (string, int) {
+func sleepOutputHardware(target Display, reservedSleepers map[string]bool) string {
 	if runtime.GOOS != "linux" || os.Getenv("DISPLAY") == "" {
-		return "blackout", -1
+		return "blackout"
 	}
-	// Tier 1: Exact connector-bound DDC/CI VCP 0xD6 (DPMS Standby = 0x04).
+	// Tier 1: Exact connector+EDID verified DDC/CI VCP 0xD6 (DPMS Standby = 0x04).
 	if ddcPath, err := exec.LookPath("ddcutil"); err == nil {
-		if bus, ok := resolveConnectorDDCBus(target.Connector); ok {
+		if bus, ok := resolveVerifiedConnectorDDCBus(target.Connector, target.EDIDHash); ok {
 			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
 			cmd := exec.CommandContext(ctx, ddcPath, "--bus", strconv.Itoa(bus), "setvcp", "D6", "04")
 			err := cmd.Run()
 			cancel()
 			if err == nil {
 				log.Printf("ScreenBridge per-display sleep: %s entered DDC/CI standby on i2c-%d", target.Connector, bus)
-				return "ddc", bus
+				return "ddc"
 			}
 		}
 	}
 	// Tier 2: Build atomic xrandr --off from a FRESH hardware snapshot, explicitly excluding all reserved sleepers.
-	live := displaySnapshot()
+	live, ok := displaySnapshotChecked()
+	if !ok {
+		return "blackout"
+	}
 	var siblings []Display
 	for _, d := range live {
 		if d.Connector == target.Connector || reservedSleepers[d.Connector] {
@@ -154,22 +177,25 @@ func sleepOutputHardware(target Display, reservedSleepers map[string]bool) (stri
 		err := cmd.Run()
 		cancel()
 		if err == nil {
-			after := displaySnapshot()
-			intact := true
-			for _, sib := range siblings {
-				idx := slices.IndexFunc(after, func(d Display) bool { return d.Connector == sib.Connector })
-				if idx < 0 || !after[idx].Active || after[idx].X != sib.X || after[idx].Y != sib.Y ||
-					after[idx].Current.Width != sib.Current.Width || after[idx].Current.Height != sib.Current.Height ||
-					math.Abs(after[idx].Current.Rate-sib.Current.Rate) > 0.25 {
-					intact = false
-					break
+			after, afterOK := displaySnapshotChecked()
+			targetIdx := slices.IndexFunc(after, func(d Display) bool { return d.Connector == target.Connector })
+			intact := afterOK && (targetIdx < 0 || !after[targetIdx].Active)
+			if intact {
+				for _, sib := range siblings {
+					idx := slices.IndexFunc(after, func(d Display) bool { return d.Connector == sib.Connector })
+					if idx < 0 || !after[idx].Active || after[idx].X != sib.X || after[idx].Y != sib.Y ||
+						after[idx].Current.Width != sib.Current.Width || after[idx].Current.Height != sib.Current.Height ||
+						math.Abs(after[idx].Current.Rate-sib.Current.Rate) > 0.25 {
+						intact = false
+						break
+					}
 				}
 			}
 			if intact {
 				log.Printf("ScreenBridge per-display sleep: %s turned off via atomic xrandr (siblings preserved)", target.Connector)
-				return "xrandr", -1
+				return "xrandr"
 			}
-			// Driver shifted a sibling coordinate or refresh rate — restore target + siblings and fall back to blackout.
+			// Driver shifted a sibling or left target active — restore full layout and fall back to blackout.
 			restoreArgs := []string{
 				"--output", target.Connector,
 				"--mode", fmt.Sprintf("%dx%d", target.Current.Width, target.Current.Height),
@@ -187,23 +213,33 @@ func sleepOutputHardware(target Display, reservedSleepers map[string]bool) (stri
 			rctx, rcancel := context.WithTimeout(context.Background(), 3*time.Second)
 			rcmd := exec.CommandContext(rctx, "xrandr", restoreArgs...)
 			rcmd.Env = append(os.Environ(), "LC_ALL=C")
-			_ = rcmd.Run()
+			if rerr := rcmd.Run(); rerr != nil {
+				log.Printf("ScreenBridge xrandr rollback failed for %s: %v", target.Connector, rerr)
+			}
 			rcancel()
 		}
 	}
-	return "blackout", -1
+	return "blackout"
 }
 
-func wakeOutputHardware(target Display, method string, busNum int) error {
+func wakeOutputHardware(target Display, method string) error {
 	if runtime.GOOS != "linux" || os.Getenv("DISPLAY") == "" {
 		return nil
 	}
 	switch method {
 	case "ddc":
-		if ddcPath, err := exec.LookPath("ddcutil"); err == nil && busNum >= 0 {
-			ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
-			defer cancel()
-			return exec.CommandContext(ctx, ddcPath, "--bus", strconv.Itoa(busNum), "setvcp", "D6", "01").Run()
+		ddcPath, err := exec.LookPath("ddcutil")
+		if err != nil {
+			return fmt.Errorf("ddcutil unavailable for wake %s: %w", target.Connector, err)
+		}
+		bus, ok := resolveVerifiedConnectorDDCBus(target.Connector, target.EDIDHash)
+		if !ok {
+			return fmt.Errorf("verified DDC bus unavailable for %s", target.Connector)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		if err := exec.CommandContext(ctx, ddcPath, "--bus", strconv.Itoa(bus), "setvcp", "D6", "01").Run(); err != nil {
+			return fmt.Errorf("ddc wake %s (i2c-%d): %w", target.Connector, bus, err)
 		}
 	case "xrandr":
 		if target.Current.Width <= 0 || target.Current.Height <= 0 {
@@ -222,6 +258,11 @@ func wakeOutputHardware(target Display, method string, busNum int) error {
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("xrandr wake %s: %w: %s", target.Connector, err, strings.TrimSpace(string(out)))
+		}
+		after, ok := displaySnapshotChecked()
+		idx := slices.IndexFunc(after, func(d Display) bool { return d.Connector == target.Connector })
+		if !ok || idx < 0 || !after[idx].Active {
+			return fmt.Errorf("xrandr wake read-back did not activate %s", target.Connector)
 		}
 	}
 	return nil
@@ -249,7 +290,6 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 				Connector:    conn,
 				Display:      s.display,
 				Method:       "blackout",
-				BusNum:       -1,
 				TransitionID: seq,
 			}
 			jobs = append(jobs, sleepJob{target: s.display, seq: seq})
@@ -270,7 +310,7 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 			for _, job := range jobs {
 				a.mu.Lock()
 				cur, still := a.sleepingOutputs[job.target.Connector]
-				valid := still && cur.Owner == owner && cur.TransitionID == job.seq
+				valid := still && !cur.Waking && cur.Owner == owner && cur.TransitionID == job.seq
 				reserved := make(map[string]bool, len(a.sleepingOutputs))
 				for c := range a.sleepingOutputs {
 					reserved[c] = true
@@ -279,12 +319,11 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 				if !valid {
 					continue
 				}
-				method, bus := sleepOutputHardware(job.target, reserved)
+				method := sleepOutputHardware(job.target, reserved)
 				a.mu.Lock()
 				cur, still = a.sleepingOutputs[job.target.Connector]
-				if still && cur.Owner == owner && cur.TransitionID == job.seq {
+				if still && !cur.Waking && cur.Owner == owner && cur.TransitionID == job.seq {
 					cur.Method = method
-					cur.BusNum = bus
 					a.publishLocked()
 					a.mu.Unlock()
 					continue
@@ -292,7 +331,7 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 				a.mu.Unlock()
 				// Superseded while hardware sleep was in-flight: immediately compensate under displayIOMu.
 				if method != "blackout" {
-					if err := wakeOutputHardware(job.target, method, bus); err != nil {
+					if err := wakeOutputHardware(job.target, method); err != nil {
 						log.Printf("ScreenBridge compensating wake failed for %s: %v", job.target.Connector, err)
 					}
 				}
@@ -309,45 +348,116 @@ func (a *Agent) wakeConnectorLocked(owner, connector string) {
 	if !ok || (owner != "" && s.Owner != owner) {
 		return
 	}
-	item := *s
-	delete(a.sleepingOutputs, connector)
-	a.publishLocked()
-	a.reconcileCastAsync()
-	a.dispatchHardwareWake([]sleepingOutput{item})
+	a.beginWakeEntriesLocked([]*sleepingOutput{s})
 }
 
 func (a *Agent) wakeOwnerOutputsLocked(owner string) {
 	if len(a.sleepingOutputs) == 0 {
 		return
 	}
-	var toWake []sleepingOutput
-	for conn, s := range a.sleepingOutputs {
+	var targets []*sleepingOutput
+	for _, s := range a.sleepingOutputs {
 		if owner == "" || s.Owner == owner {
-			toWake = append(toWake, *s)
-			delete(a.sleepingOutputs, conn)
+			targets = append(targets, s)
 		}
 	}
-	if len(toWake) == 0 {
+	a.beginWakeEntriesLocked(targets)
+}
+
+func (a *Agent) beginWakeEntriesLocked(targets []*sleepingOutput) {
+	if len(targets) == 0 {
 		return
+	}
+	type wakeJob struct {
+		connector string
+		owner     string
+		display   Display
+		method    string
+		seq       uint64
+	}
+	var hwJobs []wakeJob
+	for _, s := range targets {
+		if a.controlOnly || s.Method == "blackout" {
+			delete(a.sleepingOutputs, s.Connector)
+			continue
+		}
+		// Keep reservation and blackout cover active in "waking" state until hardware recovery is verified.
+		a.sleepSeq++
+		s.TransitionID = a.sleepSeq
+		s.Waking = true
+		s.LastError = ""
+		hwJobs = append(hwJobs, wakeJob{
+			connector: s.Connector,
+			owner:     s.Owner,
+			display:   s.Display,
+			method:    s.Method,
+			seq:       s.TransitionID,
+		})
 	}
 	a.publishLocked()
 	a.reconcileCastAsync()
-	a.dispatchHardwareWake(toWake)
-}
-
-func (a *Agent) dispatchHardwareWake(items []sleepingOutput) {
-	if a.controlOnly || len(items) == 0 {
+	if len(hwJobs) == 0 {
 		return
 	}
-	go func(items []sleepingOutput) {
+	go func(jobs []wakeJob) {
 		a.displayIOMu.Lock()
 		defer a.displayIOMu.Unlock()
-		for _, item := range items {
-			if item.Method != "blackout" {
-				if err := wakeOutputHardware(item.Display, item.Method, item.BusNum); err != nil {
-					log.Printf("ScreenBridge per-display wake failed for %s: %v", item.Connector, err)
+		for _, job := range jobs {
+			err := wakeOutputHardware(job.display, job.method)
+			a.mu.Lock()
+			cur, still := a.sleepingOutputs[job.connector]
+			if still && cur.TransitionID == job.seq {
+				if err == nil {
+					delete(a.sleepingOutputs, job.connector)
+				} else {
+					log.Printf("ScreenBridge per-display wake failed for %s: %v", job.connector, err)
+					cur.Waking = false
+					cur.LastError = "DISPLAY_WAKE_FAILED"
 				}
+				a.publishLocked()
 			}
+			a.mu.Unlock()
+			a.reconcileCastAsync()
 		}
-	}(items)
+	}(hwJobs)
+}
+
+// wakeConnectorSynchronouslyReleasingMuLocked wakes a single sleeping connector synchronously under
+// displayIOMu (releasing a.mu while I/O runs) so callers like /v2/output/apply never race hardware wake.
+func (a *Agent) wakeConnectorSynchronouslyReleasingMuLocked(owner, connector string) error {
+	s, ok := a.sleepingOutputs[connector]
+	if !ok || (owner != "" && s.Owner != owner) {
+		return nil
+	}
+	if a.controlOnly || s.Method == "blackout" {
+		delete(a.sleepingOutputs, connector)
+		a.publishLocked()
+		a.reconcileCastAsync()
+		return nil
+	}
+	a.sleepSeq++
+	seq := a.sleepSeq
+	s.TransitionID = seq
+	s.Waking = true
+	s.LastError = ""
+	display, method := s.Display, s.Method
+	a.publishLocked()
+
+	a.mu.Unlock()
+	a.displayIOMu.Lock()
+	wakeErr := wakeOutputHardware(display, method)
+	a.mu.Lock()
+	defer a.displayIOMu.Unlock()
+
+	if cur, still := a.sleepingOutputs[connector]; still && cur.TransitionID == seq {
+		if wakeErr == nil {
+			delete(a.sleepingOutputs, connector)
+		} else {
+			cur.Waking = false
+			cur.LastError = "DISPLAY_WAKE_FAILED"
+		}
+		a.publishLocked()
+		a.reconcileCastAsync()
+	}
+	return wakeErr
 }
