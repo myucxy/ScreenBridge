@@ -27,6 +27,7 @@ const (
 	preservedPlayerPath  = "/usr/local/lib/screenbridge/moonlight-output"
 	sessionPIDFile       = "/run/screenbridge-session.pid"
 	expectedPackageName  = "wyse-3040-receiver"
+	nextPackageName      = "screenbridge-receiver"
 	expectedArchitecture = "amd64"
 )
 
@@ -152,10 +153,15 @@ func runApply(reloadSession bool) error {
 	if err != nil {
 		return failWith("DEB_CONTROL_INVALID", err)
 	}
-	if pkgName != expectedPackageName || pkgArch != expectedArchitecture {
+	if (pkgName != expectedPackageName && pkgName != nextPackageName) || pkgArch != expectedArchitecture {
 		return failWith("DEB_PACKAGE_MISMATCH", fmt.Errorf("got %s/%s", pkgName, pkgArch))
 	}
-	installedVer := queryInstalledVersion(expectedPackageName)
+	installedPkg := nextPackageName
+	installedVer := queryInstalledVersion(nextPackageName)
+	if installedVer == "" {
+		installedPkg = expectedPackageName
+		installedVer = queryInstalledVersion(expectedPackageName)
+	}
 	if installedVer != "" {
 		cmp := exec.Command("dpkg", "--compare-versions", pkgVer, "lt", installedVer)
 		if cmp.Run() == nil {
@@ -185,8 +191,17 @@ func runApply(reloadSession bool) error {
 		}
 	}
 
-	// 6. Install package with dpkg --force-confold.
-	install := exec.Command("dpkg", "-i", "--force-confold", debPath)
+	// 6. Install package with dpkg --force-confold (or offline apt-get when transitioning package names).
+	var install *exec.Cmd
+	if installedVer != "" && installedPkg != pkgName {
+		install = exec.Command("apt-get", "install", "-y", "--no-download",
+			"-o", "Dpkg::Options::=--force-confold",
+			"-o", "Dir::Etc::sourcelist=/dev/null",
+			"-o", "Dir::Etc::sourceparts=-",
+			debPath)
+	} else {
+		install = exec.Command("dpkg", "-i", "--force-confold", debPath)
+	}
 	install.Env = append(os.Environ(), "DEBIAN_FRONTEND=noninteractive", "LC_ALL=C")
 	if out, err := install.CombinedOutput(); err != nil {
 		return failWith("DPKG_INSTALL_FAILED", fmt.Errorf("%v: %s", err, strings.TrimSpace(string(out))))

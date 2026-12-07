@@ -71,7 +71,9 @@ static class UpdateVersion
     internal static string ExtractDebVersion(string assetName)
     {
         var trimmed = assetName;
-        if (trimmed.StartsWith("wyse-3040-receiver_", StringComparison.Ordinal))
+        if (trimmed.StartsWith("screenbridge-receiver_", StringComparison.Ordinal))
+            trimmed = trimmed["screenbridge-receiver_".Length..];
+        else if (trimmed.StartsWith("wyse-3040-receiver_", StringComparison.Ordinal))
             trimmed = trimmed["wyse-3040-receiver_".Length..];
         if (trimmed.EndsWith("_amd64.deb", StringComparison.Ordinal))
             trimmed = trimmed[..^"_amd64.deb".Length];
@@ -447,7 +449,7 @@ sealed class UpdateService : IDisposable
                     if (aName.Equals("SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase)) sums = info;
                     else if (aName.Equals("SHA256SUMS.txt.sig", StringComparison.OrdinalIgnoreCase)) sig = info;
                     else if (aName.Equals(expectedWindowsSender, StringComparison.OrdinalIgnoreCase)) win = info;
-                    else if (aName.StartsWith("wyse-3040-receiver_", StringComparison.OrdinalIgnoreCase) && aName.EndsWith("_amd64.deb", StringComparison.OrdinalIgnoreCase)) deb = info;
+                    else if ((aName.StartsWith("screenbridge-receiver_", StringComparison.OrdinalIgnoreCase) || aName.StartsWith("wyse-3040-receiver_", StringComparison.OrdinalIgnoreCase)) && aName.EndsWith("_amd64.deb", StringComparison.OrdinalIgnoreCase)) deb = info;
                 }
             }
             list.Add(new ReleaseInfo(tag, name, body, htmlUrl, prerelease, published, win, deb, sums, sig));

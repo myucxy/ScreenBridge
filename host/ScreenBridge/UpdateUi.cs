@@ -810,7 +810,7 @@ sealed partial class MainWindow
         using var open = new OpenFileDialog
         {
             Title = Text("选择已签名的接收端 .deb 安装包", "Select a signed receiver .deb package"),
-            Filter = "Debian package (wyse-3040-receiver_*_amd64.deb)|wyse-3040-receiver_*_amd64.deb|Debian package (*.deb)|*.deb"
+            Filter = "Debian package (screenbridge-receiver_*_amd64.deb;wyse-3040-receiver_*_amd64.deb)|screenbridge-receiver_*_amd64.deb;wyse-3040-receiver_*_amd64.deb|Debian package (*.deb)|*.deb"
         };
         if (open.ShowDialog(_settingsWindow.Visible ? _settingsWindow : this) != DialogResult.OK) return;
         var debPath = open.FileName;

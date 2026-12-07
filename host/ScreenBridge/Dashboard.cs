@@ -742,19 +742,65 @@ sealed partial class MainWindow
         displayCard.Controls.Add(modeRow,0,1);
         _receiverSettings.Add(_layoutMode);
 
+        var perfRow=new FlowLayoutPanel { Dock=DockStyle.Top, AutoSize=true, AutoSizeMode=AutoSizeMode.GrowAndShrink, FlowDirection=FlowDirection.LeftToRight, WrapContents=false, Margin=new Padding(0,0,0,6) };
+        var perfLabel=new Label { Tag="SettingsFieldLabel", AutoSize=true, Anchor=AnchorStyles.Left, Margin=new Padding(0,0,10,0) };
+        Bind(perfLabel,"性能与画质","Performance");
+        var perfCombo=new DarkComboBox { Name="PerformanceMode", DropDownStyle=ComboBoxStyle.DropDownList, Width=300, Anchor=AnchorStyles.Left, Margin=Padding.Empty };
+        var loadingPerf=false;
+        _translate.Add(()=>{
+            loadingPerf=true;
+            try
+            {
+                var currentPerf=StreamingPerformanceStore.Read(_settingsFolder);
+                perfCombo.Items.Clear();
+                perfCombo.Items.AddRange([
+                    UiLanguage.Text("均衡（推荐 · 静止降帧）","Balanced (recommended · idle drop)"),
+                    UiLanguage.Text("极速低延迟（去垂直同步 · 有线推荐）","Ultra-low latency (no VSync · wired)"),
+                    UiLanguage.Text("文字锐利（Win64 4:4:4 · 自动回退）","Sharp text (Win64 4:4:4 · auto fallback)")
+                ]);
+                perfCombo.SelectedIndex=currentPerf switch
+                {
+                    StreamingPerformanceMode.LowLatency=>1,
+                    StreamingPerformanceMode.SharpText=>2,
+                    _=>0
+                };
+            }
+            finally { loadingPerf=false; }
+        });
+        perfCombo.SelectedIndexChanged+=(_,_)=>{
+            if(loadingPerf||perfCombo.SelectedIndex<0)return;
+            var next=perfCombo.SelectedIndex switch
+            {
+                1=>StreamingPerformanceMode.LowLatency,
+                2=>StreamingPerformanceMode.SharpText,
+                _=>StreamingPerformanceMode.Balanced
+            };
+            try
+            {
+                StreamingPerformanceStore.Save(_settingsFolder,next);
+                SetStatus(()=>UiLanguage.Text("性能与画质档位已保存，将在下次连接或重连时生效。","Performance mode saved. Applies on next connect or reconnect."));
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException)
+            {
+                SetStatus(()=>UiLanguage.Text("无法保存性能档位设置。","Could not save performance mode."));
+            }
+        };
+        perfRow.Controls.AddRange([perfLabel,perfCombo]);
+        displayCard.Controls.Add(perfRow,0,2);
+
         Bind(_experimental,"启用 75 Hz 高刷新率模式（2K / 4K 60 Hz 已默认支持）","Enable 75 Hz refresh rate modes (2K / 4K 60 Hz enabled by default)");
         _experimental.CheckedChanged+=(_,_)=>{UpdateProfiles();if(!_renderingOutputs)ChangePreferences(p=>p with {Experimental=_experimental.Checked});};
         _experimental.Dock=DockStyle.Top;
         _experimental.MinimumSize=new Size(0,34);
         _experimental.Margin=new Padding(0,4,0,2);
-        displayCard.Controls.Add(_experimental,0,2);
+        displayCard.Controls.Add(_experimental,0,3);
         _receiverSettings.Add(_experimental);
 
-        displayCard.Controls.Add(SettingsDivider(),0,3);
-        displayCard.Controls.Add(_hostStatus,0,4);
+        displayCard.Controls.Add(SettingsDivider(),0,4);
+        displayCard.Controls.Add(_hostStatus,0,5);
         _dpi.Visible=_dpi.Text.Length!=0;
         _dpi.TextChanged+=(_,_)=>_dpi.Visible=_dpi.Text.Length!=0;
-        displayCard.Controls.Add(_dpi,0,5);
+        displayCard.Controls.Add(_dpi,0,6);
         displayCard.SizeChanged+=(_,_)=>{
             var w=Math.Max(1,displayCard.ClientSize.Width-displayCard.Padding.Horizontal);
             _hostStatus.MaximumSize=new Size(w,0);

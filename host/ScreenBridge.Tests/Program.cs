@@ -941,6 +941,8 @@ try
             Children(settings).OfType<Button>().Single(c=>c.Name=="LanguageEnglish").PerformClick();
             Children(settings).OfType<Button>().Single(c=>c.Name=="DeviceSettingsTab").PerformClick();
             Require(!Children(settings).OfType<ComboBox>().Single(c=>c.Name=="DisplayMode").Enabled,"Receiver settings should be disabled without a receiver");
+            var perfCombo=Children(settings).OfType<ComboBox>().Single(c=>c.Name=="PerformanceMode");
+            Require(perfCombo.Items.Count==3&&perfCombo.SelectedIndex==0,"PerformanceMode selector must expose 3 modes defaulting to Balanced");
             Require(Children(settings).OfType<Button>().Any(button=>button.Name=="PrepareWindows"&&button.Text=="Prepare Windows"&&button.Enabled),
                 "Windows setup should remain available without a receiver");
             Require(Children(settings).OfType<Button>().Any(button=>button.Name=="UploadLocalDebButton"&&!button.Enabled),
@@ -1000,7 +1002,8 @@ Require(UpdateVersion.CompareSemVer("0.2.1-dev1","0.2.1-dev2")<0&&UpdateVersion.
     "SemVer ordering failed");
 Require(UpdateVersion.CompareDebian("0.2.1~dev4-1","0.2.1-1")<0&&UpdateVersion.CompareDebian("0.2.1~dev4-1","0.2.1~dev10-1")<0,
     "Debian version ordering failed");
-Require(UpdateVersion.ExtractDebVersion("wyse-3040-receiver_0.2.1.dev4-1_amd64.deb")=="0.2.1~dev4-1","Debian asset version extraction failed");
+Require(UpdateVersion.ExtractDebVersion("wyse-3040-receiver_0.2.1.dev4-1_amd64.deb")=="0.2.1~dev4-1"&&
+    UpdateVersion.ExtractDebVersion("screenbridge-receiver_0.3.0-1_amd64.deb")=="0.3.0-1","Debian asset version extraction failed");
 using(var relDoc=System.Text.Json.JsonDocument.Parse("""
 [
   {"tag_name":"v0.2.2-dev1","name":"v0.2.2-dev1","body":"pre","html_url":"https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.2-dev1","prerelease":true,"draft":false,"published_at":"2026-12-06T00:00:00Z","assets":[
@@ -1311,6 +1314,50 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             "Corrupt display-layouts.json must back up and initialize cleanly");
     }
     finally { layoutDir.Delete(recursive: true); }
+    // StreamingPerformanceStore, SunshineConfigBuilder invariants, and per-receiver aggregate bitrate budget tests
+    var perfDir = Directory.CreateTempSubdirectory("screenbridge-perf-");
+    try
+    {
+        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.Balanced, "Default performance mode must be Balanced");
+        StreamingPerformanceStore.Save(perfDir.FullName, StreamingPerformanceMode.LowLatency);
+        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.LowLatency, "LowLatency mode must persist");
+        StreamingPerformanceStore.Save(perfDir.FullName, StreamingPerformanceMode.SharpText);
+        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.SharpText, "SharpText mode must persist");
+        Require(StreamingPerformanceStore.Parse("unknown_value") == StreamingPerformanceMode.Balanced, "Unknown mode must fall back to Balanced");
+
+        foreach (var m in new[] { StreamingPerformanceMode.Balanced, StreamingPerformanceMode.LowLatency, StreamingPerformanceMode.SharpText })
+        {
+            var cfg = SunshineConfigBuilder.Build(48989, "apps.json", m);
+            Require(cfg.Contains("lan_encryption_mode = 2") && cfg.Contains("wan_encryption_mode = 2"), "Mandatory LAN/WAN encryption must never be disabled");
+            Require(cfg.Contains("hevc_mode = 0") && cfg.Contains("av1_mode = 1"), "HEVC auto-probe and AV1 disabled invariants must hold");
+            Require(cfg.Contains("stream_audio = disabled") && cfg.Contains("keyboard = disabled") && cfg.Contains("mouse = disabled"), "Isolated input/audio invariants must hold");
+        }
+        var llCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.LowLatency);
+        Require(llCfg.Contains("fec_percentage = 10") && llCfg.Contains("nvenc_twopass = disabled") && llCfg.Contains("minimum_fps_target = 15"),
+            "LowLatency Sunshine config values mismatch");
+        var balCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.Balanced);
+        Require(balCfg.Contains("fec_percentage = 20") && llCfg != balCfg && balCfg.Contains("minimum_fps_target = 10"),
+            "Balanced Sunshine config values mismatch");
+
+        // Aggregate bitrate budget: Wyse dual 1080p60 (20+20=40 Mbps) must scale down to <= 32 Mbps; Android caps at 20 Mbps; Win64 keeps 80 Mbps
+        var android4k = DisplayLayoutPlan.ExactProfile(new DisplayInfo("ANDROID1", 150, 70, new Mode(1920, 1080, 60), [new Mode(1920, 1080, 60)], Active: true), qualityMode: null, platform: "android");
+        Require(android4k is { BitrateKbps: <= 20000 }, "Android bitrate must cap at 20 Mbps");
+        var r1 = new DisplayLayoutPlan.Route("DP1", "e1", Guid.NewGuid(), new Profile(1920, 1080, 60, 20000), 48989);
+        var r2 = new DisplayLayoutPlan.Route("DP3", "e2", Guid.NewGuid(), new Profile(1920, 1080, 60, 20000), 49021);
+        var wyseBudgeted = DisplayLayoutPlan.ApplyAggregateBitrateBudget([r1, r2], "linux");
+        Require(wyseBudgeted.Sum(r => r.Profile.BitrateKbps) <= DisplayLayoutPlan.WyseAggregateBitrateKbps &&
+                wyseBudgeted.All(r => r.Profile.BitrateKbps == 16000),
+            "Wyse dual-display aggregate bitrate budget failed");
+        var winBudgeted = DisplayLayoutPlan.ApplyAggregateBitrateBudget([r1, r2], "windows");
+        Require(winBudgeted.Sum(r => r.Profile.BitrateKbps) == 40000, "Win64 routes must not be capped by Wyse aggregate budget");
+
+        var beforeEpoch = MultiDisplay.TopologyEpoch;
+        MultiDisplay.InvalidateTopologyCache();
+        Require(MultiDisplay.TopologyEpoch > beforeEpoch, "InvalidateTopologyCache must advance topology epoch");
+    }
+    finally { perfDir.Delete(recursive: true); }
+
+    Console.WriteLine("Passed: performance profiles, Sunshine security invariants, Wyse/Android bitrate budget, and topology cache invalidation.");
 }
 
 Console.WriteLine("Passed: profile intersection, validation status, EDID/DPI, 59.94 Hz handling, full fingerprint requirement.");

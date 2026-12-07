@@ -204,7 +204,8 @@ func (a *Agent) verifyAndStageUpdate(debBytes, sumsBytes, sigBytes []byte, asset
 		return nil, updatesign.ErrInvalidChecksum
 	}
 	// Always derive version strictly from the validated asset filename (never trust untrusted header/body text).
-	trimmed := strings.TrimPrefix(assetName, "wyse-3040-receiver_")
+	trimmed := strings.TrimPrefix(assetName, "screenbridge-receiver_")
+	trimmed = strings.TrimPrefix(trimmed, "wyse-3040-receiver_")
 	trimmed = strings.TrimSuffix(trimmed, "_amd64.deb")
 	version := strings.ReplaceAll(trimmed, ".dev", "~dev")
 	_ = declaredVersion

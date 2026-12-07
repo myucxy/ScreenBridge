@@ -48,7 +48,7 @@ var (
 	ErrDisallowedRedirect = errors.New("UPDATE_REDIRECT_BLOCKED")
 
 	tagPattern   = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$`)
-	debAssetRe   = regexp.MustCompile(`^wyse-3040-receiver_[0-9A-Za-z.+~-]+_amd64\.deb$`)
+	debAssetRe   = regexp.MustCompile(`^(?:wyse-3040-receiver|screenbridge-receiver)_[0-9A-Za-z.+~-]+_amd64\.deb$`)
 	sha256HexRe  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	allowedHosts = map[string]bool{
 		"github.com":                          true,

@@ -56,6 +56,9 @@ func TestValidationAndSSRFGuards(t *testing.T) {
 	if err := ValidateDebAsset("wyse-3040-receiver_0.2.2-1_amd64.deb"); err != nil {
 		t.Fatalf("valid deb asset rejected: %v", err)
 	}
+	if err := ValidateDebAsset("screenbridge-receiver_0.3.0-1_amd64.deb"); err != nil {
+		t.Fatalf("valid screenbridge-receiver deb asset rejected: %v", err)
+	}
 	for _, bad := range []string{"../other.deb", "evil_0.2.2_amd64.deb", "wyse-3040-receiver_0.2.2_amd64.deb?x=1"} {
 		if err := ValidateDebAsset(bad); err == nil {
 			t.Fatalf("bad asset %q should be rejected", bad)

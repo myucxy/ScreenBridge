@@ -848,3 +848,16 @@ Windows 首次需按手机和权限类别授权。Windows 主动在现有固定�
 - Android 在首帧呈现后从视频 Surface 接收 `MotionEvent`，右侧退出手势保留本地处理。Win64 使用无边框全屏或窗口化播放，在检测到前台 Moonlight SDL 播放窗口和解码迹象后，在实际视频客户区接收 `WM_POINTER`。两端发送归一化多触点快照，黑边区域不发触点。Windows 发送端经已配对 TLS 连接读取触点，只向经过验证的目标屏幕注入原生触控。接收端窗口失焦、视频区域改变、显示拓扑改变、锁屏、断开、权限失效或队列超时都中止当前手势，后续从新手势开始。
 - 验收覆盖不同 DPI 和负坐标的扩展屏、单指点按/长按/拖动、多指、黑边、横竖屏、预览窗口化及全屏、断开、锁屏和另一主机试图使用已有租约。Win64 上游 EXE 没有逐帧呈现回执，因此其触控仍按预览范围验收。
 - Win64 默认以无边框全屏连接。屏桥等待页遮住配对与播放器准备阶段，检测到解码迹象且本次播放器的 SDL 客户窗口已显示后，把等待页放到播放窗口后方。播放器退出时恢复等待页。诊断用 `--windowed` 继续保留窗口播放。
+
+
+### 20.16 端到端低延迟性能优化、三档性能画质与 Debian 双包名升级桥接（`v0.2.16`）
+
+- **统一双路径 Sunshine 配置与三档性能画质**：用户态 `ManagedCapture` 与 LocalSystem 服务 `CaptureService` 共用 `SunshineConfigBuilder`，永久锁定 `lan_encryption_mode = 2` / `wan_encryption_mode = 2`、禁用远端音键鼠手柄与 `av1_mode = 1` 等安全红线，开放 `hevc_mode = 0`（自动探测）与静态降帧 `minimum_fps_target`（均衡/文字档 10 fps，极速低延迟档 15 fps）。Windows「设置 → 设备与诊断」新增「性能与画质」下拉框（`均衡 / 极速低延迟 / 文字锐利`），通过接收端 `/v1/info` 的 `quality_modes` 能力门控向后兼容旧版接收端。
+- **Wyse 严格锁定与 Win64 自动回退**：Debian Wyse 路由在 `output_sessions.go` 中无论分辨率均显式锁定 `--video-codec H.264 --video-decoder hardware --no-yuv444 --no-hdr`，主机端 `DisplayLayoutPlan` 为 Wyse 多屏施加 32 Mbps 聚合码率预算（Android 20 Mbps 上限）。Win64 在均衡/极速档支持 HEVC 4:2:0 协商、文字锐利档支持 `--yuv444`，若首次启动异常退出或首帧超时则在原租约内自动执行一次受控回退至 `H.264 4:2:0` 硬解。
+- **连接提速、主机零无效探测与三端防排队**：
+  - `MultiDisplay.ReadSources()` 引入按 `WM_DISPLAYCHANGE` / `WM_DEVICECHANGE` / 启屏 / 拓扑变更失效的代际缓存，新路由启动前仍强制新鲜验证并检测代际变更自动重读；活动接收端改为并发 `Poll()`；
+  - 就绪探测改为 `50→100→200 ms` 退避，首次视频配对移除固定 800 ms 盲等改为 `clients/list` 快速确认，跨接收端采用 2 路有界并发连接与批次尾部统一虚拟屏回收；
+  - Android `H264SurfaceDecoder` 输出线程非阻塞丢弃积压旧帧仅呈现最新有效帧，输入背压引入显式 `waitingForIdr` 状态机与 500 ms IDR 冷却，API 28–29（如小米 6）单变量尝试 `KEY_OPERATING_RATE` 且带失败干净重建回退；
+  - Android 与 Win64 触控均实现 120 Hz（8 ms）MOVE 合批且在边界事件前刷新预变更快照，Win64 待机窗口 `pointerTimer` 改为按播放/触控状态启停。
+- **Debian 双包名平滑升级桥接**：`updatesign`、`screenbridge-apply-update`、`receiver/update.go` 与 Windows `UpdateService` 同步白名单兼容旧包名 `wyse-3040-receiver_*_amd64.deb` 与新包名 `screenbridge-receiver_*_amd64.deb`，为下一阶段正式推出 Debian 通用接收端包名铺好零 SSH 在线升级通道。
+- **联审留档**：与 Codex 高级模型完成方案对抗复核与分支代码审查，结论及逐项修复记录留存于 `work/agy-review/20261207-perf-optimization-unified-consensus.md` 与 `work/agy-review/20261207-perf-branch-codex-code-review.md`。
