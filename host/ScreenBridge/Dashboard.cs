@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text.Json;
 using static ScreenBridge.UiLanguage;
 
@@ -967,10 +966,10 @@ sealed partial class MainWindow
         SizeReceiverButtons();
     }
 
-    async Task OpenReceiver(string address)
+    async Task OpenReceiver(string address,bool toggleFilter=true)
     {
         SwitchView(DashboardView.Receiver);
-        if(_receiverFilter==address)
+        if(toggleFilter&&_receiverFilter==address)
         {
             _receiverFilter=null;
             UpdateOutputList();
@@ -1285,96 +1284,78 @@ sealed partial class MainWindow
 
     Task ShowAddReceiver(string? initialAddress)
     {
-        var repairing=!string.IsNullOrWhiteSpace(initialAddress);
-        using var dialog=new Form {
-            Name="PairReceiver", Text=repairing?UiLanguage.Text("重新配对接收端","Re-pair receiver"):UiLanguage.Text("添加接收端","Add receiver"), Icon=BrandIcon, Font=_baseFont??Font,
-            StartPosition=FormStartPosition.CenterParent, ClientSize=new Size(469,320),
-            FormBorderStyle=FormBorderStyle.FixedDialog, MinimizeBox=false, MaximizeBox=false, ShowInTaskbar=false
-        };
-        dialog.SuspendLayout();
-        dialog.HandleCreated+=(_,_)=>WindowChrome.Apply(dialog);
-        var body=new TableLayoutPanel { Dock=DockStyle.Fill, ColumnCount=1, Padding=new Padding(18) };
-        body.ColumnStyles.Add(new(SizeType.Percent,100));
-        dialog.Controls.Add(body);
-        var ipLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("接收端 IPv4 地址","Receiver IPv4 address") };
-        var ip=new TextBox { Name="ReceiverIp", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), PlaceholderText="192.168.9.18", Text=initialAddress??"", AccessibleName=ipLabel.Text };
-        var codeLabel=new Label { AutoSize=true, Margin=new Padding(0,0,0,4), Text=UiLanguage.Text("6 位一次性连接码","Six-digit pairing code") };
-        var pin=new TextBox { Name="ReceiverCode", Dock=DockStyle.Top, Margin=new Padding(0,0,0,10), MaxLength=6, AccessibleName=codeLabel.Text };
-        var note=new Label { AutoSize=true, Margin=new Padding(0,2,0,12), Text=repairing
-            ? UiLanguage.Text("输入该接收端等待页上显示的新 6 位配对码（旧身份残留将自动清理）。","Enter the new 6-digit pairing code shown on the receiver's standby screen (stale local records will be cleaned automatically).")
-            : UiLanguage.Text("输入接收端等待页上显示的 IP 地址和配对码。","Enter the address and pairing code shown on the receiver’s standby screen.") };
-        var actions=new FlowLayoutPanel { AutoSize=true, Dock=DockStyle.Top, FlowDirection=FlowDirection.RightToLeft, WrapContents=false };
-        var next=new RoundedButton { AutoSize=true, Margin=new Padding(8,0,0,0), MinimumSize=new Size(84,34), Text=repairing?UiLanguage.Text("重新配对","Re-pair"):UiLanguage.Text("配对","Pair") };
-        var cancel=new RoundedButton { AutoSize=true, Margin=Padding.Empty, MinimumSize=new Size(84,34), Text=UiLanguage.Text("取消","Cancel"), DialogResult=DialogResult.Cancel };
-        actions.Controls.AddRange([next,cancel]);
-        body.Controls.AddRange([ipLabel,ip,codeLabel,pin,note,actions]);
-        body.SizeChanged+=(_,_)=>note.MaximumSize=new Size(Math.Max(1,body.ClientSize.Width-body.Padding.Horizontal),0);
-        dialog.AcceptButton=next;
-        dialog.CancelButton=cancel;
-        void FitPairDialog(Control anchor,bool clampLocation)
-        {
-            WindowChrome.ClampToWorkingArea(dialog,anchor,new Size(469,320),new Size(360,260),resizeToPreferred:true,clampLocation:clampLocation);
-            note.MaximumSize=new Size(Math.Max(1,body.ClientSize.Width-body.Padding.Horizontal),0);
-            var needed=body.GetPreferredSize(new Size(dialog.ClientSize.Width,0)).Height;
-            if(needed>dialog.ClientSize.Height&&dialog.WindowState==FormWindowState.Normal)
-            {
-                var work=Screen.FromControl(anchor).WorkingArea;
-                var chromeH=Math.Max(0,dialog.Height-dialog.ClientSize.Height);
-                var maxClientH=Math.Max(220,(int)Math.Floor(work.Height*0.94)-chromeH);
-                dialog.ClientSize=new Size(dialog.ClientSize.Width,Math.Min(needed,maxClientH));
-            }
-        }
-        dialog.Shown+=(_,_)=>{FitPairDialog(this,clampLocation:true);if(repairing)pin.Focus();else ip.Focus();};
-        dialog.DpiChanged+=(_,_)=>{WindowChrome.Apply(dialog);FitPairDialog(dialog,clampLocation:false);};
-        dialog.ResizeEnd+=(_,_)=>FitPairDialog(dialog,clampLocation:true);
-        string? registered=null;
-        next.Click+=async (_,_)=>{
-            next.Enabled=false;
-            cancel.Enabled=false;
-            try
-            {
-                if(!IPAddress.TryParse(ip.Text.Trim(),out var address)||address.AddressFamily!=AddressFamily.InterNetwork||address.ToString()!=ip.Text.Trim())
-                    throw new ArgumentException(UiLanguage.Text("请输入有效的 IPv4 地址。","Enter a valid IPv4 address."));
-                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(21));
-                registered=await PairReceiver(address,pin.Text.Trim(),deadline.Token);
-                dialog.DialogResult=DialogResult.OK;
-            }
-            catch(HttpRequestException)
-            {
-                note.Text=Error("PAIR_RECEIVER_UNAVAILABLE");
-            }
-            catch(OperationCanceledException)
-            {
-                note.Text=UiLanguage.Text("接收端响应超时。请检查网络后重试。","Receiver did not respond in time. Check the network and try again.");
-            }
-            catch(JsonException)
-            {
-                note.Text=UiLanguage.Text("现有配对或方案文件无法读取，原文件已保留。","Could not read the existing pairing or plan. The original file is retained.");
-            }
-            catch(Exception error) when(error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
-            {
-                note.Text=error.Message;
-            }
-            finally { if(!dialog.IsDisposed)next.Enabled=cancel.Enabled=true; }
-        };
-        dialog.FormClosing+=(_,e)=>{if(!next.Enabled&&dialog.DialogResult!=DialogResult.OK)e.Cancel=true;};
-        ScreenBridgeTheme.Apply(dialog,next);
-        if(!SystemInformation.HighContrast)
-        {
-            ipLabel.ForeColor=codeLabel.ForeColor=ScreenBridgeTheme.SecondaryInk;
-            note.ForeColor=ScreenBridgeTheme.Muted;
-        }
-        dialog.AutoScaleDimensions=new SizeF(96f,96f);
-        dialog.AutoScaleMode=AutoScaleMode.Dpi;
-        dialog.ResumeLayout(false);
-        dialog.PerformLayout();
-        if(dialog.ShowDialog(this)!=DialogResult.OK||registered is null)return Task.CompletedTask;
-        SwitchView(DashboardView.Receiver);
-        if(registered!=_client?.Address.ToString())SelectReceiver(registered);
-        return RefreshAllReceiversAsync(CancellationToken.None);
+        using var dialog=new AddReceiverDialog(initialAddress,_baseFont??Font,BrandIcon,PairReceiver,
+            candidate=>FindSavedReceiver(candidate) is not null,OpenDiscoveredReceiver);
+        if(dialog.ShowDialog(this)!=DialogResult.OK||dialog.RegisteredAddress is not { } address)return Task.CompletedTask;
+        return OpenReceiver(address,toggleFilter:false);
     }
 
-    async Task<string> PairReceiver(IPAddress address,string pin,CancellationToken cancellation)
+    string? KnownReceiverId(string address)=>_inventories.GetValueOrDefault(address)?.DeviceId
+        ??_receiverInfo.GetValueOrDefault(address)?.DeviceId??_receiverDeviceIds.GetValueOrDefault(address);
+
+    BoxClient? FindSavedReceiver(ReceiverDiscovery.Candidate candidate)=>_pairedReceivers.Values
+        .Where(client=>StringComparer.OrdinalIgnoreCase.Equals(client.Fingerprint,candidate.Fingerprint)&&
+            (KnownReceiverId(client.Address.ToString()) is not { } saved||StringComparer.OrdinalIgnoreCase.Equals(saved,candidate.DeviceId)))
+        .OrderByDescending(client=>client.Address.Equals(candidate.Address)).FirstOrDefault();
+
+    async Task<string> OpenDiscoveredReceiver(ReceiverDiscovery.Candidate candidate,CancellationToken cancellation)
+    {
+        var old=FindSavedReceiver(candidate)??throw new BoxRequestException("AUTH_EXPIRED");
+        var original=old.Address.ToString();
+        var address=candidate.Address.ToString();
+        using var moved=old.AtAddress(candidate.Address);
+        await VerifyDiscoveredReceiver(moved,candidate,cancellation);
+        if(original==address)return address;
+        var newFolder=PairedFolder(address);
+        var newRecord=Path.Combine(newFolder,"device.json");
+        if(_pairedReceivers.ContainsKey(address)||File.Exists(newRecord))
+            throw new InvalidOperationException(Text("此 IP 已有其他接收端记录。请使用手动配对。","This IP has another saved receiver. Pair it manually."));
+        if(ReceiverSessionActive(old))
+            throw new InvalidOperationException(Text("原连接仍在使用。请先断开再切换地址。","The previous connection is still active. Disconnect before switching addresses."));
+        cancellation.ThrowIfCancellationRequested();
+        bool replaceLegacy=LegacyAddress()==original;
+        _preferences.AdoptLegacy(old);
+        SavePairing(newFolder,address,old.Fingerprint,old.PairingToken,candidate.DeviceId);
+        var obsolete=Path.Combine(PairedFolder(original),"device.json");
+        try { File.Delete(obsolete); }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException)
+        {
+            try { File.Delete(newRecord); }
+            catch(Exception rollback) when(rollback is IOException or UnauthorizedAccessException) { }
+            throw;
+        }
+        if(replaceLegacy)
+        {
+            try { SavePairing(_settingsFolder,address,old.Fingerprint,old.PairingToken,candidate.DeviceId); }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+        }
+        var registered=old.AtAddress(candidate.Address);
+        ForgetReceiverAddress(original);
+        RegisterReceiver(registered);
+        _receiverDeviceIds[address]=candidate.DeviceId;
+        return address;
+    }
+
+    static async Task VerifyDiscoveredReceiver(BoxClient client,ReceiverDiscovery.Candidate candidate,CancellationToken cancellation)
+    {
+        using var probe=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        probe.CancelAfter(TimeSpan.FromSeconds(4));
+        try
+        {
+            var status=await client.Status(probe.Token);
+            if(!StringComparer.OrdinalIgnoreCase.Equals(status.DeviceId,candidate.DeviceId))throw new BoxRequestException("PAIR_TARGET_CHANGED");
+            if(!status.Paired)throw new BoxRequestException("AUTH_EXPIRED");
+        }
+        catch(HttpRequestException error) when(BoxClient.IsIdentityMismatch(error))
+        {
+            throw new BoxRequestException("PAIR_TARGET_CHANGED");
+        }
+    }
+
+    bool ReceiverSessionActive(BoxClient client)=>client.HasLease||_outputControllers.GetValueOrDefault(client.Address.ToString())?.Requested==true||
+        _resumePending.Contains(client.Address.ToString())||client==_client&&_desiredConnection;
+
+    async Task<string> PairReceiver(IPAddress address,string pin,ReceiverDiscovery.Candidate? expected,CancellationToken cancellation)
     {
         var key=address.ToString();
         string? replacedFingerprint=null;
@@ -1383,31 +1364,26 @@ sealed partial class MainWindow
         if(_pairedReceivers.TryGetValue(key,out var existing))
         {
             replacedFingerprint=existing.Fingerprint;
-            replacedDeviceId=_inventories.GetValueOrDefault(key)?.DeviceId
-                ??_receiverInfo.GetValueOrDefault(key)?.DeviceId
-                ??_receiverDeviceIds.GetValueOrDefault(key);
+            replacedDeviceId=KnownReceiverId(key);
             try { replacedPrefs=_preferences.Read(existing); }
             catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException) { }
             using var probe=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
             probe.CancelAfter(TimeSpan.FromSeconds(3));
-            try { await ReadInventory(existing,probe.Token);return key; }
-            catch(Exception error) when((error is HttpRequestException or BoxRequestException or OperationCanceledException)&&!cancellation.IsCancellationRequested) { }
-            if(_repairReasons.ContainsKey(key))
+            if(expected is null||StringComparer.OrdinalIgnoreCase.Equals(existing.Fingerprint,expected.Fingerprint))
             {
-                // Receiver identity changed (reinstalled) or pairing revoked: clear stale local session flags so re-pairing succeeds.
-                _resumePending.Remove(key);
-                _outputControllers[key].Stop();
-                if(existing==_client&&_desiredConnection)
+                try
                 {
-                    _desiredConnection=false;
-                    if(_desiredVideoPort!=0)_capture.Stop();
-                    ReleaseLegacyDisplay();
+                    if(expected is null)await ReadInventory(existing,probe.Token);
+                    else await VerifyDiscoveredReceiver(existing,expected,probe.Token);
+                    return key;
                 }
+                catch(BoxRequestException error) when(error.Code=="PAIR_TARGET_CHANGED") { throw; }
+                catch(Exception error) when((error is HttpRequestException or BoxRequestException or OperationCanceledException)&&!cancellation.IsCancellationRequested) { }
             }
-            else if(_outputControllers[key].Requested||_resumePending.Contains(key)||existing==_client&&_desiredConnection)
+            if(!_repairReasons.ContainsKey(key)&&ReceiverSessionActive(existing))
                 throw new InvalidOperationException(UiLanguage.Text("此地址原有扩展会话仍在工作，请先断开。","A previous session is still extending at this address. Disconnect it first."));
         }
-        var result=await ShortPairing.Pair(_settingsFolder,address,pin,cancellation);
+        var result=await ShortPairing.Pair(_settingsFolder,address,pin,cancellation,expected);
         using var initial=new BoxClient(key,result.Fingerprint!,result.Token!);
         var keepNewToken=false;
         try
@@ -1445,7 +1421,16 @@ sealed partial class MainWindow
             var legacy=LegacyAddress();
             if(_pairedReceivers.Count==0||legacy==key||related.Any(client=>client.Address.ToString()==legacy))
                 SavePairing(_settingsFolder,key,initial.Fingerprint,token,result.DeviceId);
-            if(existing is not null)ForgetReceiverAddress(key);
+            if(existing is not null)
+            {
+                if(existing==_client&&_desiredConnection)
+                {
+                    _desiredConnection=false;
+                    if(_desiredVideoPort!=0)_capture.Stop();
+                    ReleaseLegacyDisplay();
+                }
+                ForgetReceiverAddress(key);
+            }
             var registeredClient=new BoxClient(key,initial.Fingerprint,token);
             RegisterReceiver(registeredClient);
             if(result.DeviceId is {Length:32})_receiverDeviceIds[key]=result.DeviceId;

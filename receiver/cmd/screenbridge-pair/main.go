@@ -18,12 +18,15 @@ func main() {
 		runVerifyUpdate()
 		return
 	}
-	var request struct{ Address, Code string }
+	var request struct {
+		Address, Code string
+		Expected      shortpair.Identity
+	}
 	result := shortpair.Result{Error: "INVALID_REQUEST"}
 	if json.NewDecoder(io.LimitReader(os.Stdin, 1024)).Decode(&request) == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
 		defer cancel()
-		result = shortpair.Pair(ctx, request.Address, request.Code)
+		result = shortpair.Pair(ctx, request.Address, request.Code, request.Expected)
 	}
 	_ = json.NewEncoder(os.Stdout).Encode(result)
 }
