@@ -376,6 +376,16 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         throw new InvalidOperationException(Text("无法验证 Windows 主屏身份。", "Could not verify the Windows primary display."));
     }
 
+    internal static bool SameRunningRoute(DisplayLayoutPlan.Route a, DisplayLayoutPlan.Route b) =>
+        StringComparer.Ordinal.Equals(a.Connector, b.Connector) &&
+        StringComparer.OrdinalIgnoreCase.Equals(a.Edid, b.Edid) &&
+        a.CaptureId == b.CaptureId &&
+        a.VideoPort == b.VideoPort &&
+        a.Profile.Width == b.Profile.Width &&
+        a.Profile.Height == b.Profile.Height &&
+        a.Profile.Fps == b.Profile.Fps &&
+        StringComparer.Ordinal.Equals(a.Profile.QualityMode, b.Profile.QualityMode);
+
     async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default,bool deferTrim=false)
     {
         cancellation.ThrowIfCancellationRequested();
@@ -405,7 +415,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             // Only force-restart user-mode outputs after unlock; LocalSystem service-backed outputs stream seamlessly through Win+L.
             var needsUnlockRefresh = refreshAfterUnlock && !existing.Capture.ServiceBacked;
             var captureAlive = !needsUnlockRefresh && await existing.Capture.CheckRunningAsync(cancellation);
-            var valid = captureAlive && routes.TryGetValue(connector, out var wanted) && wanted == existing.Route &&
+            var valid = captureAlive && routes.TryGetValue(connector, out var wanted) && SameRunningRoute(wanted, existing.Route) &&
                 displays.Any(display => display.Active && display.Connector == connector);
             if (valid && reported.GetValueOrDefault(connector)?.State is null or "starting" or "rendering_unverified" or "streaming" &&
                 sources.Targets.TryGetValue(existing.Route.CaptureId, out var target))

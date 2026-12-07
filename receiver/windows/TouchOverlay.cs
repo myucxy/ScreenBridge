@@ -140,20 +140,38 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
         return result;
     }
 
-    internal static bool IsWindowAtBounds(nint playback, Rectangle expected)
+    internal static bool IsWindowOnMonitor(nint playback, Rectangle targetMonitor, bool requireCoverage = true)
     {
         if (playback == 0 || !GetWindowRect(playback, out var actual)) return false;
-        return Math.Abs(actual.X - expected.X) <= 4 && Math.Abs(actual.Y - expected.Y) <= 4 &&
-               Math.Abs((actual.Right - actual.X) - expected.Width) <= 4 &&
-               Math.Abs((actual.Bottom - actual.Y) - expected.Height) <= 4;
+        var w = actual.Right - actual.X;
+        var h = actual.Bottom - actual.Y;
+        if (w < 320 || h < 240) return false;
+        if (requireCoverage && (w < targetMonitor.Width * 9 / 10 || h < targetMonitor.Height * 9 / 10))
+            return false;
+        var cx = actual.X + w / 2;
+        var cy = actual.Y + h / 2;
+        return cx >= targetMonitor.Left && cx < targetMonitor.Right &&
+               cy >= targetMonitor.Top && cy < targetMonitor.Bottom;
+    }
+
+    internal static bool MoveWindowToMonitor(nint playback, Rectangle targetMonitor)
+    {
+        if (playback == 0 || !GetWindowRect(playback, out var actual)) return false;
+        var w = Math.Max(320, actual.Right - actual.X);
+        var h = Math.Max(240, actual.Bottom - actual.Y);
+        var x = targetMonitor.Left + Math.Max(0, (targetMonitor.Width - w) / 2);
+        var y = targetMonitor.Top + Math.Max(0, (targetMonitor.Height - h) / 2);
+        const uint SwpNoSize = 0x0001, SwpShowWindow = 0x0040;
+        SetWindowPos(playback, 0, x, y, 0, 0, NoActivate | SwpNoSize | SwpShowWindow);
+        return IsWindowOnMonitor(playback, targetMonitor, requireCoverage: false);
     }
 
     internal static bool PlacePlaybackWindow(nint playback, int x, int y, int width, int height)
     {
         if (playback == 0 || width < 2 || height < 2) return false;
         const uint SwpShowWindow = 0x0040;
-        if (!SetWindowPos(playback, 0, x, y, width, height, NoActivate | SwpShowWindow)) return false;
-        return IsWindowAtBounds(playback, new Rectangle(x, y, width, height));
+        SetWindowPos(playback, 0, x, y, width, height, NoActivate | SwpShowWindow);
+        return IsWindowOnMonitor(playback, new Rectangle(x, y, width, height), requireCoverage: true);
     }
 
     internal static bool RevealPlayback(nint standby,nint playback,bool keepCover)

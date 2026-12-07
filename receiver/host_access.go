@@ -282,7 +282,7 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 		s.Usage = "shared"
 	}
 
-	if !a.controlOnly && otherActiveStreams > 0 {
+	if !a.controlOnly && (otherActiveStreams > 0 || len(a.leases) > 1) {
 		if hwMax := a.effectiveHardwareProfile().MaxBitrateKbps; hwMax > 0 {
 			ownActiveStreams := 0
 			for _, o := range s.Outputs {
@@ -290,7 +290,9 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 					ownActiveStreams++
 				}
 			}
-			totalStreams := otherActiveStreams + max(1, ownActiveStreams)
+			// Stabilize divisor across transient restarts using at least len(a.leases) so coexisting
+			// hosts never see PerOutputMaxBitrateKbps flip-flop between 0 and hwMax/2.
+			totalStreams := max(len(a.leases), otherActiveStreams+max(1, ownActiveStreams))
 			perOutput := hwMax / totalStreams
 			if perOutput < 8000 {
 				perOutput = 8000

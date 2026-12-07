@@ -410,7 +410,7 @@ def show_standby(fullscreen):
         canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: on_power_opt_click(cmd))
 
     def current_version_label():
-        raw = str(snapshot.get("current_version") or "0.4.0").strip()
+        raw = str(snapshot.get("current_version") or "0.4.1").strip()
         short = raw.split("-", 1)[0]
         if not short.startswith("v"):
             short = f"v{short}"

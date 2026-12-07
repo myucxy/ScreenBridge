@@ -336,15 +336,15 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		if a.platformPlayer == "" {
 			hwMax := a.effectiveHardwareProfile().MaxBitrateKbps
 			if hwMax > 0 {
-				concurrentStreams := 1
+				committedKbps := 0
 				for conn, s := range a.outputs {
-					if conn != in.Connector && s != nil && s.cancel != nil {
-						concurrentStreams++
+					if conn != in.Connector && s != nil && s.cancel != nil && s.Profile != nil {
+						committedKbps += s.Profile.Bitrate
 					}
 				}
 				capKbps := hwMax
-				if concurrentStreams > 1 {
-					capKbps = max(8000, hwMax/concurrentStreams)
+				if committedKbps > 0 {
+					capKbps = max(8000, hwMax-committedKbps)
 				}
 				if effectiveProfile.Bitrate > capKbps {
 					effectiveProfile.Bitrate = capKbps

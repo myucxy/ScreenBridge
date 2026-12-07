@@ -1470,6 +1470,17 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             "ReceiverPreferences.Eligible must exclude outputs occupied by another host while keeping free sibling displays");
         Require(UiLanguage.Error("OUTPUT_IN_USE").Length > 0 && !UiLanguage.Error("OUTPUT_IN_USE").Contains("OUTPUT_IN_USE"),
             "UiLanguage.Error must provide localized message for OUTPUT_IN_USE");
+
+        // v0.4.1: MultiDisplay.SameRunningRoute must ignore dynamic shared bitrate-only changes to prevent dual-host ping-pong reconnect loops
+        var routeCapId = Guid.NewGuid();
+        var running20m = new DisplayLayoutPlan.Route("DP1", "edid-a", routeCapId, new Profile(1920, 1080, 60, 20000, "balanced"), 48989);
+        var wanted16m = running20m with { Profile = running20m.Profile with { BitrateKbps = 16000 } };
+        var wanted75hz = running20m with { Profile = running20m.Profile with { Fps = 75 } };
+        var wantedSharp = running20m with { Profile = running20m.Profile with { QualityMode = "sharp_text" } };
+        Require(MultiDisplay.SameRunningRoute(running20m, wanted16m),
+            "SameRunningRoute must keep healthy stream alive when only dynamic BitrateKbps changes");
+        Require(!MultiDisplay.SameRunningRoute(running20m, wanted75hz) && !MultiDisplay.SameRunningRoute(running20m, wantedSharp),
+            "SameRunningRoute must detect real resolution/FPS/quality changes");
     }
     finally { perfDir.Delete(recursive: true); }
 

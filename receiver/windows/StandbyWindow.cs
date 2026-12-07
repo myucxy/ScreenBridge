@@ -44,7 +44,7 @@ sealed class StandbyWindow : Form
     string? releaseChecksum;
     string? releaseDownloadState;
     string? releaseDownloadPath;
-    string currentVersion = "v0.4.0";
+    string currentVersion = "v0.4.1";
     readonly string? playerError;
     readonly Dictionary<(string Family, float Size, FontStyle Weight), Font> fonts = [];
     readonly Dictionary<string, SecondaryStandbyWindow> secondaryWindows = new(StringComparer.OrdinalIgnoreCase);
@@ -536,14 +536,23 @@ sealed class StandbyWindow : Form
             if (hwnd != 0 && player.Width >= 2 && player.Height >= 2)
             {
                 var targetRect = new Rectangle(player.X, player.Y, player.Width, player.Height);
-                var placed = placedPlayers.TryGetValue(player.Pid, out var prev) &&
+                bool placed;
+                if (!fullscreen)
+                {
+                    placed = TouchOverlay.IsWindowOnMonitor(hwnd, targetRect, requireCoverage: false) ||
+                             TouchOverlay.MoveWindowToMonitor(hwnd, targetRect);
+                }
+                else
+                {
+                    placed = placedPlayers.TryGetValue(player.Pid, out var prev) &&
                              prev.Hwnd == hwnd &&
                              prev.Bounds == targetRect &&
-                             TouchOverlay.IsWindowAtBounds(hwnd, targetRect);
-                if (!placed)
-                {
-                    placed = TouchOverlay.PlacePlaybackWindow(hwnd, targetRect.X, targetRect.Y, targetRect.Width, targetRect.Height);
-                    if (placed) placedPlayers[player.Pid] = (hwnd, targetRect);
+                             TouchOverlay.IsWindowOnMonitor(hwnd, targetRect, requireCoverage: true);
+                    if (!placed)
+                    {
+                        placed = TouchOverlay.PlacePlaybackWindow(hwnd, targetRect.X, targetRect.Y, targetRect.Width, targetRect.Height);
+                        if (placed) placedPlayers[player.Pid] = (hwnd, targetRect);
+                    }
                 }
                 if (placed && player.State is ("rendering_unverified" or "streaming"))
                 {
@@ -953,7 +962,7 @@ sealed class StandbyWindow : Form
         string pinText = "—";
         string[] ipList = [];
         bool zh;
-        string ver = "v0.4.0";
+        string ver = "v0.4.1";
         bool sleeping;
 
         internal SecondaryStandbyWindow()

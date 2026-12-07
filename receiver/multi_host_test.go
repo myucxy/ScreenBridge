@@ -169,7 +169,7 @@ func TestMultiHostConcurrentPerOutputSharing(t *testing.T) {
 		t.Fatalf("expected busy with 2 occupied outputs for C, got usage=%q outputs=%+v", stC.Usage, stC.Outputs)
 	}
 
-	// Host A stops its session -> only DP1 stops; Host B's DP2 stays running.
+	// Host A stops its session -> only DP1 stops; Host B's DP2 stays running AND PerOutputMaxBitrateKbps stays stable (no oscillation back to 0 while both hold leases).
 	if stopA := sharedCall(a, "POST", "/v1/session/stop", tokenA, leaseA, "192.0.2.10:50001", nil); stopA.Code != 200 {
 		t.Fatalf("host A session stop failed: %d %s", stopA.Code, stopA.Body)
 	}
@@ -179,13 +179,29 @@ func TestMultiHostConcurrentPerOutputSharing(t *testing.T) {
 	if a.outputs["DP2"] == nil || a.outputs["DP2"].cancel == nil {
 		t.Fatal("host B's DP2 was unexpectedly stopped when A stopped its session")
 	}
+	resBSteady := sharedCall(a, "GET", "/v1/status", tokenB, leaseB, "192.0.2.20:50002", nil)
+	var stBSteady Status
+	if err := json.Unmarshal(resBSteady.Body.Bytes(), &stBSteady); err != nil {
+		t.Fatal(err)
+	}
+	if stBSteady.PerOutputMaxBitrateKbps != 16000 {
+		t.Fatalf("expected PerOutputMaxBitrateKbps=16000 while both leases exist, got %d", stBSteady.PerOutputMaxBitrateKbps)
+	}
 
-	// Host A releases lease -> Host B still holds its lease and DP2.
+	// Host A releases lease -> Host B still holds its lease and DP2, and single-host budget returns to uncapped (0).
 	if relA := sharedCall(a, "POST", "/v3/lease/release", tokenA, leaseA, "192.0.2.10:50001", nil); relA.Code != 200 {
 		t.Fatalf("host A release failed: %d %s", relA.Code, relA.Body)
 	}
 	if a.leases[ownerA] != nil || a.leases[ownerB] == nil || a.outputs["DP2"] == nil {
 		t.Fatalf("unexpected lease/output state after A release: leases=%v outputs=%v", a.leases, a.outputs)
+	}
+	resBAlone := sharedCall(a, "GET", "/v1/status", tokenB, leaseB, "192.0.2.20:50002", nil)
+	var stBAlone Status
+	if err := json.Unmarshal(resBAlone.Body.Bytes(), &stBAlone); err != nil {
+		t.Fatal(err)
+	}
+	if stBAlone.PerOutputMaxBitrateKbps != 0 {
+		t.Fatalf("expected PerOutputMaxBitrateKbps=0 once B is the sole lease holder, got %d", stBAlone.PerOutputMaxBitrateKbps)
 	}
 }
 

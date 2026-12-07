@@ -699,7 +699,10 @@ sealed partial class MainWindow
             await ReleaseReceiverLease(client);
             if (_inventories.TryGetValue(address, out var inv))
             {
-                var cleared = inv with { Outputs = [], StreamProfile = null };
+                var otherOccupied = (inv.Outputs ?? [])
+                    .Where(o => o.Occupied || StringComparer.Ordinal.Equals(o.State, "in_use"))
+                    .ToArray();
+                var cleared = inv with { Outputs = otherOccupied, StreamProfile = null };
                 _inventories[address] = cleared;
                 if (_client == client) _box = cleared;
             }
