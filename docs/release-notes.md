@@ -6,6 +6,7 @@
 
 ### 候选版变更
 
+- 修复 Windows「接收端更新」页直接显示 Debian 包版本的问题。当前版本、可升级版本、暂存状态、安装进度和结果都使用 `v0.4.2-rc.3` 这样的发行版本。Debian 自带等待页的暂存提示也使用相同格式。系统包管理器仍显示 Debian 内部版本。
 - Windows 亮屏或解锁后优先恢复正在使用的扩展屏，并取消原有的解锁固定等待。原虚拟屏、显示模式和 Sunshine 采集均验证通过时，只重开需要恢复的串流。采集、屏幕绑定或配对需要恢复时，仍执行完整重连。
 - 接收端复用已开始的单屏硬件唤醒，保持各屏独立。新串流就绪后才撤下遮罩，锁定期间继续遮住画面。
 - Debian、Win64 和 Android 等待页显示完整候选版本。修复 Windows 更新页把已装的同一 Debian 候选版重复提示为新版，以及 Win64 和 Android 平台后缀干扰版本比较的问题。
@@ -27,6 +28,7 @@ Windows、Go、Debian 等待界面回归以及 Android 播放版构建和 Lint �
 
 ### Release candidate changes
 
+- Fixed Debian package version text in the Windows receiver update panel. The installed version, available update, staged update, installation progress, and result now use release labels such as `v0.4.2-rc.3`. The Debian standby screen uses the same format for staged updates. The system package manager continues to show Debian's internal package version.
 - Windows prioritizes displays in use after display-on or unlock and skips the former fixed unlock delay. When the original virtual display, mode, and Sunshine capture pass verification, only the affected stream restarts. Full reconnection remains available when capture, display binding, or pairing needs recovery.
 - Each receiver output joins a hardware wake already in progress. The receiver keeps the screen covered until the new stream is ready and while Windows is locked.
 - The Debian, Win64 and Android standby screens show the full candidate version. Fixed repeated update prompts for an installed Debian candidate and version comparisons affected by Win64 and Android platform suffixes.

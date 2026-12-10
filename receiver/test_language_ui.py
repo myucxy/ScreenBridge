@@ -181,11 +181,14 @@ def run(receiver, standby=False, dual=False):
                 assert "The screen stays on until the first pairing is complete" in values()
                 preference = panel.LANGUAGE_FILE.with_name("local.json")
                 preference.write_text(json.dumps({"paired": True, "state": "waiting_host", "usage": "busy",
-                                                  "pin": "004215", "current_version": "0.4.2~rc.1-1"}), encoding="utf-8")
+                                                  "pin": "004215", "current_version": "0.4.2~rc.1-1",
+                                                  "staged_update": {"version": "0.4.2~rc.2-1"}}), encoding="utf-8")
                 root.after(450, root.quit)
                 tk.Misc.mainloop(root)
                 assert "Receiver in use" in values()
                 assert any(value.startswith("v0.4.2-rc.1 · ") for value in values())
+                assert any("Update ready (v0.4.2-rc.2)" in value for value in values())
+                assert not any("~rc." in value for value in values())
                 verify_pairing_frame(canvas, "004215")
                 assert "Current output" in values()
             else:

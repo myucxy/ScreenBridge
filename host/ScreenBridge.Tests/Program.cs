@@ -1036,6 +1036,15 @@ var candidateDeb=UpdateVersion.ExtractDebVersion("screenbridge-receiver_0.4.2.rc
 Require(candidateDeb=="0.4.2~rc.1-1"&&UpdateVersion.CompareDebian(candidateDeb,"0.4.2~rc.1-1")==0&&
     UpdateVersion.CompareDebian("0.4.2-1",candidateDeb)>0,
     "Debian must recognize an installed candidate and offer the subsequent stable release");
+Require(UpdateVersion.ReceiverVersionLabel("linux","0.4.2~rc.2-1")=="v0.4.2-rc.2"&&
+    UpdateVersion.ReceiverVersionLabel("linux","0.4.2.rc.2-1")=="v0.4.2-rc.2"&&
+    UpdateVersion.ReceiverVersionLabel("linux","0.4.2~rc.3-1")=="v0.4.2-rc.3"&&
+    UpdateVersion.CompareDebian(UpdateVersion.ExtractDebVersion("screenbridge-receiver_0.4.2.rc.3-1_amd64.deb"),"0.4.2~rc.2-1")>0&&
+    UpdateVersion.ReceiverVersionLabel("linux","0.4.2-1")=="v0.4.2"&&
+    UpdateVersion.ReceiverVersionLabel("linux","0.4.2~rc.2-2")=="v0.4.2-rc.2 · r2"&&
+    UpdateVersion.ReceiverVersionLabel("windows","0.4.2-rc.2-receiver-preview")=="v0.4.2-rc.2"&&
+    UpdateVersion.ReceiverVersionLabel("android","0.4.2-rc.2-android")=="v0.4.2-rc.2",
+    "Receiver version labels must preserve the candidate stage without exposing package syntax");
 foreach(var (platform,suffix) in new[]{("windows","-receiver-preview"),("android","-android")})
 {
     var installedCandidate=UpdateVersion.ReceiverSemVer(platform,"0.4.2-rc.1"+suffix);

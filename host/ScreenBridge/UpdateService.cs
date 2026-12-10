@@ -79,10 +79,29 @@ static class UpdateVersion
             trimmed = trimmed["wyse-3040-receiver_".Length..];
         if (trimmed.EndsWith("_amd64.deb", StringComparison.Ordinal))
             trimmed = trimmed[..^"_amd64.deb".Length];
+        return NormalizeDebianAssetVersion(trimmed);
+    }
+
+    static string NormalizeDebianAssetVersion(string version) =>
         // GitHub asset names replace '~' with '.'. Keep the package's original version for comparison.
-        return System.Text.RegularExpressions.Regex.Replace(
-            trimmed.Replace(".dev", "~dev", StringComparison.Ordinal),
+        System.Text.RegularExpressions.Regex.Replace(
+            version.Replace(".dev", "~dev", StringComparison.Ordinal),
             @"^([0-9]+\.[0-9]+\.[0-9]+)\.(rc\.[0-9]+)(-[0-9]+)$", "$1~$2$3");
+
+    internal static string ReceiverVersionLabel(string? platform, string version)
+    {
+        var label = version.Trim().TrimStart('v','V');
+        if (platform is "windows" or "android") return $"v{ReceiverSemVer(platform,label)}";
+
+        label = NormalizeDebianAssetVersion(label);
+        var dash = label.LastIndexOf('-');
+        if (dash > 0 && int.TryParse(label.AsSpan(dash+1),System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,out var revision))
+        {
+            var packageRevision=revision>1?$" · r{revision}":"";
+            return $"v{label[..dash].Replace('~','-')}{packageRevision}";
+        }
+        return $"v{label.Replace('~','-')}";
     }
 
     internal static string ReceiverSemVer(string? platform, string version) => platform switch

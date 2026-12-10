@@ -53,6 +53,19 @@ def _device_badge():
     return "Debian"
 
 
+def debian_version_label(version):
+    label = str(version or "").strip().lstrip("vV")
+    if not label:
+        return ""
+    label = re.sub(r"^(\d+\.\d+\.\d+)\.(rc\.\d+)(-\d+)$", r"\1~\2\3", label)
+    label = label.replace(".dev", "~dev")
+    upstream, sep, revision = label.rpartition("-")
+    if sep and revision.isascii() and revision.isdecimal():
+        package_revision = f" · r{revision}" if int(revision) > 1 else ""
+        return f"v{upstream.replace('~', '-')}{package_revision}"
+    return f"v{label.replace('~', '-')}"
+
+
 DATA, _STATE_DIR = _resolve_dirs()
 STATE = _STATE_DIR / "settings.json"
 LANGUAGE_FILE = STATE.with_name("language")
@@ -421,10 +434,8 @@ def show_standby(fullscreen):
         canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: on_power_opt_click(cmd))
 
     def current_version_label():
-        raw = str(snapshot.get("current_version") or "").strip()
-        version, sep, revision = raw.rpartition("-")
-        label = (version if sep and revision.isdecimal() else raw).replace("~", "-").lstrip("vV")
-        return f"v{label} · {_device_badge()}" if label else _device_badge()
+        label = debian_version_label(snapshot.get("current_version"))
+        return f"{label} · {_device_badge()}" if label else _device_badge()
 
     def release_pill_info():
         rel = snapshot.get("receiver_release") if isinstance(snapshot.get("receiver_release"), dict) else None
@@ -772,7 +783,7 @@ def show_standby(fullscreen):
         if cast_note:
             footer = f"{cast_note}   ·   {footer}" if footer else cast_note
         staged_update = snapshot.get("staged_update") if isinstance(snapshot.get("staged_update"), dict) else None
-        staged_ver = staged_update.get("version") if staged_update else None
+        staged_ver = debian_version_label(staged_update.get("version")) if staged_update else ""
         if staged_ver and not snapshot.get("updating"):
             update_note = tr(f"已就绪新版本 {staged_ver} · 重启后自动升级", f"Update ready ({staged_ver}) · installs on reboot")
             footer = f"{update_note}   ·   {footer}" if footer else update_note

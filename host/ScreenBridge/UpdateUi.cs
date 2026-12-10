@@ -526,7 +526,7 @@ sealed partial class MainWindow
     {
         if (_latestRelease is null) return null;
         if (info?.Platform is "windows" or "android") return $"v{_latestRelease.CleanVersion}";
-        return _latestRelease.ReceiverDebVersion;
+        return _latestRelease.ReceiverDebVersion is { } version ? UpdateVersion.ReceiverVersionLabel("linux",version) : null;
     }
 
     void OpenLatestReleasePage()
@@ -748,10 +748,11 @@ sealed partial class MainWindow
                     Margin = new Padding(0, 2, 8, 0)
                 };
 
-                var curVer = string.IsNullOrWhiteSpace(info?.Version) ? Text("未知版本", "Unknown") : UpdateVersion.ReceiverSemVer(info.Platform, info.Version);
+                var curVer = string.IsNullOrWhiteSpace(info?.Version) ? Text("未知版本", "Unknown") : UpdateVersion.ReceiverVersionLabel(info.Platform, info.Version);
+                var stagedVer = staged is null ? null : UpdateVersion.ReceiverVersionLabel("linux",staged.Version);
                 var badgeText = needsRepair ? Text("需重新配对", "Re-pair needed") :
                     offline ? Text("离线", "Offline") :
-                    staged is not null ? $"{curVer} → {staged.Version}" :
+                    stagedVer is not null ? $"{curVer} → {stagedVer}" :
                     newer && targetVer is not null ? $"{curVer} → {targetVer}" :
                     curVer;
                 var badge = new RoundedLabel
@@ -792,11 +793,11 @@ sealed partial class MainWindow
                 {
                     statusMsg = Text("接收端正在安装更新并重载会话…", "Receiver is installing an update and reloading its session…");
                 }
-                else if (staged is not null)
+                else if (stagedVer is not null)
                 {
                     statusMsg = Text(
-                        $"已暂存新版 {staged.Version}，下次重启自动升级，也可点击下方立即安装。",
-                        $"Version {staged.Version} is staged for next reboot, or install immediately.");
+                        $"已暂存新版 {stagedVer}，下次重启自动升级，也可点击下方立即安装。",
+                        $"Version {stagedVer} is staged for next reboot, or install immediately.");
                 }
                 else if (!isDebian)
                 {
@@ -813,11 +814,11 @@ sealed partial class MainWindow
                         "当前 Debian 接收端版本尚未启用免 SSH 远程升级，请在该设备执行一次 sudo apt install 升级至新版。",
                         "This Debian receiver does not support remote OTA yet. Install a newer .deb once with sudo apt install on the device.");
                 }
-                else if (newer && _latestRelease?.ReceiverDebVersion is { } newDebVer)
+                else if (newer && targetVer is not null)
                 {
                     statusMsg = Text(
-                        $"检测到新版 {newDebVer}（优先接收端直连下载，无外网时自动由本机下载并上传）。",
-                        $"Update {newDebVer} available (direct receiver download, or automatic Windows relay when offline).");
+                        $"检测到新版 {targetVer}（优先接收端直连下载，无外网时自动由本机下载并上传）。",
+                        $"Update {targetVer} available (direct receiver download, or automatic Windows relay when offline).");
                 }
                 else
                 {
@@ -863,15 +864,14 @@ sealed partial class MainWindow
                     if (isDebian && supported)
                     {
                         var canOperate = !_updateBusy && info?.Updating != true;
-                        if (staged is not null)
+                        if (stagedVer is not null)
                         {
-                            rowActions.Controls.Add(MakeRowBtn(Text($"立即安装 {staged.Version}", $"Install {staged.Version}"), () => ApplyExistingStagedReceiverAsync(targetClient), primary: true, enabled: canOperate));
+                            rowActions.Controls.Add(MakeRowBtn(Text($"立即安装 {stagedVer}", $"Install {stagedVer}"), () => ApplyExistingStagedReceiverAsync(targetClient), primary: true, enabled: canOperate));
                             rowActions.Controls.Add(MakeRowBtn(Text("取消暂存", "Cancel staged"), () => CancelStagedReceiverAsync(targetClient), enabled: canOperate));
                         }
-                        else if (newer && _latestRelease?.ReceiverAsset is not null)
+                        else if (newer && targetVer is not null)
                         {
-                            var ver = _latestRelease.ReceiverDebVersion ?? "";
-                            rowActions.Controls.Add(MakeRowBtn(Text($"立即升级 {ver}", $"Upgrade now ({ver})"), () => StageReceiverFromReleaseAsync(targetClient, applyNow: true), primary: true, enabled: canOperate));
+                            rowActions.Controls.Add(MakeRowBtn(Text($"立即升级 {targetVer}", $"Upgrade now ({targetVer})"), () => StageReceiverFromReleaseAsync(targetClient, applyNow: true), primary: true, enabled: canOperate));
                             rowActions.Controls.Add(MakeRowBtn(Text("下次重启升级", "Stage for reboot"), () => StageReceiverFromReleaseAsync(targetClient, applyNow: false), enabled: canOperate));
                         }
                         rowActions.Controls.Add(MakeRowBtn(Text("本地 .deb…", "Local .deb…"), () => UploadLocalDebAsync(targetClient), enabled: canOperate));
@@ -1028,14 +1028,15 @@ sealed partial class MainWindow
 
     async Task StageReceiverFromReleaseAsync(BoxClient client, bool applyNow)
     {
-        if (_latestRelease is not { ReceiverAsset: { } asset } rel) return;
+        if (_latestRelease is not { ReceiverAsset: { } asset, ReceiverDebVersion: { } debVer } rel) return;
+        var versionLabel=UpdateVersion.ReceiverVersionLabel("linux",debVer);
         var address = client.Address.ToString();
         _receiverUpdateTargetAddress = address;
         if (applyNow)
         {
             var confirm = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
-                Text($"将升级接收端 {address} 至 {rel.ReceiverDebVersion}。\n接收端会话将短暂重启约 5 秒；若当前正在投屏，升级完成后将自动按原设置恢复投屏。是否继续？",
-                     $"Upgrade receiver {address} to {rel.ReceiverDebVersion}?\nThe receiver session will reload (~5s); active displays will reconnect automatically afterward. Continue?"),
+                Text($"将升级接收端 {address} 至 {versionLabel}。\n接收端会话通常需要约 5 秒重新上线，正在投屏的显示器随后会恢复。是否继续？",
+                     $"Upgrade receiver {address} to {versionLabel}?\nThe receiver normally takes about 5 seconds to return. Active displays reconnect afterward. Continue?"),
                 Text("立即升级接收端", "Update receiver now"),
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
             if (confirm != DialogResult.OK) return;
@@ -1047,7 +1048,7 @@ sealed partial class MainWindow
         RefreshUpdateUi();
         try
         {
-            await client.FetchReceiverUpdate(rel.TagName, asset.Name, rel.ReceiverDebVersion);
+            await client.FetchReceiverUpdate(rel.TagName, asset.Name, debVer);
             staged = true;
         }
         catch (BoxRequestException error) when (error.Code is "UPDATE_DOWNLOAD_UNAVAILABLE" or "HTTP 503")
@@ -1072,7 +1073,7 @@ sealed partial class MainWindow
             {
                 _receiverUpdateProgress = Text($"正在上传更新包至接收端 {address}…", $"Uploading update package to {address}…");
                 RefreshUpdateUi();
-                await client.StageReceiverUpdate(downloaded.FilePath, downloaded.AssetName, rel.ReceiverDebVersion, downloaded.SumsBytes, downloaded.SigBytes);
+                await client.StageReceiverUpdate(downloaded.FilePath, downloaded.AssetName, debVer, downloaded.SumsBytes, downloaded.SigBytes);
             }
             finally
             {
@@ -1086,8 +1087,8 @@ sealed partial class MainWindow
             if (!IsDisposed)
             {
                 _settingsStatus.Text = Text(
-                    $"已将 {rel.ReceiverDebVersion} 暂存到接收端，将在下次重启时自动升级。",
-                    $"Staged {rel.ReceiverDebVersion} on the receiver. It will install automatically on next reboot.");
+                    $"已将 {versionLabel} 暂存到接收端，将在下次重启时自动升级。",
+                    $"Staged {versionLabel} on the receiver. It will install automatically on next reboot.");
                 RefreshUpdateUi();
             }
             return;
@@ -1120,22 +1121,23 @@ sealed partial class MainWindow
         var sigBytes = await File.ReadAllBytesAsync(sigPath);
         var assetName = Path.GetFileName(debPath);
         var debVer = UpdateVersion.ExtractDebVersion(assetName);
+        var versionLabel=UpdateVersion.ReceiverVersionLabel("linux",debVer);
 
-        _receiverUpdateProgress = Text($"正在校验并上传 {assetName}…", $"Verifying and uploading {assetName}…");
+        _receiverUpdateProgress = Text($"正在校验并上传 {versionLabel}…", $"Verifying and uploading {versionLabel}…");
         RefreshUpdateUi();
         await client.StageReceiverUpdate(debPath, assetName, debVer, sumsBytes, sigBytes);
         _receiverInfo[address] = await client.Info();
         RefreshUpdateUi();
 
         var choice = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
-            Text($"已上传并校验 {debVer}。\n点击「是」立即升级并重启接收端会话；点击「否」保留为下次重启时自动升级。",
-                 $"Uploaded and verified {debVer}.\nClick Yes to install and reload the receiver now, or No to install automatically on next reboot."),
+            Text($"已上传并校验 {versionLabel}。\n点击「是」立即升级并重启接收端会话，或点击「否」在下次重启时自动升级。",
+                 $"Uploaded and verified {versionLabel}.\nClick Yes to install and reload the receiver now, or No to install automatically on next reboot."),
             Text("选择升级时机", "Choose upgrade timing"),
             MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (choice == DialogResult.Yes)
             await ApplyReceiverUpdateAndRestoreAsync(client);
         else if (!IsDisposed)
-            _settingsStatus.Text = Text($"已暂存 {debVer}，接收端下次重启将自动升级。", $"Staged {debVer} for next reboot.");
+            _settingsStatus.Text = Text($"已暂存 {versionLabel}，接收端下次重启将自动升级。", $"Staged {versionLabel} for next reboot.");
     }
 
     async Task ApplyExistingStagedReceiverAsync(BoxClient client)
@@ -1182,7 +1184,8 @@ sealed partial class MainWindow
             client.ClearLocalLease();
         }
 
-        _receiverUpdateProgress = Text($"正在安装 {apply.Version} 并等待接收端重载上线…", $"Installing {apply.Version} and waiting for receiver to come back…");
+        var installingLabel = UpdateVersion.ReceiverVersionLabel("linux",apply.Version);
+        _receiverUpdateProgress = Text($"正在安装 {installingLabel} 并等待接收端重载上线…", $"Installing {installingLabel} and waiting for receiver to come back…");
         RefreshUpdateUi();
 
         BoxInfo? latestInfo = null;
@@ -1226,11 +1229,12 @@ sealed partial class MainWindow
         }
 
         await RefreshSingleReceiverAsync(address, CancellationToken.None);
+        var finalVer = UpdateVersion.ReceiverVersionLabel("linux",latestInfo.Version ?? apply.Version);
         var restored = false;
         if (wasExtending && _pairedReceivers.ContainsKey(address))
         {
-            _receiverUpdateProgress = Text($"接收端已升级至 {latestInfo.Version ?? apply.Version}，正在按原配置恢复投屏…",
-                $"Receiver upgraded to {latestInfo.Version ?? apply.Version}. Restoring previous display streams…");
+            _receiverUpdateProgress = Text($"接收端已升级至 {finalVer}，正在按原配置恢复投屏…",
+                $"Receiver upgraded to {finalVer}. Restoring previous display streams…");
             RefreshUpdateUi();
             var previousClient = _client;
             if (_client != client) SelectReceiver(address);
@@ -1241,7 +1245,6 @@ sealed partial class MainWindow
                 SelectReceiver(previousClient.Address.ToString());
         }
 
-        var finalVer = latestInfo.Version ?? apply.Version;
         _settingsStatus.Text = restored
             ? Text($"接收端 {address} 已升级至 {finalVer} 并恢复原投屏连接。", $"Receiver {address} upgraded to {finalVer} and restored displays.")
             : Text($"接收端 {address} 已成功升级至 {finalVer}。", $"Receiver {address} upgraded to {finalVer}.");
