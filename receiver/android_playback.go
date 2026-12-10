@@ -13,20 +13,33 @@ import (
 )
 
 const androidHeartbeat = 4 * time.Second
+const androidBitrateBudget = 20000
 
 type androidPlayback struct {
-	dir      string
-	request  androidPlaybackRequest
-	deadline time.Time
+	dir       string
+	request   androidPlaybackRequest
+	deadline  time.Time
+	secondary *androidPlayback
 }
 
 type androidPlaybackRequest struct {
-	ID      string  `json:"id"`
-	Host    string  `json:"host"`
-	Peer    string  `json:"peer"`
-	Port    int     `json:"port"`
-	PIN     string  `json:"pin,omitempty"`
-	Profile Profile `json:"profile"`
+	ID      string                 `json:"id"`
+	Host    string                 `json:"host"`
+	Peer    string                 `json:"peer"`
+	Port    int                    `json:"port"`
+	PIN     string                 `json:"pin,omitempty"`
+	Profile Profile                `json:"profile"`
+	Output  string                 `json:"output,omitempty"`
+	Region  *androidPlaybackRegion `json:"region,omitempty"`
+}
+
+type androidPlaybackRegion struct {
+	X            int `json:"x"`
+	Y            int `json:"y"`
+	Width        int `json:"width"`
+	Height       int `json:"height"`
+	ParentWidth  int `json:"parent_width"`
+	ParentHeight int `json:"parent_height"`
 }
 
 type androidPlaybackReport struct {
@@ -44,6 +57,9 @@ func (p *androidPlayback) reset() error {
 		if err := os.Remove(p.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
+	}
+	if p.secondary != nil {
+		return p.secondary.reset()
 	}
 	return nil
 }
@@ -74,11 +90,29 @@ func androidProfile(profile Profile) bool {
 func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputRequest, display Display, pin string) error {
 	p := a.androidPlayback
 	peer, err := netip.ParseAddr(peerAddr)
-	if err != nil || !peer.Unmap().Is4() || len(owner) != 64 || p.request.ID != "" {
+	if err != nil || !peer.Unmap().Is4() || len(owner) != 64 {
 		return errors.New("Android playback requires an active IPv4 lease and an idle player")
 	}
 	request := androidPlaybackRequest{ID: hex.EncodeToString(controlcore.RandomBytes(16)), Host: peer.Unmap().String(),
 		Peer: owner, Port: in.VideoPort, PIN: pin, Profile: in.Profile}
+	if display.Parent != "" {
+		request.Output = in.Connector
+		for _, parent := range a.status.Displays {
+			if parent.Connector == display.Parent {
+				request.Region = &androidPlaybackRegion{display.X, display.Y, display.Current.Width, display.Current.Height, parent.Current.Width, parent.Current.Height}
+				break
+			}
+		}
+		if request.Region == nil {
+			return errors.New("split display parent not found")
+		}
+		if p.request.ID != "" {
+			p = p.secondary
+		}
+	}
+	if p == nil || p.request.ID != "" {
+		return errors.New("Android player slots are occupied")
+	}
 	data, err := json.Marshal(request)
 	if err != nil {
 		return err
@@ -104,7 +138,8 @@ func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputReques
 		outputStatus: outputStatus{Connector: in.Connector, State: state, Profile: profile},
 		owner:        owner, peer: peer.Unmap().String(),
 		request: in, display: display, done: done,
-		covered: previous != nil && previous.owner == owner && previous.covered,
+		androidPlayer: p,
+		covered:       previous != nil && previous.owner == owner && previous.covered,
 		cancel: func() {
 			if p.request.ID == request.ID {
 				_ = os.Remove(p.path("request"))
@@ -118,29 +153,30 @@ func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputReques
 
 func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {
 	p := a.androidPlayback
-	if p == nil || p.request.ID == "" {
+	if p == nil {
 		return
 	}
 	for _, session := range a.outputs {
-		if session.cancel == nil {
+		worker := session.androidPlayer
+		if session.cancel == nil || worker == nil || worker.request.ID == "" {
 			continue
 		}
 		if len(p.blockers(a.status.Displays, now)) != 0 {
 			a.stopOutputLocked(session, "PLAYER_EXIT")
-			return
+			continue
 		}
 		var report androidPlaybackReport
-		if reported, ok := p.readReport(&report); ok && report.ID == p.request.ID {
+		if reported, ok := worker.readReport(&report); ok && report.ID == worker.request.ID {
 			switch report.State {
 			case "first_frame":
-				if session.State == "starting" && !reported.After(p.deadline) {
+				if session.State == "starting" && !reported.After(worker.deadline) {
 					session.State = "streaming"
 					session.covered = false
 				}
 			case "paired":
-				if session.State == "video_pairing" && !reported.After(p.deadline) {
+				if session.State == "video_pairing" && !reported.After(worker.deadline) {
 					a.stopOutputLocked(session, "")
-					return
+					continue
 				}
 			case "pair_failed", "pair_required", "pair_transport_failed", "pair_rejected", "pair_storage_failed", "desktop_unavailable", "desktop_launch_failed", "decoder_failed", "stream_rtsp_failed", "stream_video_failed", "stream_no_video", "stream_no_frame", "stream_setup_failed", "stream_terminated", "failed", "stopped":
 				code := "PLAYER_EXIT"
@@ -176,10 +212,10 @@ func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {
 					code = "VIDEO_STREAM_TERMINATED"
 				}
 				a.stopOutputLocked(session, code)
-				return
+				continue
 			}
 		}
-		if session.State != "streaming" && !now.Before(p.deadline) {
+		if session.State != "streaming" && !now.Before(worker.deadline) {
 			code := "FIRST_FRAME_TIMEOUT"
 			if session.State == "video_pairing" {
 				code = "VIDEO_PAIR_REQUIRED"

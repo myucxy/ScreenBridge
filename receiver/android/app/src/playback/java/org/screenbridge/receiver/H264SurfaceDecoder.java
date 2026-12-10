@@ -45,13 +45,14 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
     long getIdrRequests() { return idrRequests; }
 
     static String findDecoder(int width, int height, double rate) {
+        double codecRate = Math.abs(rate - Math.rint(rate)) < 0.01 ? Math.rint(rate) : rate;
         String software = null;
         for (var entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (entry.isEncoder()) continue;
             for (String mime : entry.getSupportedTypes()) {
                 if (!AVC.equalsIgnoreCase(mime)) continue;
                 var caps = entry.getCapabilitiesForType(mime).getVideoCapabilities();
-                if (!caps.areSizeAndRateSupported(width, height, rate)) continue;
+                if (!caps.areSizeAndRateSupported(width, height, codecRate)) continue;
                 String name = entry.getName();
                 boolean hardware = Build.VERSION.SDK_INT >= 29 ? entry.isHardwareAccelerated() :
                     !name.startsWith("OMX.google.") && !name.startsWith("c2.android.");

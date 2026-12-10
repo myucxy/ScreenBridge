@@ -6,11 +6,9 @@
 
 ### 本版变更
 
-- Windows 电源计划决定何时熄屏和亮屏。普通熄屏期间保留虚拟扩展屏和布局。Windows 锁定时遮住接收端画面，并撤回本次触控访问。
-- Windows 亮屏或解锁后优先恢复正在使用的扩展屏，并取消原有的解锁固定等待。原虚拟屏、显示模式和 Sunshine 采集均验证通过时，只重开需要恢复的串流。采集、屏幕绑定或配对需要恢复时，仍执行完整重连。
-- 接收端复用已开始的单屏硬件唤醒，保持各屏独立。新串流就绪后才撤下遮罩，锁定期间继续遮住画面。
-- Windows「接收端更新」页和各接收端等待页统一显示发行版本。修复 Windows 更新页把已装的同一 Debian 候选版重复提示为新版，以及 Win64 和 Android 平台后缀干扰版本比较的问题。
-- Debian 接收端支持物理电源键唤醒，亮屏时可打开电源菜单。Win64 通过 `Ctrl+Alt+Shift+P` 打开对应菜单。
+- Windows 控制端新增「显示拆分」。支持左右和上下双区、自定义行列比例、拖动分割线，以及在九宫格里合并矩形区域。预览随修改更新，草稿可单独保存。
+- 兼容的 Android 接收端可在同一块物理屏上播放最多两路独立 Windows 扩展屏。可选 30、45、60 fps 的串流上限，两路共享 20 Mbps 码率预算。Debian 和 Win64 接收端支持拆分布局预览，播放使用整屏模式。
+- 修复「布局预设」所在设置行底边被裁切的问题。三个下拉框都按控件需要的高度排版。
 
 ### 下载与升级
 
@@ -19,21 +17,19 @@
 - `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` 用于 Android 9 及以上的 ARM64 设备。
 - `@DEBIAN_ASSET@` 用于 Debian 13 amd64 接收端，包括 Wyse 3040。
 
-本版通过正式更新渠道提供。`v0.4.1` 和 `v0.4.2` 系列候选版可升级到本版。Android 使用相同发行证书签名，可覆盖此前同签名版本。建议同时更新主控端与接收端，以获得完整的快速唤醒行为。
+这是预发布版，可从本页手动下载安装。体验实际双区串流需要同时更新 Windows 控制端和 Android 接收端。Android APK 使用现有发行证书签名，可覆盖此前同签名的正式版。
 
 ### 验证范围
 
-Windows、Go、Debian 等待界面回归以及 Android 播放版构建和 Lint 已通过。逐屏唤醒、双主机隔离和 Android 首帧相关用例通过重复竞态检测。Wyse 实机唤醒耗时、背光待机及 Android 真机联动仍待验证。AGY 因服务配额限制暂未返回独立复核结果。
+本机验证了宽、窄窗口的下拉框，以及小米 6 上的双区串流、分区触控路由、单区停止和切回整屏。小米 6 双路离屏解码测试中，30 和 45 fps 接近目标帧率，60 fps 出现明显丢帧。自定义 Windows 虚拟显示模式和更多 Android 机型仍待实测。AGY 因服务配额限制未返回本次下拉框改动的独立复核结果。
 
 ## English
 
 ### Changes
 
-- The Windows power plan controls when screens turn off and back on. Display-off preserves the virtual displays and layout. Locking Windows covers receiver video and revokes the current touch session.
-- Windows prioritizes displays in use after display-on or unlock and skips the former fixed unlock delay. When the original virtual display, mode, and Sunshine capture pass verification, only the affected stream restarts. Full reconnection remains available when capture, display binding, or pairing needs recovery.
-- Each receiver output joins a hardware wake already in progress. The receiver keeps the screen covered until the new stream is ready and while Windows is locked.
-- The Windows receiver update panel and receiver standby screens use consistent release labels. Fixed repeated update prompts for an installed Debian candidate and version comparisons affected by Win64 and Android platform suffixes.
-- The Debian physical power button can wake the display and open the power menu when the screen is on. Win64 opens its menu with `Ctrl+Alt+Shift+P`.
+- The Windows controller adds Display split with side-by-side and stacked presets, custom row and column ratios, draggable dividers, and rectangular merges on a 3 × 3 grid. The preview updates as you edit, and you can save drafts separately.
+- Compatible Android receivers can show up to two independent Windows extended displays on one physical panel. You can cap streaming at 30, 45, or 60 fps, and both streams share a 20 Mbps bitrate budget. Debian and Win64 receivers can preview split layouts and use full-screen playback.
+- Fixed clipping at the bottom of the layout preset row. All three dropdowns now use their preferred height.
 
 ### Downloads and upgrades
 
@@ -42,11 +38,11 @@ Windows、Go、Debian 等待界面回归以及 Android 播放版构建和 Lint �
 - `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` supports ARM64 devices running Android 9 or later.
 - `@DEBIAN_ASSET@` is the Debian 13 amd64 receiver package, including support for the Wyse 3040.
 
-This release is available on the stable update channel. It supports upgrades from `v0.4.1` and the `v0.4.2` release candidates. The Android APK uses the same release certificate and can install over earlier builds signed with that certificate. Update both the host and receiver for the full fast-wake behavior.
+Download and install this prerelease manually from this page. Update both the Windows controller and Android receiver for split streaming. The Android APK uses the existing release certificate and can install over earlier stable builds signed with that certificate.
 
 ### Verification scope
 
-Windows, Go, and Debian standby UI regressions passed, along with the Android playback build and Lint. Repeated race-detector runs passed for per-output wake, multi-host isolation, and the Android first-frame path. Wyse wake latency, backlight standby, and Android device testing are pending. AGY returned no independent review result due to service quota limits.
+Local checks covered the dropdowns at wide and narrow window widths, along with dual-region streaming on a Xiaomi Mi 6, per-region touch routing, stopping one region, and returning to full-screen playback. In off-screen dual-decoder tests on the Mi 6, 30 and 45 fps were close to target and 60 fps dropped noticeably more frames. Custom Windows virtual display modes and additional Android devices still need device testing. AGY did not return an independent review of the dropdown fix due to service quota limits.
 
 ## 校验与上游源码 · Verification and upstream source
 

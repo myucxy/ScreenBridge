@@ -144,6 +144,10 @@ func (a *Agent) statusForLocked(owner string) Status {
 
 func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 	s := a.snapshotLocked()
+	s.SplitPlayback = a.androidPlayback != nil && a.androidPlayback.secondary != nil
+	if a.splitOwner == owner && owner != "" {
+		s.SplitDisplays = a.logicalSplitDisplays(a.status.Displays)
+	}
 	now := time.Now()
 	s.Usage = "idle"
 	if !a.hasAnyLeaseLocked() {
@@ -305,6 +309,7 @@ func (a *Agent) hostAddressLocked() string {
 
 func (a *Agent) releaseLeaseLocked() {
 	a.clearOutputsLocked()
+	a.splitOwner, a.splitPlan = "", nil
 	a.wakeOwnerOutputsLocked("")
 	a.stopLocked("waiting_host")
 	a.lease = controlcore.Lease{}
@@ -321,6 +326,9 @@ func (a *Agent) releaseOwnerLeaseLocked(owner string) {
 	}
 	if _, ok := a.leases[owner]; ok {
 		a.clearOwnerOutputsLocked(owner)
+		if a.splitOwner == owner {
+			a.splitOwner, a.splitPlan = "", nil
+		}
 		a.wakeOwnerOutputsLocked(owner)
 		delete(a.hostSleeps, owner)
 		delete(a.leases, owner)

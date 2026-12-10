@@ -77,6 +77,16 @@ final class PlaybackBackend {
         }
     }
 
+    void start(ControlAgent.Playback request, android.view.Surface surface, Consumer<String> report) {
+        stop();
+        var session = new Session(request, report);
+        current = session;
+        PLAYER.execute(() -> {
+            try { run(session,surface); }
+            finally { if(surface!=null)surface.release(); }
+        });
+    }
+
     private void run(Session session, android.view.Surface surface) {
         if (session.canceled.get()) return;
         var request = session.request;

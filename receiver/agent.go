@@ -66,8 +66,11 @@ type Display struct {
 	LinkBad    bool   `json:"link_bad,omitempty"`
 	SharedEDID bool   `json:"shared_edid,omitempty"`
 	Sleeping   bool   `json:"sleeping,omitempty"`
+	Parent     string `json:"parent,omitempty"`
 }
 type Status struct {
+	SplitPlayback           bool              `json:"split_playback,omitempty"`
+	SplitDisplays           []Display         `json:"split_displays,omitempty"`
 	DeviceID                string            `json:"device_id"`
 	Generation              uint64            `json:"display_generation"`
 	State                   string            `json:"state"`
@@ -124,6 +127,8 @@ func videoAddress(host string, port int) (string, bool) {
 }
 
 type Agent struct {
+	splitOwner                     string
+	splitPlan                      *splitPlan
 	mu                             sync.Mutex
 	displayIOMu                    sync.Mutex // strictly outer to mu: held only during xrandr/xset/sleep, never acquired while mu is held
 	displayCommitSeq               uint64     // incremented under mu on every topology commit to prevent stale probes from overwriting newer commits
@@ -172,6 +177,7 @@ type Agent struct {
 	receiverRelease                *receiverRelease
 	receiverDownload               receiverDownload
 	touchGrant                     *touchGrant
+	splitTouchGrants               map[string]*touchGrant
 	linuxTouch                     *linuxTouchManager
 	cast                           *castManager
 	externalCast                   *CastStatus
@@ -656,6 +662,7 @@ func (a *Agent) publishLocked() {
 		Release            *receiverRelease  `json:"receiver_release,omitempty"`
 		Download           receiverDownload  `json:"receiver_download"`
 		Touch              *touchTarget      `json:"touch_target,omitempty"`
+		SplitTouch         []touchTarget     `json:"split_touch_targets,omitempty"`
 		PlayerPID          int               `json:"player_pid,omitempty"`
 		ActivePlayers      []localPlayerInfo `json:"active_players,omitempty"`
 		SleepingConnectors []string          `json:"sleeping_connectors,omitempty"`
@@ -672,6 +679,7 @@ func (a *Agent) publishLocked() {
 		Release:            a.receiverRelease,
 		Download:           a.receiverDownload,
 		Touch:              a.localTouchLocked(time.Now()),
+		SplitTouch:         a.localSplitTouchLocked(time.Now()),
 		PlayerPID:          playerPID,
 		ActivePlayers:      activePlayers,
 		SleepingConnectors: a.sleepingConnectorsLocked(),
@@ -1113,23 +1121,24 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	if route == "GET /v1/info" {
 		a.mu.Lock()
 		info := map[string]any{
-			"protocol":            "1.3",
-			"version":             agentVersion,
-			"device_id":           a.saved.DeviceID,
-			"fingerprint":         a.fingerprint,
-			"pairing":             !a.pairedLocked(),
-			"alternate_streaming": true,
-			"output_streaming":    a.supportsOutputSessions(),
-			"per_output_sharing":  a.perOutputSharingEnabled(),
-			"host_display_power":  a.power.run != nil || a.platformPlayer != "" || a.androidPlayback != nil || a.supportsOutputSessions(),
-			"exact_output_modes":  true,
-			"quality_modes":       true,
-			"short_pairing":       true,
-			"exclusive_session":   true,
-			"update_supported":    a.updateSupported(),
-			"has_bundled_player":  a.hasBundledPlayer(),
-			"updating":            a.updating,
-			"external_cast":       a.cast != nil,
+			"protocol":              "1.3",
+			"version":               agentVersion,
+			"device_id":             a.saved.DeviceID,
+			"fingerprint":           a.fingerprint,
+			"pairing":               !a.pairedLocked(),
+			"alternate_streaming":   true,
+			"output_streaming":      a.supportsOutputSessions(),
+			"per_output_sharing":    a.perOutputSharingEnabled(),
+			"host_display_power":    a.power.run != nil || a.platformPlayer != "" || a.androidPlayback != nil || a.supportsOutputSessions(),
+			"exact_output_modes":    true,
+			"split_display_preview": true,
+			"quality_modes":         true,
+			"short_pairing":         true,
+			"exclusive_session":     true,
+			"update_supported":      a.updateSupported(),
+			"has_bundled_player":    a.hasBundledPlayer(),
+			"updating":              a.updating,
+			"external_cast":         a.cast != nil,
 		}
 		if a.controlOnly {
 			playback := a.supportsOutputSessions()
@@ -1161,6 +1170,14 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if route == "POST /v3/pair/start" || route == "POST /v3/pair/finish" {
 		a.pairWithCode(w, r, route)
+		return
+	}
+	if route == "POST /v4/display/split/preview" {
+		a.handleSplitPreview(w, r)
+		return
+	}
+	if route == "PUT /v4/display/split" {
+		a.handleSplitApply(w, r)
 		return
 	}
 	if route == "POST /v3/lease/acquire" || route == "POST /v3/lease/keepalive" || route == "POST /v3/lease/release" {

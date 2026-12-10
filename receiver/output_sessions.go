@@ -43,6 +43,7 @@ type outputStatus struct {
 }
 
 type outputSession struct {
+	androidPlayer *androidPlayback
 	outputStatus
 	owner          string
 	peer           string
@@ -79,8 +80,8 @@ func (d Display) acceptsOutputProfile(p Profile) bool {
 	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && rateMatches &&
 		p.Width >= 640 && p.Width <= 3840 && p.Height >= 480 && p.Height <= 2160 && p.Width%2 == 0 && p.Height%2 == 0 &&
 		p.FPS >= 24 && p.FPS <= 75 && p.Bitrate >= 8000 && p.Bitrate <= 80000
-	if exact {
-		return true
+	if exact || d.Parent != "" {
+		return exact
 	}
 	// Keep the existing API usable for already installed Windows clients.
 	_, matches := d.match(p)
@@ -203,6 +204,9 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 	if a.touchGrant != nil && a.touchGrant.session == session {
 		a.clearTouchLocked()
 	}
+	if grant := a.splitTouchGrants[session.request.Connector]; grant != nil && grant.session == session {
+		a.removeTouchGrantLocked(grant)
+	}
 	if session.timer != nil {
 		session.timer.Stop()
 		session.timer = nil
@@ -322,7 +326,7 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 		if session.cancel == nil {
 			continue
 		}
-		actual, ok := outputTarget(displays, session.request.Connector, session.request.EDID)
+		actual, ok := a.resolveOutput(displays, session.owner, session.request.Connector, session.request.EDID)
 		if !ok || !sameOutputGeometry(actual, session.display) {
 			a.stopOutputLocked(session, "DISPLAY_CHANGED")
 		}
@@ -333,11 +337,56 @@ func (a *Agent) startOutputLocked(owner, peer, leaseID string, in outputRequest,
 	return a.startOutputWithFallbackLocked(owner, peer, leaseID, in, display, pin, false)
 }
 
+var errOutputBudget = errors.New("output bitrate budget exhausted")
+
+// The caller holds a.mu, so an additional stream cannot reserve the same remaining budget concurrently.
+func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profile, bool) {
+	if a.platformPlayer != "" {
+		return profile, true
+	}
+	budget := a.effectiveHardwareProfile().MaxBitrateKbps
+	if a.androidPlayback != nil {
+		budget = androidBitrateBudget
+		if regions := a.logicalSplitDisplays(a.status.Displays); len(regions) > 1 && slices.ContainsFunc(regions, func(d Display) bool { return d.Connector == connector }) {
+			// Leave room for every selected region, even when a sibling has yet to start.
+			profile.Bitrate = min(profile.Bitrate, budget-(len(regions)-1)*8000)
+		}
+	}
+	if budget <= 0 {
+		return profile, true
+	}
+	for conn, session := range a.outputs {
+		if conn != connector && session != nil && session.cancel != nil && session.Profile != nil {
+			budget -= session.Profile.Bitrate
+		}
+	}
+	if budget < 8000 {
+		return profile, false
+	}
+	profile.Bitrate = min(profile.Bitrate, budget)
+	return profile, true
+}
+
 func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in outputRequest, display Display, pin string, fallbackCompat bool) error {
 	if a.androidPlayback != nil {
+		if pin == "" {
+			var ok bool
+			in.Profile, ok = a.fitOutputBitrateLocked(in.Connector, in.Profile)
+			if !ok {
+				return errOutputBudget
+			}
+		}
 		return a.startAndroidOutputLocked(owner, peer, in, display, pin)
 	}
 	pairing := pin != ""
+	effectiveProfile := in.Profile
+	if !pairing {
+		var ok bool
+		effectiveProfile, ok = a.fitOutputBitrateLocked(in.Connector, in.Profile)
+		if !ok {
+			return errOutputBudget
+		}
+	}
 	config := filepath.Join(a.videoRootLocked(owner), strconv.Itoa(in.VideoPort))
 	if err := os.MkdirAll(config, 0700); err != nil {
 		return err
@@ -370,26 +419,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	videoHost := net.JoinHostPort(peer, strconv.Itoa(in.VideoPort))
 	args := []string{"pair", videoHost, "--pin", pin}
 	state := "video_pairing"
-	effectiveProfile := in.Profile
 	if !pairing {
-		if a.platformPlayer == "" {
-			hwMax := a.effectiveHardwareProfile().MaxBitrateKbps
-			if hwMax > 0 {
-				committedKbps := 0
-				for conn, s := range a.outputs {
-					if conn != in.Connector && s != nil && s.cancel != nil && s.Profile != nil {
-						committedKbps += s.Profile.Bitrate
-					}
-				}
-				capKbps := hwMax
-				if committedKbps > 0 {
-					capKbps = max(8000, hwMax-committedKbps)
-				}
-				if effectiveProfile.Bitrate > capKbps {
-					effectiveProfile.Bitrate = capKbps
-				}
-			}
-		}
 		args = streamArgumentsWithHardware(videoHost, effectiveProfile, a.platformPlayer != "", a.effectiveHardwareProfile(), fallbackCompat)
 		state = "starting"
 	}
@@ -897,7 +927,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
-	display, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
+	display, ok := a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
 	if !ok || in.Generation != a.status.Generation {
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
@@ -924,6 +954,14 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 			fail(w, 409, "PLAYER_BUSY")
 			return
 		}
+	}
+	if !pair {
+		if _, ok := a.fitOutputBitrateLocked(in.Connector, in.Profile); !ok {
+			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
+			return
+		}
+	}
+	if current := a.outputs[in.Connector]; current != nil && current.cancel != nil {
 		a.stopOutputLocked(current, "")
 	}
 	var pin string
@@ -944,6 +982,10 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		}
 	}
 	if err := a.startOutputLocked(owner, peer, leaseID, in, display, pin); err != nil {
+		if errors.Is(err, errOutputBudget) {
+			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
+			return
+		}
 		fail(w, 503, "PLAYER_START_FAILED")
 		return
 	}
@@ -966,10 +1008,15 @@ func (a *Agent) applyDisplaysLocked(displays []Display, probeOK bool) {
 	displays = a.mergeSleepingDisplaysLocked(displays, probeOK)
 	if probeOK {
 		for conn, session := range a.outputs {
-			if session.covered && !slices.ContainsFunc(displays, func(d Display) bool {
-				return d.Connector == conn && sameDisplayIdentity(d, session.display)
-			}) {
-				session.covered = false
+			if session.covered {
+				if session.display.Parent != "" {
+					actual, ok := a.resolveOutput(displays, session.owner, conn, session.display.EDIDHash)
+					session.covered = ok && sameOutputGeometry(actual, session.display)
+				} else {
+					session.covered = slices.ContainsFunc(displays, func(d Display) bool {
+						return d.Connector == conn && sameDisplayIdentity(d, session.display)
+					})
+				}
 			}
 		}
 	}

@@ -16,7 +16,7 @@ func configurePlatform(a *Agent) error {
 	a.controlOnly = true
 	a.platformPlaybackBlocker = "PREVIEW_ANDROID_CONTROL_ONLY"
 	if os.Getenv("SCREENBRIDGE_ANDROID_PLAYBACK") == "1" {
-		a.androidPlayback = &androidPlayback{dir: filepath.Join(state, "playback")}
+		a.androidPlayback = &androidPlayback{dir: filepath.Join(state, "playback"), secondary: &androidPlayback{dir: filepath.Join(state, "playback", "secondary")}}
 		if err := a.androidPlayback.reset(); err != nil {
 			return err
 		}
@@ -30,9 +30,17 @@ func androidDisplay(path string) []Display {
 	if err != nil || len(data) > 512 {
 		return nil
 	}
-	var mode Mode
-	if json.Unmarshal(data, &mode) != nil || mode.Width < 1 || mode.Width > 16384 || mode.Height < 1 || mode.Height > 16384 || mode.Rate < 1 || mode.Rate > 360 {
+	var physical struct {
+		Mode
+		WidthMM  int `json:"width_mm"`
+		HeightMM int `json:"height_mm"`
+	}
+	if json.Unmarshal(data, &physical) != nil || physical.Width < 1 || physical.Width > 16384 || physical.Height < 1 || physical.Height > 16384 || physical.Rate < 1 || physical.Rate > 360 {
 		return nil
 	}
-	return []Display{{Connector: "primary", Current: mode, Modes: []Mode{mode}, Active: true, Primary: true, Number: 1}}
+	width, height := physical.WidthMM, physical.HeightMM
+	if width < 30 || height < 30 || width > 2500 || height > 2500 {
+		width, height = 0, 0
+	}
+	return []Display{{Connector: "primary", WidthMM: width, HeightMM: height, Current: physical.Mode, Modes: []Mode{physical.Mode}, Active: true, Primary: true, Number: 1}}
 }

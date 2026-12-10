@@ -18,9 +18,10 @@ sealed record OutputSelection(string Connector, string? Edid)
 }
 
 sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool ResumeAtSignIn = false,
-    bool ResumeRequested = false, bool FollowWindows = true, bool Experimental = false)
+    bool ResumeRequested = false, bool FollowWindows = true, bool Experimental = false, DisplaySplitPlan[]? SplitPlans = null,
+    bool UseSplit = false, DisplaySplitPlan? ActiveSplitPlan = null)
 {
-    internal DisplayInfo[] Eligible(BoxStatus status)
+    DisplayInfo[] EligiblePhysical(BoxStatus status)
     {
         var occupied = (status.Outputs ?? [])
             .Where(o => o.Occupied || StringComparer.Ordinal.Equals(o.State, "in_use"))
@@ -31,6 +32,34 @@ sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool Resum
         var selected=Selected.Select(selection=>selection.Resolve(connected)).OfType<DisplayInfo>().ToHashSet();
         return connected.Where(selected.Contains).ToArray();
     }
+
+    internal DisplaySplitPlan? RequestedSplit(BoxStatus status) => UseSplit&&status.SplitPlayback
+        ? (ActiveSplitPlan is { } active ? [active] : SplitPlans ?? [])
+            .FirstOrDefault(plan=>(plan.ColumnWeights.Length>1||plan.RowWeights.Length>1)&&
+                EligiblePhysical(status).Count(plan.Matches)==1) : null;
+
+    internal DisplayInfo[] Eligible(BoxStatus status)
+    {
+        var physical=EligiblePhysical(status);
+        if(RequestedSplit(status) is not { } plan)return physical;
+        var parent=physical.First(plan.Matches);
+        try
+        {
+            var selected=plan.Calculate(parent.Current).Where(region=>region.Selected).ToArray();
+            if(selected.Length is <1 or >2||selected.Any(r=>!r.ModeSupported||r.Width>1920||r.Height>1920))return [];
+            return selected.Select(r=>{
+                var mode=new Mode(r.Width,r.Height,plan.RegionRate(parent.Current.Rate));
+                return new DisplayInfo($"{parent.Connector}~{r.Id}",0,0,mode,[mode],Active:true,X:r.X,Y:r.Y,
+                    EdidSha256:parent.EdidSha256,Number:r.Id,SharedEdid:true,Parent:parent.Connector);
+            }).ToArray();
+        }
+        catch(ArgumentException){return [];}
+    }
+
+    internal bool MatchesAppliedSplit(BoxStatus status) => RequestedSplit(status) is null
+        ? status.SplitDisplays is not {Length:>0}
+        : status.SplitDisplays is {Length:>0} confirmed && Eligible(status).Select(d=>(d.Connector,d.Current,d.X,d.Y))
+            .SequenceEqual(confirmed.Select(d=>(d.Connector,d.Current,d.X,d.Y)));
 
     internal bool Resume => ResumeAtSignIn && ResumeRequested;
 }

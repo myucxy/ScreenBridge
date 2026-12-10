@@ -9,6 +9,7 @@
         android:banner="@drawable/receiver_banner" android:enableOnBackInvokedCallback="true"
         android:theme="@style/ReceiverTheme" android:allowBackup="false"
         android:dataExtractionRules="@xml/backup_rules" android:usesCleartextTraffic="${gameStreamBootstrap}">
+        <service android:name=".SplitPlaybackService" android:exported="false" android:process=":split_player" />
         <activity android:name=".StandbyActivity" android:exported="true" android:launchMode="singleTask"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden">
             <property android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY" android:value="true" />

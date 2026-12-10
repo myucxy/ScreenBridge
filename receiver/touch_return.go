@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"slices"
+	"strings"
 	"time"
 
 	"wyse-receiver/internal/controlcore"
@@ -34,6 +36,7 @@ type touchSnapshot struct {
 
 type touchTarget struct {
 	Epoch     string `json:"epoch"`
+	Connector string `json:"connector,omitempty"`
 	PlayerPID int    `json:"player_pid,omitempty"`
 	Width     int    `json:"width"`
 	Height    int    `json:"height"`
@@ -59,8 +62,11 @@ func (a *Agent) touchCapable() bool {
 }
 
 func (a *Agent) activeTouchGrantLocked(now time.Time) *touchGrant {
-	g := a.touchGrant
-	if g == nil || !now.Before(g.until) {
+	return a.validateTouchGrantLocked(a.touchGrant, now)
+}
+
+func (a *Agent) validateTouchGrantLocked(g *touchGrant, now time.Time) *touchGrant {
+	if g == nil || !now.Before(g.until) || (a.touchGrant != g && a.splitTouchGrants[g.Connector] != g) {
 		return nil
 	}
 	lease := a.leaseForOwnerLocked(g.owner)
@@ -76,9 +82,18 @@ func (a *Agent) touchOutputLocked(owner, connector string, port int) *outputSess
 	lease := a.leaseForOwnerLocked(owner)
 	if !a.touchCapable() || lease == nil || !lease.Explicit || s == nil || s.cancel == nil || s.Profile == nil || s.request.VideoPort != port ||
 		(s.owner != "" && s.owner != owner) ||
-		s.request.Generation != a.status.Generation || len(a.status.Displays) != 1 || !a.status.Displays[0].Active ||
-		a.status.Displays[0].Connector != connector {
+		s.request.Generation != a.status.Generation || len(a.status.Displays) != 1 || !a.status.Displays[0].Active || s.covered {
 		return nil
+	}
+	parent := a.status.Displays[0].Connector
+	if connector != parent {
+		if a.androidPlayback == nil || s.display.Parent != parent {
+			return nil
+		}
+		actual, ok := a.resolveOutput(a.status.Displays, owner, connector, s.display.EDIDHash)
+		if !ok || !sameOutputGeometry(actual, s.display) {
+			return nil
+		}
 	}
 	if a.controlOnly {
 		if a.androidPlayback != nil && s.State == "streaming" || s.playerPID != 0 && s.State == "rendering_unverified" {
@@ -101,6 +116,56 @@ func (a *Agent) clearTouchLocked() {
 		close(a.touchGrant.changed)
 		a.touchGrant = nil
 	}
+}
+
+func (a *Agent) grantForTouchLocked(s *outputSession, owner, leaseID string, now time.Time) *touchGrant {
+	connector := s.request.Connector
+	var g *touchGrant
+	if s.display.Parent == "" {
+		g = a.touchGrant
+	} else {
+		g = a.splitTouchGrants[connector]
+	}
+	if a.validateTouchGrantLocked(g, now) != nil && g.session == s {
+		return g
+	}
+	if g != nil {
+		a.removeTouchGrantLocked(g)
+	}
+	g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)), Connector: connector,
+		PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
+		owner: owner, leaseID: leaseID, changed: make(chan struct{})}
+	if s.display.Parent == "" {
+		a.touchGrant = g
+	} else {
+		if a.splitTouchGrants == nil {
+			a.splitTouchGrants = make(map[string]*touchGrant)
+		}
+		a.splitTouchGrants[connector] = g
+	}
+	return g
+}
+
+func (a *Agent) removeTouchGrantLocked(g *touchGrant) {
+	if a.touchGrant == g {
+		a.clearTouchLocked()
+	} else if a.splitTouchGrants[g.Connector] == g {
+		close(g.changed)
+		delete(a.splitTouchGrants, g.Connector)
+	}
+}
+
+func (a *Agent) localSplitTouchLocked(now time.Time) []touchTarget {
+	var targets []touchTarget
+	for _, g := range a.splitTouchGrants {
+		if a.validateTouchGrantLocked(g, now) == nil {
+			a.removeTouchGrantLocked(g)
+			continue
+		}
+		targets = append(targets, g.touchTarget)
+	}
+	slices.SortFunc(targets, func(a, b touchTarget) int { return strings.Compare(a.Connector, b.Connector) })
+	return targets
 }
 
 func (a *Agent) localTouchLocked(now time.Time) *touchTarget {
@@ -139,14 +204,7 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
 		return
 	}
-	g := a.activeTouchGrantLocked(now)
-	if g == nil || g.session != s {
-		a.clearTouchLocked()
-		g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)),
-			PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
-			owner: owner, leaseID: lease.ID, changed: make(chan struct{})}
-		a.touchGrant = g
-	}
+	g := a.grantForTouchLocked(s, owner, lease.ID, now)
 	if g.polling {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "TOUCH_POLL_BUSY")
@@ -181,14 +239,14 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 		a.mu.Unlock()
 		return
 	}
-	if a.activeTouchGrantLocked(time.Now()) != g {
+	if a.validateTouchGrantLocked(g, time.Now()) != g {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
 		return
 	}
 	if time.Since(g.queuedAt) > touchFrameLifetime && len(g.frames) != 0 {
 		// Loss of continuity ends the gesture. Require a fresh down sequence.
-		a.clearTouchLocked()
+		a.removeTouchGrantLocked(g)
 		a.publishLocked()
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
@@ -233,14 +291,7 @@ func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, "TOUCH_NOT_READY")
 		return
 	}
-	g := a.activeTouchGrantLocked(now)
-	if g == nil || g.session != s {
-		a.clearTouchLocked()
-		g = &touchGrant{touchTarget: touchTarget{Epoch: hex.EncodeToString(controlcore.RandomBytes(16)),
-			PlayerPID: s.playerPID, Width: s.Profile.Width, Height: s.Profile.Height}, session: s,
-			owner: owner, leaseID: lease.ID, changed: make(chan struct{})}
-		a.touchGrant = g
-	}
+	g := a.grantForTouchLocked(s, owner, lease.ID, now)
 	if g.polling {
 		a.mu.Unlock()
 		fail(w, http.StatusConflict, "TOUCH_POLL_BUSY")
@@ -257,10 +308,8 @@ func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
 	defer func() {
 		a.mu.Lock()
 		g.polling = false
-		if a.touchGrant == g {
-			a.clearTouchLocked()
-			a.publishLocked()
-		}
+		a.removeTouchGrantLocked(g)
+		a.publishLocked()
 		a.mu.Unlock()
 	}()
 
@@ -300,14 +349,14 @@ func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
 	for {
 		a.mu.Lock()
 		now := time.Now()
-		if a.activeTouchGrantLocked(now) != g {
+		if a.validateTouchGrantLocked(g, now) != g {
 			a.mu.Unlock()
 			return
 		}
 		g.until = now.Add(touchGrantLifetime)
 		if len(g.frames) > 0 {
 			if time.Since(g.queuedAt) > touchFrameLifetime {
-				a.clearTouchLocked()
+				a.removeTouchGrantLocked(g)
 				a.publishLocked()
 				a.mu.Unlock()
 				return
@@ -350,10 +399,19 @@ func (a *Agent) acceptTouchFrame(frame touchFrame, now time.Time) {
 	defer a.mu.Unlock()
 	g := a.activeTouchGrantLocked(now)
 	if g == nil || g.Epoch != frame.Epoch {
+		g = nil
+		for _, candidate := range a.splitTouchGrants {
+			if candidate.Epoch == frame.Epoch {
+				g = a.validateTouchGrantLocked(candidate, now)
+				break
+			}
+		}
+	}
+	if g == nil || g.Epoch != frame.Epoch {
 		return
 	}
 	if len(g.frames) >= 32 {
-		a.clearTouchLocked()
+		a.removeTouchGrantLocked(g)
 		a.publishLocked()
 		return
 	}

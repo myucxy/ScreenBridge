@@ -12,6 +12,7 @@ def playerSources = layout.buildDirectory.dir('generated/moonlight/java')
 def playerBins = layout.buildDirectory.dir('generated/moonlight/lib')
 def playerNotices = layout.buildDirectory.dir('generated/moonlight/notices')
 def releaseVersion = providers.gradleProperty('screenBridgeVersion').orNull
+def splitDeviceTest = providers.gradleProperty('splitDeviceTest').map { it.toBoolean() }.orElse(false)
 int releaseCode = 6
 if (releaseVersion != null) {
     def version = releaseVersion =~ /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?$/
@@ -47,6 +48,9 @@ android {
     compileSdk 36
     buildToolsVersion '35.0.0'
     buildFeatures { buildConfig true }
+    if (splitDeviceTest.get()) {
+        buildTypes.debug.applicationIdSuffix '.splittest'
+    }
 
     defaultConfig {
         applicationId 'org.screenbridge.receiver'
@@ -57,6 +61,7 @@ android {
         // GameStream's video pairing bootstrap uses HTTP on the paired host.
         manifestPlaceholders = [gameStreamBootstrap: moonlight.isPresent() ? 'true' : 'false']
         ndk { abiFilters.addAll(arches.keySet()) }
+        if (splitDeviceTest.get()) testInstrumentationRunner 'org.screenbridge.receiver.SplitDecoderProbe'
     }
 
     compileOptions {
@@ -65,6 +70,10 @@ android {
     }
 
     sourceSets.main.jniLibs.srcDir(agentBins)
+    if (splitDeviceTest.get() && moonlight.isPresent()) {
+        sourceSets.androidTest.java.srcDir('src/splitDeviceTest/java')
+        sourceSets.androidTest.assets.srcDir(rootProject.file('../../work/android-split-probe/assets'))
+    }
     if (moonlight.isPresent()) {
         sourceSets.main.java.srcDirs('src/playback/java', playerSources)
         sourceSets.main.jniLibs.srcDir(playerBins)

@@ -59,6 +59,10 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private TextView connecting;
     private PlaybackBackend player;
     private ControlAgent.Playback currentPlayback;
+    private ControlAgent.Playback secondPlayback;
+    private SurfaceView secondSurface;
+    private TextView secondConnecting;
+    private SecondaryPlayback secondPlayer;
     private volatile boolean playerReady;
     private AlertDialog exitDialog;
     private AlertDialog orientationDialog;
@@ -67,6 +71,8 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private String requestedDownload = "";
     private String pendingInstall = "";
     private String touchEpoch = "";
+    private ControlAgent.Playback touchPlayback;
+    private SurfaceView touchSurface;
     private final AtomicInteger pendingTouch = new AtomicInteger();
     private static final long TOUCH_MOVE_INTERVAL_MS = 8L;
     private long lastMoveSentMs;
@@ -88,6 +94,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         applyOrientation();
         if (agent == null) agent = new ControlAgent(getApplicationContext());
         player = new PlaybackBackend(getApplicationContext());
+        secondPlayer = new SecondaryPlayback(this);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getSystemService(DisplayManager.class).registerDisplayListener(this, null);
         if (Build.VERSION.SDK_INT >= 33) {
@@ -108,18 +115,20 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         polling = WORKER.scheduleWithFixedDelay(() -> {
             var next = agent.snapshot(viewSession);
             var playback = agent.playback(viewSession, playerReady);
+            var secondary = agent.playback(viewSession, playerReady, true);
             runOnUiThread(() -> {
                 if (!foreground || session != viewSession) return;
                 if (!next.equals(snapshot)) {
-                    if (!next.touchEpoch().equals(snapshot.touchEpoch())) cancelTouch();
+                    if (touchPlayback != null && (next.covered() || !touchEpoch.equals(next.epochFor(touchPlayback)))) cancelTouch();
                     snapshot = next;
                     standby.update(snapshot);
                     if (snapshot.busy()) dismissOrientation();
                 }
                 updatePlayback(playback, viewSession);
+                updateSecondary(secondary,viewSession);
                 updatePlaybackCover();
                 if (!requestedDownload.isEmpty() && requestedDownload.equals(snapshot.releaseTag()) &&
-                    !snapshot.busy() && currentPlayback == null && snapshot.downloadState().equals("ready")) {
+                    !snapshot.busy() && currentPlayback == null && secondPlayback == null && snapshot.downloadState().equals("ready")) {
                     String tag = requestedDownload;
                     requestedDownload = "";
                     verifyAndInstall(tag);
@@ -132,6 +141,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         foreground = false;
         main.removeCallbacks(orientationTimeout);
         updatePlayback(null, session);
+        updateSecondary(null,session);
         dismissOrientation();
         if (exitDialog != null) exitDialog.dismiss();
         if (polling != null) polling.cancel(false);
@@ -199,13 +209,29 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         boolean rotated = current.getRotation() == Surface.ROTATION_90 || current.getRotation() == Surface.ROTATION_270;
         int width = rotated ? mode.getPhysicalHeight() : mode.getPhysicalWidth();
         int height = rotated ? mode.getPhysicalWidth() : mode.getPhysicalHeight();
-        return new ControlAgent.DisplayMode(width, height, mode.getRefreshRate());
+        var metrics = new android.util.DisplayMetrics();
+        current.getRealMetrics(metrics);
+        int widthMm = physicalSize(width, rotated ? metrics.ydpi : metrics.xdpi);
+        int heightMm = physicalSize(height, rotated ? metrics.xdpi : metrics.ydpi);
+        return new ControlAgent.DisplayMode(width, height, mode.getRefreshRate(), widthMm, heightMm);
+    }
+
+    private static int physicalSize(int pixels, float dpi) {
+        if (!Float.isFinite(dpi) || dpi < 30 || dpi > 1000) return 0;
+        int size = Math.round(25.4f * pixels / dpi);
+        return size >= 30 && size <= 2500 ? size : 0;
     }
 
     private void buildStandby() {
         if (root == null) {
             root = new FrameLayout(this);
             root.setBackgroundColor(android.graphics.Color.BLACK);
+            root.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+                if (right-left == oldRight-oldLeft && bottom-top == oldBottom-oldTop) return;
+                cancelTouch();
+                layoutRegion(currentPlayback, surface, connecting);
+                layoutRegion(secondPlayback, secondSurface, secondConnecting);
+            });
             setContentView(root);
         }
         if (standby != null) root.removeView(standby);
@@ -331,7 +357,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             surface = new SurfaceView(this);
             int viewWidth = root.getWidth(), viewHeight = root.getHeight();
             float scale = Math.min((float) viewWidth / request.width(), (float) viewHeight / request.height());
-            FrameLayout.LayoutParams bounds = viewWidth > 0 && viewHeight > 0
+            FrameLayout.LayoutParams bounds = request.region()!=null ? regionBounds(request.region()) : viewWidth > 0 && viewHeight > 0
                 ? new FrameLayout.LayoutParams(Math.round(scale * request.width()), Math.round(scale * request.height()), Gravity.CENTER)
                 : new FrameLayout.LayoutParams(-1, -1);
             root.addView(surface, 0, bounds);
@@ -341,7 +367,8 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             text.setTextColor(android.graphics.Color.WHITE);
             text.setTextSize(20);
             connecting = text;
-            root.addView(text, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            text.setGravity(Gravity.CENTER);
+            root.addView(text, request.region()!=null?regionBounds(request.region()):new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
             updatePlaybackCover();
         }
         player.update(request, surface, result -> runOnUiThread(() -> {
@@ -354,10 +381,51 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         }));
     }
 
+    private FrameLayout.LayoutParams regionBounds(ControlAgent.Region region) {
+        int width=root.getWidth(),height=root.getHeight();
+        if(width==0||height==0){var metrics=getResources().getDisplayMetrics();width=metrics.widthPixels;height=metrics.heightPixels;}
+        int x=Math.round((float)width*region.x()/region.parentWidth());
+        int y=Math.round((float)height*region.y()/region.parentHeight());
+        int right=Math.round((float)width*(region.x()+region.width())/region.parentWidth());
+        int bottom=Math.round((float)height*(region.y()+region.height())/region.parentHeight());
+        var params=new FrameLayout.LayoutParams(right-x,bottom-y,Gravity.TOP|Gravity.LEFT);
+        params.leftMargin=x;params.topMargin=y;return params;
+    }
+
+    private void layoutRegion(ControlAgent.Playback request, SurfaceView view, TextView label) {
+        if (request == null || request.region() == null || view == null) return;
+        view.setLayoutParams(regionBounds(request.region()));
+        if (label != null) label.setLayoutParams(regionBounds(request.region()));
+    }
+
+    private void updateSecondary(ControlAgent.Playback request,int viewSession) {
+        if(java.util.Objects.equals(secondPlayback,request))return;
+        if (touchSurface != null && touchSurface == secondSurface) cancelTouch();
+        secondPlayer.stop();
+        if(secondSurface!=null){root.removeView(secondSurface);secondSurface=null;}
+        if(secondConnecting!=null){root.removeView(secondConnecting);secondConnecting=null;}
+        secondPlayback=request;
+        if(request==null||request.region()==null)return;
+        if(!request.pairing()) {
+            secondSurface=new SurfaceView(this);
+            root.addView(secondSurface,0,regionBounds(request.region()));
+            secondConnecting=new TextView(localized());secondConnecting.setText(R.string.connecting);
+            secondConnecting.setGravity(Gravity.CENTER);secondConnecting.setTextColor(android.graphics.Color.WHITE);
+            root.addView(secondConnecting,regionBounds(request.region()));
+        }
+        secondPlayer.update(request,secondSurface,result->{
+            if(secondPlayback!=request||!foreground||session!=viewSession)return;
+            if(secondConnecting!=null&&result.equals("first_frame")){root.removeView(secondConnecting);secondConnecting=null;}
+            WORKER.execute(()->agent.report(viewSession,request.id(),result,true));
+        });
+    }
+
     private void updatePlaybackCover() {
-        boolean showStandby = !snapshot.covered() && (currentPlayback == null || currentPlayback.pairing());
+        boolean showStandby = !snapshot.covered() && (currentPlayback == null || currentPlayback.pairing()) &&
+            (secondPlayback==null||secondPlayback.pairing());
         standby.setVisibility(showStandby ? View.VISIBLE : View.GONE);
         if (connecting != null) connecting.setVisibility(snapshot.covered() ? View.GONE : View.VISIBLE);
+        if (secondConnecting!=null) secondConnecting.setVisibility(snapshot.covered()?View.GONE:View.VISIBLE);
     }
 
     private Context localized() {
@@ -406,7 +474,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 }
             }
         }
-        if (surface != null && connecting == null && (event.getSource() & android.view.InputDevice.SOURCE_TOUCHSCREEN)
+        if ((surface != null || secondSurface != null) && (event.getSource() & android.view.InputDevice.SOURCE_TOUCHSCREEN)
                 == android.view.InputDevice.SOURCE_TOUCHSCREEN) {
             return forwardTouch(event);
         }
@@ -417,8 +485,17 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
             cancelTouch();
-            if (edgeGesture || !foreground || !hasWindowFocus() || exitDialog != null && exitDialog.isShowing()) return true;
-            touchEpoch = snapshot.touchEpoch();
+            if (edgeGesture || !foreground || !hasWindowFocus() || snapshot.covered() || exitDialog != null && exitDialog.isShowing()) return true;
+            if (connecting == null && insideSurface(surface, event)) {
+                touchSurface = surface;
+                touchPlayback = currentPlayback;
+            } else if (secondConnecting == null && insideSurface(secondSurface, event)) {
+                touchSurface = secondSurface;
+                touchPlayback = secondPlayback;
+            }
+            if (touchPlayback == null) return true;
+            touchEpoch = snapshot.epochFor(touchPlayback);
+            if (touchEpoch.isEmpty()) { cancelTouch(); return true; }
             lastMoveSentMs = 0L;
         }
         if (touchEpoch.isEmpty()) return true;
@@ -431,8 +508,8 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             return true;
         }
         int[] origin = new int[2];
-        surface.getLocationInWindow(origin);
-        int width = surface.getWidth(), height = surface.getHeight();
+        touchSurface.getLocationInWindow(origin);
+        int width = touchSurface.getWidth(), height = touchSurface.getHeight();
         if (width < 2 || height < 2) { cancelTouch(); return true; }
         var points = new JSONArray();
         try {
@@ -462,10 +539,18 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 flushCoalescedMove();
                 lastMoveSentMs = 0L;
                 sendTouch(touchEpoch, points, false);
-                if (action == MotionEvent.ACTION_UP) touchEpoch = "";
+                if (action == MotionEvent.ACTION_UP) resetTouchTarget();
             }
         } catch (JSONException error) { cancelTouch(); }
         return true;
+    }
+
+    private static boolean insideSurface(SurfaceView view, MotionEvent event) {
+        if (view == null) return false;
+        int[] origin = new int[2];
+        view.getLocationInWindow(origin);
+        float x = event.getX() - origin[0], y = event.getY() - origin[1];
+        return x >= 0 && x < view.getWidth() && y >= 0 && y < view.getHeight();
     }
 
     private void flushCoalescedMove() {
@@ -489,9 +574,14 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private void cancelTouch() {
         clearCoalescedMove();
         lastMoveSentMs = 0L;
-        if (touchEpoch.isEmpty()) return;
-        sendTouch(touchEpoch, new JSONArray(), true);
+        if (!touchEpoch.isEmpty()) sendTouch(touchEpoch, new JSONArray(), true);
+        resetTouchTarget();
+    }
+
+    private void resetTouchTarget() {
         touchEpoch = "";
+        touchSurface = null;
+        touchPlayback = null;
     }
 
     private void sendTouch(String epoch, JSONArray points, boolean canceled) {

@@ -11,14 +11,14 @@ public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps,
     [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? QualityMode = null);
 public sealed record Mode(int Width, int Height, double Rate);
 public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mode Current, Mode[]? Modes,
-    Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false,bool Sleeping=false);
+    Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false,bool Sleeping=false,string? Parent=null);
 public sealed record ExternalCastInfo(string Protocol, string Connector, string State, string? Title = null, long StartedAt = 0);
 public sealed record CastCapabilityInfo(bool Airplay = false, bool Dlna = false, bool Available = false, string? Target = null, string? Reason = null);
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
     string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
     string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null,
     bool? PlaybackSupported=null, string[]? PlaybackBlockers=null, ExternalCastInfo? ExternalCast=null, CastCapabilityInfo? Cast=null,
-    int PerOutputMaxBitrateKbps=0);
+    int PerOutputMaxBitrateKbps=0, bool SplitPlayback=false,DisplayInfo[]? SplitDisplays=null);
 public sealed record StagedUpdateInfo(string Version, string Asset, string Sha256, string StagedAt, string Source, string? JobId = null);
 public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
 public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);
@@ -27,7 +27,7 @@ public sealed record HardwareProfileInfo(string? Vendor = null, string? VaapiDri
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
-    HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false);
+    HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false, bool SplitDisplayPreview=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
     string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false, string? PowerState = null);
 public sealed record VideoPairing(string VideoPin);
@@ -48,7 +48,8 @@ public static class Profiles
         (experimental || profile.Fps <= 60) && (display.Modes ?? []).Any(m => Supports(m,profile)) && windows.Any(m => Supports(m,profile))).ToArray();
     public static int? RecommendDpi(DisplayInfo display, Profile profile)
     {
-        if(display.WidthMm is < 50 or > 2500 || display.HeightMm is < 50 or > 2500) return null;
+        var minSize=display.Parent is null?50:10;
+        if(display.WidthMm < minSize || display.WidthMm > 2500 || display.HeightMm < minSize || display.HeightMm > 2500) return null;
         var ppi = Math.Sqrt((double)profile.Width*profile.Width+(double)profile.Height*profile.Height) /
             (Math.Sqrt((double)display.WidthMm*display.WidthMm+(double)display.HeightMm*display.HeightMm)/25.4);
         return ppi switch { <100=>100, <120=>125, <155=>150, <200=>175, _=>200 };
@@ -121,6 +122,10 @@ public sealed class BoxClient : IDisposable
         return (await response.Content.ReadFromJsonAsync<T>(Json,deadline.Token).ConfigureAwait(false)) ?? throw new InvalidOperationException(UiLanguage.Text("接收端未返回有效数据。", "The receiver returned no valid data."));
     }
     public Task<BoxInfo> Info(CancellationToken cancellation=default)=>Send<BoxInfo>(HttpMethod.Get,"/v1/info",cancellation:cancellation);
+    internal Task<SplitPreview> PreviewSplit(long generation,DisplaySplitPlan plan,CancellationToken cancellation=default)=>
+        Send<SplitPreview>(HttpMethod.Post,"/v4/display/split/preview",new {display_generation=generation,plan=plan with {Edid=plan.Edid??""}},cancellation);
+    internal Task<BoxStatus> ApplySplit(long generation,DisplaySplitPlan? plan,CancellationToken cancellation=default)=>
+        Send<BoxStatus>(HttpMethod.Put,"/v4/display/split",new {display_generation=generation,plan=plan is null?null:plan with {Edid=plan.Edid??""}},cancellation);
     public async Task<string> Pair(string pin,CancellationToken cancellation=default)
     {
         if(pin.Length!=6||!pin.All(char.IsAsciiDigit)) throw new ArgumentException(UiLanguage.Text("请输入六位连接码。", "Enter the six-digit pairing code."));

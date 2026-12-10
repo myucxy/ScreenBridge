@@ -22,6 +22,7 @@ sealed partial class MainWindow
     readonly RoundedButton _savePlan = new() { Name="SaveDisplayPlan" };
     readonly RoundedButton _disconnectAction = new() { Name="DisconnectDisplays" };
     readonly RoundedButton _refreshAction = new();
+    readonly RoundedButton _splitDisplayAction = new() { Name="SplitDisplay", AutoSize=true, Visible=false };
     readonly RoundedButton _removeReceiverAction = new() { Name="RemoveReceiver" };
     readonly RoundedButton _firstReceiverAction = new() { Name="AddFirstReceiver", AutoSize=true };
     readonly ToolTip _dashboardTips=new();
@@ -168,6 +169,8 @@ sealed partial class MainWindow
         WireAction(_refreshAction,"刷新全部","Refresh all",()=>_receiverFilter is { } addr ? RefreshSingleReceiverAsync(addr,CancellationToken.None) : RefreshAllReceiversAsync(CancellationToken.None));
         _refreshAction.AutoSize=true;
         _refreshAction.Margin=new Padding(0,0,8,0);
+        WireAction(_splitDisplayAction,"显示拆分","Display split",()=>_receiverFilter is { } addr?ShowSplitLayout(addr):Task.CompletedTask);
+        _splitDisplayAction.Margin=new Padding(0,0,8,0);
         WireAction(_headerAddReceiverButton,"+ 添加设备","+ Add receiver",ShowAddReceiver);
         _headerAddReceiverButton.Margin=Padding.Empty;
         Bind(_removeReceiverAction,"移除","Remove");
@@ -178,7 +181,7 @@ sealed partial class MainWindow
             if(target is not null) await PromptRemoveReceiver(target);
         };
         _actionButtons.Add(_removeReceiverAction);
-        headerActions.Controls.AddRange([_showAllDisplaysButton,_refreshAction,_headerAddReceiverButton,_removeReceiverAction]);
+        headerActions.Controls.AddRange([_showAllDisplaysButton,_refreshAction,_splitDisplayAction,_headerAddReceiverButton,_removeReceiverAction]);
         header.Controls.Add(headerActions,1,0);
         header.SetRowSpan(headerActions,3);
         void UpdateHeaderSummaryWidth()=>_receiverSummary.MaximumSize=new Size(Math.Max(1,header.ClientSize.Width-header.Padding.Horizontal-headerActions.Width-headerActions.Margin.Horizontal-header.LogicalToDeviceUnits(12)),0);
@@ -1001,6 +1004,8 @@ sealed partial class MainWindow
                     };
                     var disconnectItem=new ToolStripMenuItem();
                     disconnectItem.Click+=async (_,_)=>{if(!_userBusy&&_connectCancellation is null)await Act(()=>DisconnectSingleReceiverAndRefreshAsync(targetAddress),userAction:true);};
+                    var splitItem=new ToolStripMenuItem();
+                    splitItem.Click+=async (_,_)=>{if(!_userBusy&&_connectCancellation is null)await Act(()=>ShowSplitLayout(targetAddress),userAction:true);};
                     var repairItem=new ToolStripMenuItem();
                     repairItem.Click+=async (_,_)=>{if(!_userBusy&&_connectCancellation is null)await Act(()=>ShowAddReceiver(targetAddress),userAction:true);};
                     var removeItem=new ToolStripMenuItem { Tag="Danger" };
@@ -1008,6 +1013,7 @@ sealed partial class MainWindow
                     menu.Items.Add(selectItem);
                     menu.Items.Add(showAllItem);
                     menu.Items.Add(disconnectItem);
+                    menu.Items.Add(splitItem);
                     menu.Items.Add(repairItem);
                     menu.Items.Add(new ToolStripSeparator());
                     menu.Items.Add(removeItem);
@@ -1019,6 +1025,8 @@ sealed partial class MainWindow
                         showAllItem.Enabled=!busy&&_receiverFilter is not null;
                         disconnectItem.Text=UiLanguage.Text("断开此设备","Disconnect this receiver");
                         disconnectItem.Enabled=!busy&&(_outputControllers.GetValueOrDefault(targetAddress)?.Requested==true||_resumePending.Contains(targetAddress)||(_desiredConnection&&_client?.Address.ToString()==targetAddress));
+                        splitItem.Text=UiLanguage.Text("显示拆分…","Display split…");
+                        splitItem.Enabled=!busy&&CanPlanSplit(targetAddress);
                         repairItem.Text=UiLanguage.Text("重新配对…","Re-pair…");
                         repairItem.Enabled=!busy;
                         removeItem.Text=UiLanguage.Text("删除接收端…","Remove receiver…");
@@ -1116,6 +1124,7 @@ sealed partial class MainWindow
 
         if(IsAllDisplaysMode)
         {
+            _splitDisplayAction.Visible=false;
             _receiverTitle.Text=_pairedReceivers.Count==0
                 ? UiLanguage.Text("局域网扩展屏","LAN displays")
                 : UiLanguage.Text("全部显示器","All displays");
@@ -1140,6 +1149,8 @@ sealed partial class MainWindow
         else
         {
             var focusAddr=_receiverFilter!;
+            _splitDisplayAction.Visible=true;
+            _splitDisplayAction.Enabled=!_userBusy&&_connectCancellation is null&&CanPlanSplit(focusAddr);
             var focusStatus=_inventories.GetValueOrDefault(focusAddr);
             var repairReason=_repairReasons.GetValueOrDefault(focusAddr);
             var needsRepair=repairReason is not null;
@@ -1220,11 +1231,11 @@ sealed partial class MainWindow
             else
             {
                 var eligible=(pref with {Selected=sel}).Eligible(status!);
-                totalChecked+=sel.Length;
+                totalChecked+=Math.Max(sel.Length,eligible.Length);
                 onlineChecked+=eligible.Length;
                 if(eligible.Length>0)onlineTargetReceivers++;
                 var names=string.Join(", ",eligible.Length>0?eligible.Select(d=>d.Connector):sel.Select(s=>s.Connector));
-                var tag=ctrl.Requested&&ctrl.HasSelection(sel)&&ctrl.Errors.Count==0
+                var tag=ctrl.Requested&&ctrl.HasSelection(sel)&&ctrl.Errors.Count==0&&(pref with {Selected=sel}).MatchesAppliedSplit(status!)
                     ? UiLanguage.Text("已连接","connected")
                     : UiLanguage.Text("待应用","pending");
                 summaryLines.Add($"{addr} · {names} ({tag})");

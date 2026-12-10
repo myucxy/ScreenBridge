@@ -892,6 +892,14 @@ Windows 首次需按手机和权限类别授权。Windows 主动在现有固定�
   - 新增能力协商的持久 TLS NDJSON 触控流 `POST /v3/touch/stream`（`/v1/info` 广告 `touch_stream`），复用固定公钥 TLS 与独占租约鉴权，服务端逐帧设置 2 秒写超时、客户端限制单行 64 KiB 上限，旧版接收端自动无缝回退 `POST /v3/touch/poll`。
 - **独立审查留档**：Codex 高级模型独立代码审查及全部 7 项 High + 14 项 Medium 问题修复核对记录留存于 `work/agy-review/20261207-v0.3.0-codex-code-review.md`；随后补齐 Intel QSV（`qsv_preset = veryfast/medium`）与 AMD AMF（`amd_quality = speed/balanced`）低延迟编码预设、Debian `displayIOMu → mu` 两级锁将 1 秒 `xrandr` / DPMS 唤醒与 `xset q` 移出 `Agent.mu`、基于 Moonlight `Video stream is … (format 0x…)` 权威格式与 `Reinit context` 日志的实时编解码/就绪耗时遥测、显示器详情区展示硬件规格与协商编解码、以及按接收端硬件上限注水法聚合码率预算，并完成第二轮 Codex 增量复核与全部 3 High + 4 Medium + 3 Low 项修复（留存于 `work/agy-review/20261207-v0.3.0-final-polish-codex-review.md`）。
 
+## 21. 单块接收屏分区扩展（方案评审）
+
+Windows 控制端的每台接收端提供独立「显示拆分」入口。每块物理接收屏可选择原始整屏、左右或上下双区、自定义 `1:2` / `2:1` 比例及九宫格编辑模板；九宫格支持矩形合并与单区勾选。预览实时计算各区实际像素尺寸，应用时以接收端确认的父屏模式、虚拟驱动能力和并发资源准入为准。主控仅为勾选且符合条件的区域分配独立 Windows 虚拟屏，接收端按父屏内的逻辑区域放置画面。方案包含模式限制、总码率与解码并发、硬件待机归属、多主机互斥、触控、平台差异与验收步骤。 [单块接收屏分区扩展设计](split-display-design.md)
+
+Android 分区版使用独立播放器进程、Surface、首帧回执和触控授权，在同一主机租约下支持最多两个启用区域，总码率预算 20 Mbps。主控可设置 30、45、60 fps 上限，保存的草稿和连接使用的方案分别记录。MI 6 双路离屏硬解在 45 fps 和 30 fps 档通过，60 fps 档有明显丢帧。Debian 和 Win64 接收端当前可使用同一套布局预览。
+
+拆分编辑器沿用主界面的圆角卡片和深色控件。「物理显示器」「布局预设」和「串流帧率上限」按控件的首选高度排版，完整显示文字和边框。输入比例、拖动分割线与选择预设时，画布、行列像素和分区列表同步更新；比例修改保留原有勾选与列表选区。比例输入暂时不完整时，预览仍显示该轴上一次有效的边界，另一轴可继续调整。画布中的分区支持点击和 Ctrl 多选，便于定位列表和合并相邻区域。
+
 ## 22. v0.4.0 多主机按屏共享、单屏独立息屏、电源键 OSD 与双端功能同步
 
 - **多主机按屏共享协议（`X-ScreenBridge-Sharing: per-output`）**：

@@ -15,7 +15,9 @@ import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 // The activity serializes calls on one background thread.
@@ -28,16 +30,21 @@ final class ControlAgent {
     private Process process;
     private int owner;
 
-    record DisplayMode(int width, int height, double rate) { }
-    record Playback(String id, String host, String peer, int port, String pin, int width, int height, int fps, int bitrate) {
+    record DisplayMode(int width, int height, double rate, int widthMm, int heightMm) { }
+    record Region(int x,int y,int width,int height,int parentWidth,int parentHeight) { }
+    record Playback(String id, String host, String peer, int port, String pin, int width, int height, int fps, int bitrate, Region region, String output) {
         boolean pairing() { return !pin.isEmpty(); }
     }
 
     record Snapshot(boolean running, boolean online, boolean paired, boolean busy, String code,
                     List<String> addresses, DisplayMode mode, String releaseTag, String downloadState, String touchEpoch,
-                    boolean covered) {
+                    Map<String, String> splitTouchEpochs, boolean covered) {
         static Snapshot starting() {
-            return new Snapshot(true, false, false, false, "", Collections.emptyList(), null, "", "", "", false);
+            return new Snapshot(true, false, false, false, "", Collections.emptyList(), null, "", "", "", Collections.emptyMap(), false);
+        }
+
+        String epochFor(Playback playback) {
+            return playback.region() == null ? touchEpoch : splitTouchEpochs.getOrDefault(playback.output(), "");
         }
     }
 
@@ -73,7 +80,9 @@ final class ControlAgent {
         }
     }
 
-    Playback playback(int request, boolean ready) {
+    Playback playback(int request, boolean ready) { return playback(request,ready,false); }
+
+    Playback playback(int request, boolean ready, boolean secondary) {
         if (request != owner || !PlaybackBackend.BUNDLED || !playback.isDirectory() || process == null || !process.isAlive()) return null;
         try {
             File heartbeat = new File(playback, "ready.json");
@@ -83,25 +92,39 @@ final class ControlAgent {
             }
             if (!heartbeat.exists()) heartbeat.createNewFile();
             heartbeat.setLastModified(System.currentTimeMillis());
-            var command = new File(playback, "request.json");
-            if (command.length() == 0 || command.length() > 1024) return null;
+            var command = new File(secondary ? new File(playback,"secondary") : playback, "request.json");
+            if (command.length() == 0 || command.length() > 2048) return null;
             var json = new JSONObject(new String(java.nio.file.Files.readAllBytes(command.toPath()), StandardCharsets.UTF_8));
-            var profile = json.getJSONObject("profile");
-            String id = json.getString("id"), host = json.getString("host"), peer = json.getString("peer"), pin = json.optString("pin", "");
-            int port = json.getInt("port");
-            if (!id.matches("[a-f0-9]{32}") || !peer.matches("[a-f0-9]{64}") || !host.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}") ||
-                port < 48989 || port > 65514 || (port - 48989) % 32 != 0 || !pin.matches("[0-9]{0}|[0-9]{4}")) return null;
-            return new Playback(id, host, peer, port, pin, profile.getInt("width"), profile.getInt("height"), profile.getInt("fps"), profile.getInt("bitrate_kbps"));
+            return parsePlayback(json);
         } catch (IOException | JSONException error) {
             return null;
         }
     }
 
-    void report(int request, String id, String result) {
+    static Playback parsePlayback(JSONObject json) throws JSONException {
+            var profile = json.getJSONObject("profile");
+            String id = json.getString("id"), host = json.getString("host"), peer = json.getString("peer"), pin = json.optString("pin", "");
+            int port = json.getInt("port");
+            if (!id.matches("[a-f0-9]{32}") || !peer.matches("[a-f0-9]{64}") || !host.matches("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}") ||
+                port < 48989 || port > 65514 || (port - 48989) % 32 != 0 || !pin.matches("[0-9]{0}|[0-9]{4}")) return null;
+            var rect=json.optJSONObject("region");
+            Region region=rect==null?null:new Region(rect.getInt("x"),rect.getInt("y"),rect.getInt("width"),rect.getInt("height"),
+                rect.getInt("parent_width"),rect.getInt("parent_height"));
+            if(region!=null&&(region.parentWidth()<1||region.parentWidth()>1920||region.parentHeight()<1||region.parentHeight()>1920||
+                region.x()<0||region.y()<0||region.width()<1||region.height()<1||region.x()>region.parentWidth()-region.width()||
+                region.y()>region.parentHeight()-region.height()))return null;
+        String output = json.optString("output", "");
+        if (region != null && !output.matches("[A-Za-z0-9_.-]{1,64}~[1-9]")) return null;
+        return new Playback(id,host,peer,port,pin,profile.getInt("width"),profile.getInt("height"),profile.getInt("fps"),profile.getInt("bitrate_kbps"),region,output);
+    }
+
+    void report(int request, String id, String result) { report(request,id,result,false); }
+
+    void report(int request, String id, String result, boolean secondary) {
         if (request != owner) return;
         try {
             var json = new JSONObject().put("id", id).put("state", result);
-            write(new AtomicFile(new File(playback, "report.json")), json);
+            write(new AtomicFile(new File(secondary ? new File(playback,"secondary") : playback, "report.json")), json);
         } catch (IOException | JSONException error) {
             Log.w(TAG, "Could not report playback status", error);
         }
@@ -110,7 +133,8 @@ final class ControlAgent {
     void setDisplay(int request, DisplayMode mode) {
         if (request != owner) return;
         try {
-            var payload = new JSONObject().put("width", mode.width()).put("height", mode.height()).put("rate", mode.rate());
+            var payload = new JSONObject().put("width", mode.width()).put("height", mode.height()).put("rate", mode.rate())
+                .put("width_mm", mode.widthMm()).put("height_mm", mode.heightMm());
             write(display, payload);
         } catch (IOException | JSONException error) {
             Log.w(TAG, "Could not publish the current display mode", error);
@@ -140,7 +164,7 @@ final class ControlAgent {
     Snapshot snapshot(int request) {
         if (request != owner) return Snapshot.starting();
         var addresses = localAddresses();
-        if (process == null || !process.isAlive()) return new Snapshot(false, false, false, false, "", addresses, null, "", "", "", false);
+        if (process == null || !process.isAlive()) return new Snapshot(false, false, false, false, "", addresses, null, "", "", "", Collections.emptyMap(), false);
         try {
             var path = new File(state, "local.json").toPath();
             var status = new JSONObject(new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8));
@@ -148,7 +172,7 @@ final class ControlAgent {
             var mode = current == null ? null : current.optJSONObject("current");
             double rate = mode == null ? 0 : mode.optDouble("rate", 0);
             DisplayMode output = mode != null && mode.optInt("width") > 0 && mode.optInt("height") > 0 && rate > 0
-                ? new DisplayMode(mode.optInt("width"), mode.optInt("height"), rate) : null;
+                ? new DisplayMode(mode.optInt("width"), mode.optInt("height"), rate, current.optInt("width_mm"), current.optInt("height_mm")) : null;
             String code = status.optString("pin", "");
             var release = status.optJSONObject("receiver_release");
             String tag = release == null ? "" : release.optString("tag");
@@ -158,11 +182,19 @@ final class ControlAgent {
             var target = status.optJSONObject("touch_target");
             String epoch = target == null ? "" : target.optString("epoch");
             if (!epoch.matches("[0-9a-f]{32}")) epoch = "";
+            var splitEpochs = new HashMap<String, String>();
+            var splitTargets = status.optJSONArray("split_touch_targets");
+            if (splitTargets != null) for (int index = 0; index < splitTargets.length(); index++) {
+                var item = splitTargets.optJSONObject(index);
+                if (item == null) continue;
+                String key = item.optString("connector"), value = item.optString("epoch");
+                if (key.matches("[A-Za-z0-9_.-]{1,64}~[1-9]") && value.matches("[0-9a-f]{32}")) splitEpochs.put(key, value);
+            }
             var covers = status.optJSONArray("sleeping_connectors");
             return new Snapshot(true, true, status.optBoolean("paired"), "busy".equals(status.optString("usage")),
-                code.matches("[0-9]{6}") ? code : "", addresses, output, tag, downloadState, epoch, covers != null && covers.length() > 0);
+                code.matches("[0-9]{6}") ? code : "", addresses, output, tag, downloadState, epoch, splitEpochs, covers != null && covers.length() > 0);
         } catch (IOException | JSONException error) {
-            return new Snapshot(true, false, false, false, "", addresses, null, "", "", "", false);
+            return new Snapshot(true, false, false, false, "", addresses, null, "", "", "", Collections.emptyMap(), false);
         }
     }
 

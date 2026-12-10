@@ -147,14 +147,21 @@ sealed partial class MainWindow
                 {
                     var sel = OutputSelection.From(display);
                     var remote = status?.Outputs?.FirstOrDefault(o => o.Connector == display.Connector);
+                    var regions = chosen.Where(candidate => candidate.Parent == display.Connector).ToArray();
+                    var regionalStatus = (status?.Outputs ?? []).Where(output => regions.Any(region => region.Connector == output.Connector)).ToArray();
+                    var streamingRegions = regionalStatus.Count(output => output.State == "streaming");
                     var isOccupied = remote?.Occupied == true || StringComparer.Ordinal.Equals(remote?.State, "in_use");
-                    var isChecked = !isOccupied && chosen.Contains(display);
+                    var isChecked = !isOccupied && (chosen.Contains(display) || regions.Length > 0);
                     var running = !isOccupied && ctrl.Requested && (
                         remote?.State is "starting" or "rendering_unverified" or "streaming" or "video_pairing" ||
-                        activeOutputs.Any(a => a.Connector == display.Connector));
+                        regionalStatus.Any(output => output.State is "starting" or "streaming" or "video_pairing") ||
+                        activeOutputs.Any(a => a.Connector == display.Connector || regions.Any(region => region.Connector == a.Connector)));
                     var castOnDisplay = status?.ExternalCast is { State: "active" } cast && cast.Connector == display.Connector ? cast : null;
+                    var regionalError = regionalStatus.Select(output => output.LastError).FirstOrDefault(error => !string.IsNullOrEmpty(error));
                     var outputErr = isOccupied ? null : (ctrl.Errors.GetValueOrDefault(display.Connector)
                         ?? (remote?.LastError is { Length: > 0 } code ? Error(code) : null)
+                        ?? regions.Select(region => ctrl.Errors.GetValueOrDefault(region.Connector)).OfType<string>().FirstOrDefault()
+                        ?? (regionalError is null ? null : Error(regionalError))
                         ?? connectErr);
                     var canCheck = !needsRepair && !busy && !isOccupied && !blocked && outputStreaming && SelectedLayout == "extend";
                     var pendingAdd = isChecked && !running && online && canCheck && !display.LinkBad;
@@ -169,6 +176,9 @@ sealed partial class MainWindow
 
                     var dpi = Profiles.RecommendDpi(display, new Profile(mode.Width, mode.Height, (int)Math.Round(mode.Rate), 0));
                     var streamTip = remote?.StreamProfile is null ? "" : Text($"串流 {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz", $"Stream {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz");
+                    if (regions.Length > 0)
+                        streamTip = string.Join("\n", regions.Select(region => Text($"分区 {region.Number} · ", $"Region {region.Number} · ") +
+                            $"{region.Current.Width} × {region.Current.Height} @ {region.Current.Rate:0.##} fps"));
                     var scalingTip = dpi is null ? "" : Text($"推荐 Windows 缩放 {dpi}%", $"Recommended Windows scaling: {dpi}%");
                     var actualTip = native.Width > 0 && native.Height > 0
                         ? Text($"显示器原生 {native.Width} × {native.Height} @ {native.Rate:0.##} Hz", $"Panel native: {native.Width} × {native.Height} @ {native.Rate:0.##} Hz")
@@ -220,10 +230,15 @@ sealed partial class MainWindow
                         statusText = Text("暂不可播放", "Playback unavailable");
                         statusColor = ScreenBridgeTheme.Warning;
                     }
-                    else if (status?.HostDisplay == "off" && remote?.StreamProfile is not null)
+                    else if (status?.HostDisplay == "off" && (remote?.StreamProfile is not null || regions.Length > 0 && ctrl.Requested))
                     {
                         statusText = Text("随 Windows 待机", "Windows display off");
                         statusColor = ScreenBridgeTheme.Muted;
+                    }
+                    else if (regions.Length > 0 && running)
+                    {
+                        statusText = Text($"已连接 {streamingRegions}/{regions.Length} 区", $"{streamingRegions}/{regions.Length} regions connected");
+                        statusColor = streamingRegions == regions.Length ? ScreenBridgeTheme.Accent : ScreenBridgeTheme.Muted;
                     }
                     else if (remote?.State is { } st and not "paused")
                     {
@@ -366,7 +381,7 @@ sealed partial class MainWindow
 
             if (ctrl.Requested)
             {
-                if (!ctrl.HasSelection(desired)) return true;
+                if (!ctrl.HasSelection(desired) || online && status is not null && !(pref with { Selected=desired }).MatchesAppliedSplit(status)) return true;
             }
             else if (online && status is not null)
             {
@@ -821,6 +836,7 @@ sealed partial class MainWindow
             }
 
             var alreadyHealthy = ctrl.Requested && ctrl.HasSelection(selected) && ctrl.Errors.Count == 0 &&
+                prefs.MatchesAppliedSplit(status) &&
                 eligible.All(d => status.Outputs?.Any(o => o.Connector == d.Connector && o.State is "starting" or "rendering_unverified" or "streaming") == true);
             toRun.Add((address, client, status, info, prefs, eligible, !alreadyHealthy));
         }

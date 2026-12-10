@@ -25,20 +25,20 @@ sealed partial class MainWindow
     async Task ToggleReceiverTouch()
     {
         if (_touchRun is { } active) { active.Cancel(); return; }
-        if (_client is not { } client || client.TouchLeaseId is not { } lease || _multi.TouchOutput() is not { } target)
+        var controller = _multi;
+        var targets = controller.TouchOutputs();
+        if (_client is not { } client || client.TouchLeaseId is not { } lease || targets.Length == 0)
         {
             MessageBox.Show(this, Text("请先以扩展模式连接一块接收端显示器。", "First connect one receiver display in extend mode."), Text("触控回传", "Touch return"));
             return;
         }
-        var controller = _multi;
         if (MessageBox.Show(this,
-            Text($"允许 {client.Address} 在本次连接中操作其扩展屏？", $"Allow {client.Address} to control its extended display for this connection?"),
+            Text($"允许 {client.Address} 在本次连接中操作对应的扩展屏？", $"Allow {client.Address} to control its extended displays for this connection?"),
             Text("触控回传", "Touch return"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
         using var stop = new CancellationTokenSource();
         _touchRun = stop;
         _touchAccess.Text = Text("关闭接收端触控", "Stop receiver touch");
-        using var injection = new ReceiverTouchInjector();
         try
         {
             var receiverInfo = await client.Info(stop.Token);
@@ -47,6 +47,23 @@ sealed partial class MainWindow
                 MessageBox.Show(this, Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."), Text("触控回传", "Touch return"));
                 return;
             }
+            await Task.WhenAll(targets.Select(target => RunTouchOutput(target, receiverInfo.TouchStream)));
+        }
+        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException or System.Text.Json.JsonException) { }
+        finally
+        {
+            _touchRun = null;
+            if (!IsDisposed) _touchAccess.Text = Text("允许当前接收端触控", "Allow touch for the current receiver");
+        }
+
+        async Task RunTouchOutput(MultiDisplay.TouchRoute target, bool useStream)
+        {
+            using var injection = new ReceiverTouchInjector();
+            try { await ReceiveTouch(); }
+            finally { stop.Cancel(); }
+
+            async Task ReceiveTouch()
+            {
             string? epoch = null;
             bool HandleBatch(ReceiverTouchBatch batch)
             {
@@ -70,7 +87,6 @@ sealed partial class MainWindow
                 return true;
             }
 
-            var useStream = receiverInfo.TouchStream;
             while (StillAuthorized())
             {
                 if (useStream)
@@ -123,16 +139,11 @@ sealed partial class MainWindow
                 }
                 if (!HandleBatch(batch)) break;
             }
-        }
-        catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException or System.Text.Json.JsonException) { }
-        finally
-        {
-            _touchRun = null;
-            if (!IsDisposed) _touchAccess.Text = Text("允许当前接收端触控", "Allow touch for the current receiver");
+            }
         }
 
         bool StillAuthorized() => !IsDisposed && !stop.IsCancellationRequested && !_windowsPower.Locked && !_windowsPower.Asleep &&
-            _client == client && client.TouchLeaseId == lease && controller.TouchOutput() == target && ReceiverTouchInjector.OnDefaultDesktop();
+            _client == client && client.TouchLeaseId == lease && controller.TouchOutputs().SequenceEqual(targets) && ReceiverTouchInjector.OnDefaultDesktop();
     }
 }
 

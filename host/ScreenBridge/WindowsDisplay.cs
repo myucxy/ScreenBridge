@@ -309,6 +309,50 @@ static class WindowsDisplay
         return FindVirtualDisplays().Count >= count;
     }
 
+    internal static IDisposable TemporarilyActivateConfiguredDisplays(int count)
+    {
+        const uint activePaths=2, supplied=0x20, apply=0x80;
+        for (var attempt=0; attempt<3; attempt++)
+        {
+            if(GetDisplayConfigBufferSizes(activePaths,out var pathCount,out var modeCount)!=0||pathCount==0)break;
+            var paths=new DisplayPath[pathCount];
+            var modes=Marshal.AllocHGlobal(checked((int)Math.Max(1,modeCount)*64));
+            var restore=new RestoreDisplayConfiguration(modes);
+            var handedOff=false;
+            try
+            {
+                var status=QueryDisplayConfig(activePaths,ref pathCount,paths,ref modeCount,modes,0);
+                if(status==122)continue;
+                if(status!=0)break;
+                if(FindVirtualDisplays(useCache:false).Count<count)
+                {
+                    restore.Restore=()=>{
+                        if(SetDisplayConfig(pathCount,paths,modeCount,modes,supplied|apply)!=0)
+                            throw new InvalidOperationException("Could not restore the display configuration.");
+                        InvalidateDisplayCache();
+                    };
+                    if(!TryActivateConfiguredPaths(count,null))break;
+                }
+                handedOff=true;
+                return restore;
+            }
+            finally { if(!handedOff)restore.Dispose(); }
+        }
+        throw new InvalidOperationException("Could not temporarily activate two existing virtual displays.");
+    }
+
+    sealed class RestoreDisplayConfiguration(nint modes) : IDisposable
+    {
+        internal Action? Restore { get; set; }
+        public void Dispose()
+        {
+            var current=Interlocked.Exchange(ref modes,IntPtr.Zero);
+            if(current==IntPtr.Zero)return;
+            try { Restore?.Invoke(); }
+            finally { Marshal.FreeHGlobal(current); }
+        }
+    }
+
     static bool TryActivateConfiguredPaths(int count,IReadOnlyList<string>? preferredMonitorPaths)
     {
         const uint allPaths=1, invalidMode=uint.MaxValue;

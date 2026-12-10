@@ -1452,6 +1452,9 @@ sealed partial class MainWindow : Form
             await client.Presence("online",cancellation);
             if(initial.PowerState=="standby"||initial.HostDisplay=="off")await client.WakeDisplay(cancellation);
             var ready=await client.Status(cancellation);
+            var split=preferences.RequestedSplit(initial);
+            if(split is not null && preferences.RequestedSplit(ready) is null)throw new BoxRequestException("DISPLAY_CHANGED");
+            exact|=split is not null;
             if(exact)
             {
                 await _virtualDisplaySetupLock.WaitAsync(cancellation);
@@ -1479,9 +1482,29 @@ sealed partial class MainWindow : Form
                         MultiDisplay.InvalidateTopologyCache();
                         reconfigured=true;
                     }
+                    else if(missing.Length>0&&split is not null)
+                        throw new InvalidOperationException(Text("需要在屏桥中连接一次，为分区添加准确的虚拟屏分辨率。", "Connect once in ScreenBridge to prepare the exact virtual display modes for these regions."));
                 }
                 finally { _virtualDisplaySetupLock.Release(); }
                 if(reconfigured)ready=await client.Status(cancellation);
+            }
+            if(split is not null && preferences.RequestedSplit(ready) is null)throw new BoxRequestException("DISPLAY_CHANGED");
+            if(split is not null)
+            {
+                var outputs=preferences.Eligible(ready);
+                var exactProfiles=outputs.Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>().ToArray();
+                var available=WindowsDisplay.FindVirtualDisplays(useCache:false).Select(WindowsDisplay.Modes).ToArray();
+                if(outputs.Length==0||exactProfiles.Length!=outputs.Length)throw new BoxRequestException("MODE_UNSUPPORTED");
+                var candidates=exactProfiles.Select(profile=>Enumerable.Range(0,available.Length)
+                    .Where(index=>available[index].Any(mode=>Profiles.Supports(mode,profile))).ToArray()).ToArray();
+                if(available.Length<needed||candidates.Any(matches=>matches.Length==0)||
+                    candidates.SelectMany(matches=>matches).Distinct().Count()<outputs.Length)
+                    throw new InvalidOperationException(Text("Windows 虚拟屏尚未提供所选分区的准确分辨率和刷新率。", "The Windows virtual displays do not yet offer the exact size and refresh rate of the selected regions."));
+            }
+            if(ready.SplitPlayback&&(split is not null||ready.SplitDisplays is {Length:>0}))
+            {
+                ready=await client.ApplySplit(ready.DisplayGeneration,split,cancellation);
+                if(!preferences.MatchesAppliedSplit(ready))throw new BoxRequestException("DISPLAY_CHANGED");
             }
             SetStatus(()=>Text("正在启动所选显示器的串流。","Starting streams for the selected displays."));
             var receiverInfo=_receiverInfo.GetValueOrDefault(client.Address.ToString());

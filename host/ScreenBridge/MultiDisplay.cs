@@ -61,26 +61,33 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
 
     internal bool Requested => _requested;
 
-    internal (string Connector,int Port,WindowsDisplay.Target Target)? TouchOutput()
+    internal sealed record TouchRoute(string Connector, int Port, WindowsDisplay.Target Target);
+
+    internal TouchRoute[] TouchOutputs()
     {
-        if (!_requested || _running.Count != 1) return null;
-        var output = _running.Values.Single();
-        if (!output.Capture.Running || string.IsNullOrWhiteSpace(output.Target.MonitorId)) return null;
+        if (!_requested || _running.Count == 0 || _running.Count > 1 &&
+            (_platform != "android" || _running.Keys.Any(connector => !connector.Contains('~')))) return [];
         // Always read fresh uncached Windows display topology for touch injection authorization
         // so stale rectangles can never route synthetic touch onto a physical or primary monitor.
         var live = WindowsDisplay.FindVirtualDisplays(useCache: false);
         var physical = WindowsDisplay.FindPhysicalDisplays(useCache: false);
-        var targets = live.Where(item =>
-            StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,output.Target.MonitorId) &&
-            StringComparer.OrdinalIgnoreCase.Equals(item.Name,output.Target.Name)).ToArray();
-        if (targets.Length != 1) return null;
-        var target = targets[0];
         var primaryBounds = Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
-        if (target.Bounds.Width < 2 || target.Bounds.Height < 2 ||
-            (!primaryBounds.IsEmpty && target.Bounds.IntersectsWith(primaryBounds)) ||
-            live.Any(screen => screen != target && screen.Bounds.IntersectsWith(target.Bounds)) ||
-            physical.Any(screen => screen.Bounds.IntersectsWith(target.Bounds))) return null;
-        return (output.Route.Connector,output.Route.VideoPort,target);
+        var routes = new List<TouchRoute>();
+        foreach (var output in _running.Values.OrderBy(route => route.Route.Connector, StringComparer.Ordinal))
+        {
+            if (!output.Capture.Running || string.IsNullOrWhiteSpace(output.Target.MonitorId)) return [];
+            var targets = live.Where(item =>
+                StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,output.Target.MonitorId) &&
+                StringComparer.OrdinalIgnoreCase.Equals(item.Name,output.Target.Name)).ToArray();
+            if (targets.Length != 1) return [];
+            var target = targets[0];
+            if (target.Bounds.Width < 2 || target.Bounds.Height < 2 ||
+                (!primaryBounds.IsEmpty && target.Bounds.IntersectsWith(primaryBounds)) ||
+                live.Any(screen => screen != target && screen.Bounds.IntersectsWith(target.Bounds)) ||
+                physical.Any(screen => screen.Bounds.IntersectsWith(target.Bounds))) return [];
+            routes.Add(new(output.Route.Connector,output.Route.VideoPort,target));
+        }
+        return [..routes];
     }
 
     internal IReadOnlyList<ActiveOutputInfo> ActiveOutputs()
@@ -399,7 +406,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         Func<bool>? canResume=null)
     {
         cancellation.ThrowIfCancellationRequested();
-        var displays = _preferences.Eligible(status);
+        if (!_preferences.MatchesAppliedSplit(status)) return;
+        var displays = _preferences.RequestedSplit(status) is not null ? status.SplitDisplays ?? [] : _preferences.Eligible(status);
         var bindings = LoadBindings(status.DeviceId, displays, sources.Virtual);
         var qualityMode = _supportsQualityModes
             ? StreamingPerformanceStore.ToProfileHint(StreamingPerformanceStore.Read(settings))

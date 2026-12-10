@@ -59,6 +59,154 @@ if(args.Contains("--marker"))
 
 static void Require(bool condition, string message) { if(!condition) throw new Exception(message); }
 
+if(args is ["--android-split-lan",var phoneIp,var testRoot])
+{
+    using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(3));
+    var ct=deadline.Token;
+    var address=IPAddress.Parse(phoneIp);
+    var code=await Console.In.ReadLineAsync(ct)??throw new InvalidOperationException("Test pairing code is required");
+    var identity=await ShortPairing.Pair(testRoot,address,code,ct);
+    using var client=new BoxClient(phoneIp,identity.Fingerprint!,identity.Token!);
+    var initial=await client.Status(ct);
+    Require(initial.SplitPlayback&&initial.PlaybackSupported==true&&initial.Display.Current is { Width:1920,Height:1080 },
+        "The Android test app must be foreground, playback-ready, and in 1920×1080 landscape");
+    var splitPlan=DisplaySplitPlan.Create(initial.Display,2,1) with {ColumnWeights=[1,2], PlaybackFps=45};
+    var preview=await client.PreviewSplit(initial.DisplayGeneration,splitPlan,ct);
+    Require(preview.Regions.Select(region=>region.Width).SequenceEqual([640,1280]),"Unexpected preview geometry");
+    using var topology=WindowsDisplay.TemporarilyActivateConfiguredDisplays(2);
+    var targets=WindowsDisplay.FindVirtualDisplays(useCache:false).Take(2).ToArray();
+    Require(targets.Length==2&&targets.All(target=>!target.Bounds.IsEmpty)&&!targets[0].Bounds.IntersectsWith(targets[1].Bounds),
+        "Two active independent virtual Windows displays are needed for LAN playback");
+    var physical=WindowsDisplay.FindPhysicalDisplays(useCache:false);
+    Require(targets.All(target=>physical.All(display=>!target.Bounds.IntersectsWith(display.Bounds))),
+        "Test capture must be isolated from the physical desktop");
+    var setup=new SetupPayload(testRoot);
+    var windowsInventory=await setup.ReadDisplayOutputs();
+    var captures=targets.Select(target=>SetupPayload.FindOutput(windowsInventory,target.MonitorId,target.Name)??Guid.Empty).ToArray();
+    Require(captures.Distinct().Count()==2&&captures.All(id=>id!=Guid.Empty),"Could not match both virtual displays to independent Sunshine outputs");
+    var ports=new[]{49149,49181};
+    using var first=new ManagedCapture(testRoot);
+    using var second=new ManagedCapture(testRoot);
+    var workers=new[]{first,second};
+    var markerReady=new TaskCompletionSource<ApplicationContext>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var markerThread=new Thread(()=>{
+        using var application=new ApplicationContext();
+        var colors=new[]{Color.Crimson,Color.LimeGreen};
+        var windows=targets.Select((target,i)=>new Form {FormBorderStyle=FormBorderStyle.None,StartPosition=FormStartPosition.Manual,
+            Bounds=target.Bounds,TopMost=true,ShowInTaskbar=false,BackColor=colors[i]}).ToArray();
+        try
+        {
+            foreach(var window in windows) { window.Show(); window.Update(); }
+            application.MainForm=windows[0];
+            markerReady.TrySetResult(application);
+            Application.Run(application);
+        }
+        catch(Exception error) { markerReady.TrySetException(error); }
+        finally { foreach(var window in windows)window.Dispose(); }
+    }){IsBackground=true};
+    markerThread.SetApartmentState(ApartmentState.STA);
+    markerThread.Start();
+    var markers=await markerReady.Task.WaitAsync(ct);
+    async Task<BoxStatus> WaitFor(Func<BoxStatus,bool> ready, TimeSpan timeout)
+    {
+        var elapsed=System.Diagnostics.Stopwatch.StartNew();
+        do
+        {
+            var value=await client.Status(ct);
+            if(ready(value))return value;
+            var errors=(value.Outputs??[]).Where(output=>!string.IsNullOrEmpty(output.LastError)).Select(output=>output.LastError).ToArray();
+            Require(errors.Length==0,string.Join(", ",errors));
+            await Task.Delay(250,ct);
+        }while(elapsed.Elapsed<timeout);
+        throw new InvalidOperationException("Receiver did not reach the expected output state");
+    }
+    bool Active(BoxStatus status,string connector) => status.Outputs?.Any(output=>output.Connector==connector&&output.State=="streaming")==true;
+    async Task CheckTouch(DisplayLayoutPlan.Route route,string lease,int expectedY,CancellationToken testCancellation)
+    {
+        await foreach(var batch in client.StreamTouchAsync(route.Connector,route.VideoPort,lease,testCancellation))
+        {
+            var contacts=(batch.Frames??[]).SelectMany(frame=>frame.Contacts);
+            if(contacts.Any(point=>Math.Abs(point.X-32768)<600&&Math.Abs(point.Y-expectedY)<600))return;
+        }
+        throw new InvalidOperationException("Touch stream ended without its expected regional contact");
+    }
+    try
+    {
+        await client.AcquireLease(ct);
+        await client.Presence("online",ct);
+        var status=await client.Status(ct);
+        status=await client.ApplySplit(status.DisplayGeneration,splitPlan,ct);
+        var regions=status.SplitDisplays??[];
+        Require(regions.Length==2&&regions[1].X==640&&regions.All(region=>region.Current.Rate==45),"Receiver did not commit the requested split");
+        Console.WriteLine("LAN: paired, leased and committed 640×1080 + 1280×1080 at 45 fps");
+        var routes=regions.Select((region,i)=>new DisplayLayoutPlan.Route(region.Connector,region.EdidSha256,captures[i],
+            DisplayLayoutPlan.ExactProfile(region)!,ports[i])).ToArray();
+        for(var i=0;i<routes.Length;i++)
+        {
+            var route=routes[i];
+            var root=Path.Combine(testRoot,"video",route.VideoPort.ToString());
+            Directory.CreateDirectory(root);
+            var source=Path.Combine(testRoot,"capture");
+            File.Copy(Path.Combine(source,"sunshine.exe"),Path.Combine(root,"sunshine.exe"),true);
+            foreach(var asset in Directory.EnumerateFiles(Path.Combine(source,"assets"),"*",SearchOption.AllDirectories))
+            {
+                var destination=Path.Combine(root,Path.GetRelativePath(source,asset));
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                File.Copy(asset,destination,true);
+            }
+            await workers[i].Start(route.CaptureId,SetupPayload.CaptureHash,address,route.VideoPort,root,ct);
+            var serviceCert=workers[i].ServiceBacked?CaptureService.SlotCertPath(route.VideoPort):null;
+            var pairing=new ManagedVideoPairing(Path.Combine(root,"config"),route.VideoPort,serviceCert);
+            await pairing.Ensure(address,status.DeviceId,()=>client.PairOutput(status.DisplayGeneration,route,ct),ct);
+            await WaitFor(value=>value.Outputs?.Any(output=>output.Connector==route.Connector&&output.State=="video_pairing")!=true,TimeSpan.FromSeconds(10));
+            await client.ApplyOutput(status.DisplayGeneration,route,ct);
+            await WaitFor(value=>Active(value,route.Connector),TimeSpan.FromSeconds(29));
+            Console.WriteLine($"LAN: first frame confirmed for region {regions[i].Number}");
+        }
+        await WaitFor(value=>routes.All(route=>Active(value,route.Connector)),TimeSpan.FromSeconds(6));
+        Console.WriteLine("LAN: both regions streaming simultaneously");
+        var lease=client.TouchLeaseId??throw new InvalidOperationException("Test lease is missing");
+        using(var touchTimeout=CancellationTokenSource.CreateLinkedTokenSource(ct))
+        {
+            touchTimeout.CancelAfter(TimeSpan.FromSeconds(20));
+            var touchChecks=Task.WhenAll(CheckTouch(routes[0],lease,32768,touchTimeout.Token),
+                CheckTouch(routes[1],lease,16384,touchTimeout.Token));
+            Console.WriteLine("LAN: ready for separate touch markers");
+            await touchChecks;
+        }
+        Console.WriteLine("LAN: both physical touch markers reached their correct independent routes");
+        await client.StopOutput(routes[0].Connector,ct);
+        await WaitFor(value=>!Active(value,routes[0].Connector)&&Active(value,routes[1].Connector),TimeSpan.FromSeconds(5));
+        Console.WriteLine("LAN: stopping region 1 left region 2 streaming");
+        await client.HostDisplayPower(HostDisplayState.Locked,lease,ct);
+        await WaitFor(value=>routes.All(route=>!Active(value,route.Connector)),TimeSpan.FromSeconds(8));
+        await client.HostDisplayPower(HostDisplayState.On,lease,ct);
+        await client.ApplyOutput(status.DisplayGeneration,routes[1],ct);
+        await WaitFor(value=>Active(value,routes[1].Connector),TimeSpan.FromSeconds(29));
+        Console.WriteLine("LAN: region 2 recovered after host lock/unlock");
+        var grid=DisplaySplitPlan.Create(initial.Display,3,3).Merge([1,4,7]).Merge([2,3,5,6,8,9]) with {PlaybackFps=45};
+        status=await client.ApplySplit(status.DisplayGeneration,grid,ct);
+        Require((status.SplitDisplays??[]).Select(region=>(region.Connector,region.Current,region.X,region.Y))
+            .SequenceEqual(regions.Select(region=>(region.Connector,region.Current,region.X,region.Y))),"Nine-grid merges changed equivalent region geometry");
+        foreach(var route in routes)await client.ApplyOutput(status.DisplayGeneration,route,ct);
+        await WaitFor(value=>routes.All(route=>Active(value,route.Connector)),TimeSpan.FromSeconds(29));
+        Console.WriteLine("LAN: equivalent nine-grid merges streamed on both existing routes");
+        status=await client.ApplySplit(status.DisplayGeneration,null,ct);
+        Require(status.SplitDisplays is not {Length:>0}&&status.Outputs is not {Length:>0}&&status.Display.Connector==initial.Display.Connector,
+            "Returning to full display left split routes behind");
+        Console.WriteLine("LAN: returning to full-display mode removed both split routes");
+    }
+    finally
+    {
+        using var releaseTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        try { await client.Unpair(releaseTimeout.Token); }
+        catch(Exception error) when(error is HttpRequestException or OperationCanceledException) { }
+        markers.MainForm?.BeginInvoke(markers.ExitThread);
+        markerThread.Join(TimeSpan.FromSeconds(3));
+    }
+    return;
+}
+
 if(args is ["--pairing-loopback",var localStatus])
 {
     using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(70));
@@ -754,6 +902,149 @@ var reused=reservations.Bind("receiver-c",[screen],virtuals,[]);
 Require(stillConnected.Single()==deskA.Single(binding=>binding.Connector==screen.Connector)&&reused.Length==1,
     "The released screen should be available to another receiver without moving the surviving display");
 var savedOptions=new ReceiverPreferences([OutputSelection.From(display2)],ResumeAtSignIn:true,ResumeRequested:true);
+{
+    var panel=new DisplayInfo("DP1",500,300,new Mode(2560,1440,60),[new Mode(2560,1440,60)],Active:true,EdidSha256:"panel");
+    var split=DisplaySplitPlan.Create(panel,2,1) with {ColumnWeights=[1,2]};
+    var regions=split.Calculate(panel.Current);
+    Require(regions[0].Width==854&&regions[1].Width==1706&&regions[1].X==854&&regions.All(r=>r.ModeSupported),
+        "1:2 split geometry must use shared even boundaries");
+    var small=split.Calculate(new Mode(1366,768,60));
+    Require(small[0].Width==456&&!small[0].ModeSupported&&small[1].Width==910,"Unsupported small split must remain visible in the preview");
+    var odd=split.Calculate(new Mode(1367,769,60));
+    Require(odd.Sum(r=>r.Width)==1366&&odd.All(r=>r.Height==768),"Odd parent must leave an explicit pixel border");
+    var grid=DisplaySplitPlan.Create(panel,3,3);
+    var cells=grid.Calculate(panel.Current);
+    Require(cells.Length==9&&cells[1].Width==852&&cells[3].Y==480&&DisplaySplitPlan.MinimumBitrate(cells)==72000,
+        "Nine-grid geometry or bitrate floor is inconsistent");
+    var merged=grid.Merge([1,4,7]).Merge([2,3,5,6,8,9]);
+    Require(merged.Calculate(panel.Current).SequenceEqual(regions),"Rectangular grid merges must reproduce the same split geometry");
+    var separate=merged.Split(1);
+    Require(separate.Calculate(panel.Current).Length==4,"Separating merged slots must restore their cells");
+    try { grid.Merge([1,2,4]);throw new Exception("L-shaped merge accepted"); }catch(ArgumentException){}
+    var serialized=JsonSerializer.Serialize(savedOptions with {SplitPlans=[split]});
+    var restored=JsonSerializer.Deserialize<ReceiverPreferences>(serialized)!;
+    Require(restored.SplitPlans is { Length:1 }&&restored.SplitPlans[0].Calculate(panel.Current).SequenceEqual(regions)&&restored.Selected!.SequenceEqual(savedOptions.Selected!),
+        "Split draft must persist independently of the current display selection");
+    var mode=new Mode(1920,1080,60);
+    var phone=panel with { Connector="android-panel", Current=mode, Modes=[mode] };
+    var phonePlan=DisplaySplitPlan.Create(phone,2,1) with {ColumnWeights=[1,2]};
+    var phoneStatus=new BoxStatus("phone",1,"waiting_host",phone,null,null,null,true,null,null,[phone],SplitPlayback:true);
+    var applied=new ReceiverPreferences([OutputSelection.From(phone)],SplitPlans:[phonePlan with {ColumnWeights=[1,1]}],UseSplit:true,ActiveSplitPlan:phonePlan);
+    var selectedRegions=applied.Eligible(phoneStatus);
+    Require(selectedRegions.Select(region=>region.Current.Width).SequenceEqual([640,1280])&&selectedRegions.All(region=>region.Parent==phone.Connector),
+        "An edited draft must not replace the committed region widths");
+    Require(!applied.MatchesAppliedSplit(phoneStatus)&&applied.MatchesAppliedSplit(phoneStatus with {SplitDisplays=selectedRegions})&&
+        !applied.MatchesAppliedSplit(phoneStatus with {SplitDisplays=[selectedRegions[0],selectedRegions[1] with {X=642}]}),
+        "Playback must use receiver-confirmed geometry and reject shifted or missing acknowledgements");
+    using(var dialog=new DisplaySplitDialog("192.0.2.10",[panel],[],32000,false,_=>Task.FromResult<SplitPreview?>(null),Control.DefaultFont,SystemIcons.Application))
+    {
+        dialog.Show();Application.DoEvents();
+        var preset=Children(dialog).OfType<ComboBox>().Single(c=>c.Name=="SplitPreset");
+        var columns=Children(dialog).OfType<TextBox>().Single(c=>c.Name=="SplitColumns");
+        var rows=Children(dialog).OfType<TextBox>().Single(c=>c.Name=="SplitRows");
+        var pixels=Children(dialog).OfType<Label>().Single(c=>c.Name=="SplitColumnPixels");
+        var canvas=Children(dialog).OfType<SplitLayoutCanvas>().Single();
+        var gridView=Children(dialog).OfType<DataGridView>().Single(c=>c.Name=="SplitRegions");
+        var save=Children(dialog).OfType<Button>().Single(c=>c.Name=="SaveSplitPlan");
+        Require(preset is DarkComboBox&&!columns.Enabled&&!rows.Enabled,"Split dialog should use the dashboard theme and disable single-axis inputs");
+        preset.SelectedIndex=2;
+        Require(gridView.Rows.Count==2&&gridView.Rows[0].Cells[2].Value?.ToString()=="854 × 1440"&&pixels.Text=="854 / 1706 px"&&columns.Enabled&&!rows.Enabled,
+            "Ratio preset must update editors, segment pixels and preview rows");
+        gridView.Rows[1].Cells[0].Value=false;
+        gridView.ClearSelection();gridView.Rows[1].Selected=true;
+        columns.Text="2：4";
+        Require(preset.SelectedIndex==2&&ReferenceEquals(gridView.SelectedRows[0],gridView.Rows[1]),
+            "Equivalent ratios should recognize the preset and keep the selected row");
+        columns.Text="0:2";
+        Require(!save.Enabled&&pixels.Text=="854 / 1706 px"&&gridView.Rows[0].Cells[2].Value?.ToString()=="854 × 1440",
+            "Invalid ratio should pause saving and retain the last valid preview");
+        columns.Text="1:3";
+        Require(save.Enabled&&preset.SelectedIndex==7&&gridView.Rows[0].Cells[2].Value?.ToString()=="640 × 1440"&&pixels.Text=="640 / 1920 px",
+            "Custom ratio edit must immediately calculate the mode and refresh its preset label");
+        void Mouse(string method,MouseButtons button,int x,int y)=>typeof(SplitLayoutCanvas).GetMethod(method,
+            System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)!.Invoke(canvas,[new MouseEventArgs(button,1,x,y,0)]);
+        var box=canvas.Viewport();
+        int x=(int)Math.Round(box.Left+box.Width/4), y=(int)Math.Round(box.Top+box.Height/2);
+        Mouse("OnMouseDown",MouseButtons.Left,x,y);
+        Mouse("OnMouseMove",MouseButtons.Left,(int)Math.Round(box.Left+box.Width/2),y);
+        Mouse("OnMouseUp",MouseButtons.Left,(int)Math.Round(box.Left+box.Width/2),y);
+        var draft=dialog.Plans.Single();
+        var width=draft.Calculate(panel.Current)[0].Width;
+        Require(width is >1240 and <1320&&columns.Text==string.Join(':',draft.ColumnWeights)&&pixels.Text==$"{width} / {2560-width} px"&&
+            gridView.Rows[0].Cells[2].Value?.ToString()==$"{width} × 1440"&&!draft.Slots[1].Selected&&gridView.Rows[1].Selected,
+            "Dragging must commit the same ratio and pixel sizes to every view without changing checked or selected rows");
+        Mouse("OnMouseDown",MouseButtons.Left,(int)Math.Round(box.Left+box.Width/5),y);
+        Require(gridView.SelectedRows.Count==1&&gridView.Rows[0].Selected&&!dialog.Plans.Single().Slots[1].Selected,
+            "Clicking a canvas region must select its row without toggling the playback checkbox");
+        preset.SelectedIndex=3;
+        Require(!dialog.Plans.Single().Slots[1].Selected,"A ratio preset on the same layout must keep the playback selection");
+        preset.SelectedIndex=6;
+        Require(gridView.Rows.Count==9,"Nine-grid preset must expose nine regions");
+        columns.Text="1:";
+        rows.Text="1:2:1";
+        Require(!save.Enabled&&gridView.Rows[0].Cells[2].Value?.ToString()=="854 × 360",
+            "A valid row ratio must move immediately while an unrelated column edit is incomplete");
+        columns.Text="1:1:1";
+        Require(save.Enabled,"Completing the remaining ratio must re-enable saving");
+        gridView.ClearSelection();foreach(var index in new[]{0,3,6})gridView.Rows[index].Selected=true;
+        Children(dialog).OfType<Button>().Single(c=>c.Name=="MergeSplitRegions").PerformClick();
+        Require(gridView.Rows.Count==7&&dialog.Plans.Single().Slots.Any(slot=>slot.Rows==3&&slot.Columns==1),"Merge action must join rectangular selected regions");
+        box=canvas.Viewport();
+        x=(int)Math.Round(box.Left+box.Width/6);y=(int)Math.Round(box.Top+box.Height/4);
+        Mouse("OnMouseDown",MouseButtons.Left,x,y);
+        Require(!canvas.Capture&&gridView.SelectedRows.Count==1&&Equals(gridView.SelectedRows[0].Tag,1),
+            "An internal grid line inside a merged region cannot be dragged from the canvas");
+        if(Environment.GetEnvironmentVariable("SCREENBRIDGE_SPLIT_LAYOUT_SCREENSHOT") is {Length:>0} imagePath)
+        {
+            preset.SelectedIndex=2;Application.DoEvents();
+            using var image=new Bitmap(dialog.Width,dialog.Height);
+            dialog.DrawToBitmap(image,new Rectangle(Point.Empty,dialog.Size));
+            image.Save(imagePath,System.Drawing.Imaging.ImageFormat.Png);
+        }
+        dialog.Close();
+    }
+    var originalLanguage=UiLanguage.Current;
+    try
+    {
+        UiLanguage.Current="en";
+        using var splitFont=new Font("Segoe UI",10);
+        using var editor=new DisplaySplitDialog("192.0.2.10",[phone],[phonePlan],20000,true,_=>Task.FromResult<SplitPreview?>(null),
+            splitFont,SystemIcons.Application,canApply:true);
+        editor.Show();Application.DoEvents();
+        var controls=Children(editor).ToArray();
+        var settingsCombos=controls.OfType<ComboBox>().ToArray();
+        void CheckSettingsRow()
+        {
+            foreach(var combo in settingsCombos)
+            {
+                var bounds=combo.RectangleToScreen(combo.ClientRectangle);
+                for(var parent=combo.Parent;parent is not null;parent=parent.Parent)
+                {
+                    var container=parent.RectangleToScreen(parent.ClientRectangle);
+                    Require(bounds.Top>=container.Top&&bounds.Bottom<=container.Bottom,
+                        $"{combo.Name} must fit the settings row without vertical clipping");
+                }
+            }
+        }
+        CheckSettingsRow();
+        var previewCanvas=controls.OfType<SplitLayoutCanvas>().Single();
+        var list=controls.OfType<DataGridView>().Single();
+        var previousCanvas=previewCanvas.RectangleToScreen(previewCanvas.ClientRectangle);
+        var previousList=list.RectangleToScreen(list.ClientRectangle);
+        Require(previousCanvas.Right<=previousList.Left,"At regular window size, preview and list must appear side by side");
+        editor.Width=editor.LogicalToDeviceUnits(690);Application.DoEvents();
+        Require(previewCanvas.RectangleToScreen(previewCanvas.ClientRectangle).Bottom<list.RectangleToScreen(list.ClientRectangle).Top&&
+            list.ClientSize.Width>0&&list.ClientSize.Height>0,"At narrow window size, preview and list must stack without overlap");
+        CheckSettingsRow();
+        var playback=settingsCombos.Single(control=>control.Name=="SplitPlaybackRate");
+        playback.SelectedIndex=2;
+        Require(list.Rows[0].Cells[3].Value?.ToString()=="45"&&list.Rows[1].Cells[3].Value?.ToString()=="45",
+            "Choosing 45 fps must refresh every displayed row");
+        editor.Close();
+    }
+    finally {UiLanguage.Current=originalLanguage;}
+    Console.WriteLine("Passed: split ratios and pixel synchronization, real canvas dragging, stable row selection, merged boundaries and saved draft isolation.");
+}
 var inventory=new BoxStatus("test",1,"waiting_host",screen,null,null,null,true,null,null,[screen,display2,display3]);
 Require(savedOptions.Eligible(inventory).SequenceEqual([display2]),"Only checked physical outputs may use a virtual display");
 var movedScreen=display2 with {Connector="DP1",Active=true,Native=new(1366,768,59.79),Current=new(1366,768,59.79),Modes=[new(1024,768,60)]};
@@ -780,16 +1071,21 @@ try
     var store=new ReceiverPreferenceStore(prefFolder.FullName);
     using var first=new BoxClient("192.0.2.1",new string('a',64));
     using var second=new BoxClient("192.0.2.2",new string('b',64));
-    store.Save(first,savedOptions);
+    var splitDraft=DisplaySplitPlan.Create(display2,2,1);
+    store.Save(first,savedOptions with {SplitPlans=[splitDraft]});
     store.Save(second,new ReceiverPreferences([],FollowWindows:false));
     var restored=new ReceiverPreferenceStore(prefFolder.FullName);
     Require(restored.Read(first).Resume&&restored.Read(first).Eligible(inventory).SequenceEqual([display2])&&
         !restored.Read(second).Resume&&!restored.Read(second).FollowWindows,"Selections and sign-in intent must remain independent per receiver");
-    store.Save(first,savedOptions with {ResumeRequested=false});
+    Require(restored.Read(first).SplitPlans is {Length:1}&&restored.Read(second).SplitPlans is null,
+        "Split drafts must remain scoped to the paired receiver identity");
+    store.Save(first,restored.Read(first) with {ResumeRequested=false});
     Require(!restored.Read(first).Resume&&restored.Read(first).Eligible(inventory).SequenceEqual([display2]),"Disconnect must clear restart intent while retaining selection");
     using var moved=first.AtAddress(second.Address);
     Require(restored.Read(moved).Selected!.SequenceEqual(savedOptions.Selected!)&&restored.Read(second).Selected!.Length==0,
         "A receiver moving addresses must retain its selection without inheriting another receiver's plan");
+    Require(restored.Read(moved).SplitPlans is {Length:1}&&restored.Read(second).SplitPlans is null,
+        "Changing an IP must preserve only the verified receiver's split draft");
     var oldPath=Path.Combine(prefFolder.FullName,"receivers","192.0.2.9","preferences.json");
     Directory.CreateDirectory(Path.GetDirectoryName(oldPath)!);
     File.WriteAllText(oldPath,System.Text.Json.JsonSerializer.Serialize(savedOptions));
