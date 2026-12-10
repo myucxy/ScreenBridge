@@ -105,8 +105,10 @@ final class StandbyView extends ScrollView {
 
         var footer = new LinearLayout(context);
         footer.setGravity(Gravity.CENTER_VERTICAL);
-        footer.addView(text(PlaybackBackend.BUNDLED ? R.string.playback_preview : R.string.preview, 13, MUTED, false),
-            new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
+        var version = text(0, 13, MUTED, false);
+        version.setText(context.getString(PlaybackBackend.BUNDLED ? R.string.installed_version : R.string.installed_control_version,
+            "v" + BuildConfig.VERSION_NAME));
+        footer.addView(version, new LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1));
         footer.addView(button(R.string.exit, exitAction));
         append(content, footer, 10);
         updateLink = button(R.string.download_release, releaseAction);

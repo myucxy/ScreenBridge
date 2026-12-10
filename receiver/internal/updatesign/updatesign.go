@@ -51,8 +51,8 @@ var (
 	debAssetRe   = regexp.MustCompile(`^(?:wyse-3040-receiver|screenbridge-receiver)_[0-9A-Za-z.+~-]+_amd64\.deb$`)
 	sha256HexRe  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
 	allowedHosts = map[string]bool{
-		"github.com":                          true,
-		"objects.githubusercontent.com":       true,
+		"github.com":                           true,
+		"objects.githubusercontent.com":        true,
 		"release-assets.githubusercontent.com": true,
 	}
 )
@@ -255,6 +255,17 @@ func ValidateDebAsset(asset string) error {
 		return ErrInvalidAsset
 	}
 	return nil
+}
+
+var normalizedRCAssetVersion = regexp.MustCompile(`^([0-9]+\.[0-9]+\.[0-9]+)\.(rc\.[0-9]+)(-[0-9]+)$`)
+
+// DebianAssetVersion reads the version from a validated package asset name, restoring GitHub's normalized tilde.
+func DebianAssetVersion(asset string) string {
+	version := strings.TrimPrefix(asset, "screenbridge-receiver_")
+	version = strings.TrimPrefix(version, "wyse-3040-receiver_")
+	version = strings.TrimSuffix(version, "_amd64.deb")
+	version = strings.ReplaceAll(version, ".dev", "~dev")
+	return normalizedRCAssetVersion.ReplaceAllString(version, `${1}~${2}${3}`)
 }
 
 // ReleaseDownloadURL builds the fixed GitHub Release download URL for an asset after strict validation.

@@ -302,9 +302,9 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         reservations.Retain(status.DeviceId,retained);
     }
 
-    internal async Task Poll(BoxClient client, BoxStatus status, Func<int,Task>? grow = null)
+    internal async Task Poll(BoxClient client, BoxStatus status, Func<bool> canResume, Func<int,Task>? grow = null)
     {
-        if (!_requested || Environment.TickCount64 < _nextTopologyCheck) return;
+        if (!_requested || !canResume() || Environment.TickCount64 < _nextTopologyCheck) return;
         _lastResponse = Environment.TickCount64;
         _nextTopologyCheck = Environment.TickCount64 + 2_000;
         var demand = _preferences.Eligible(status).Length;
@@ -328,7 +328,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             }
             reservations.TrackEnabled(existing);
         }
-        await Reconcile(client, status, await ReadSources(requireFresh: false));
+        await Reconcile(client, status, await ReadSources(requireFresh: false), canResume:canResume);
     }
 
     internal void Unreachable()
@@ -386,7 +386,17 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         a.Profile.Fps == b.Profile.Fps &&
         StringComparer.Ordinal.Equals(a.Profile.QualityMode, b.Profile.QualityMode);
 
-    async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default,bool deferTrim=false)
+    static bool IsCoveredForResume(OutputStatus? output) =>
+        output is { Occupied:false, State:"waiting_host", LastError:null or "", PowerState:"waking" or "wake_failed" };
+
+    internal static bool CanResumeCoveredOutput(OutputStatus? output, DisplayLayoutPlan.Route current,
+        DisplayLayoutPlan.Route wanted, string? savedMonitorPath, string? liveMonitorPath, Mode liveMode) =>
+        IsCoveredForResume(output) &&
+        SameRunningRoute(current, wanted) && !string.IsNullOrWhiteSpace(savedMonitorPath) &&
+        StringComparer.OrdinalIgnoreCase.Equals(savedMonitorPath, liveMonitorPath) && Profiles.Supports(liveMode, wanted.Profile);
+
+    async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default,bool deferTrim=false,
+        Func<bool>? canResume=null)
     {
         cancellation.ThrowIfCancellationRequested();
         var displays = _preferences.Eligible(status);
@@ -407,22 +417,39 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var refreshAfterUnlock = _refreshAfterUnlock;
         _refreshAfterUnlock = false;
         var toStop = new List<string>();
+        var toResume = new List<(DisplayLayoutPlan.Route Route,RunningOutput Existing,WindowsDisplay.Target Target)>();
         var drifted = new List<(string Connector, WindowsDisplay.Target Target, DisplayLayoutPlan.Route Route, bool SharedEdid)>();
         var displayByConnector = displays.ToDictionary(d => d.Connector, StringComparer.Ordinal);
         foreach (var (connector, existing) in _running.ToArray())
         {
             cancellation.ThrowIfCancellationRequested();
-            // Only force-restart user-mode outputs after unlock; LocalSystem service-backed outputs stream seamlessly through Win+L.
+            if (canResume?.Invoke() == false) return;
+            var output = reported.GetValueOrDefault(connector);
+            // Restart user-mode capture after unlock because it can lose access to the interactive desktop.
             var needsUnlockRefresh = refreshAfterUnlock && !existing.Capture.ServiceBacked;
-            var captureAlive = !needsUnlockRefresh && await existing.Capture.CheckRunningAsync(cancellation);
-            var valid = captureAlive && routes.TryGetValue(connector, out var wanted) && SameRunningRoute(wanted, existing.Route) &&
-                displays.Any(display => display.Active && display.Connector == connector);
-            if (valid && reported.GetValueOrDefault(connector)?.State is null or "starting" or "rendering_unverified" or "streaming" &&
+            var captureAlive = !needsUnlockRefresh && await existing.Capture.CheckRunningAsync(cancellation,
+                requireConfirmation:canResume is not null && IsCoveredForResume(output));
+            if (canResume?.Invoke() == false) return;
+            if (captureAlive && routes.TryGetValue(connector, out var wanted) && SameRunningRoute(wanted, existing.Route) &&
+                displays.Any(display => display.Active && display.Connector == connector) &&
                 sources.Targets.TryGetValue(existing.Route.CaptureId, out var target))
             {
                 try
                 {
-                    if (!Profiles.Supports(WindowsDisplay.Current(target),existing.Route.Profile))
+                    var mode = WindowsDisplay.Current(target);
+                    if (canResume is not null && CanResumeCoveredOutput(output,existing.Route,wanted,existing.Target.MonitorId,target.MonitorId,mode))
+                    {
+                        if (Environment.TickCount64 >= _retryAfter.GetValueOrDefault(connector))
+                            toResume.Add((wanted,existing,target));
+                        continue;
+                    }
+                    if (output is { Occupied:true } || output?.State is not (null or "starting" or "rendering_unverified" or "streaming"))
+                    {
+                        Drop(connector);
+                        toStop.Add(connector);
+                        continue;
+                    }
+                    if (!Profiles.Supports(mode,existing.Route.Profile))
                     {
                         if (OnApplyModesAndLayout is not null)
                         {
@@ -438,6 +465,41 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             Drop(connector);
             toStop.Add(connector);
         }
+        if (toResume.Count > 0)
+        {
+            var results = await Task.WhenAll(toResume.Select(async item =>
+            {
+                try
+                {
+                    await client.ApplyOutput(status.DisplayGeneration,item.Route,cancellation);
+                    return (Item:item, Error:(Exception?)null);
+                }
+                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
+                catch (Exception error) when (error is InvalidOperationException or HttpRequestException or OperationCanceledException or IOException or JsonException)
+                { return (Item:item, Error:(Exception?)error); }
+            }));
+            foreach (var (item, error) in results)
+            {
+                var connector = item.Route.Connector;
+                if (error is null)
+                {
+                    _running[connector] = item.Existing with {Route=item.Route,Target=item.Target};
+                    _errors.Remove(connector);
+                    _retryAfter.Remove(connector);
+                }
+                else if (error is BoxRequestException {Code:"PLAYER_START_FAILED" or "VIDEO_PAIR_REQUIRED"})
+                {
+                    Drop(connector);
+                    toStop.Add(connector);
+                }
+                else
+                {
+                    _errors[connector] = error.Message;
+                    _retryAfter[connector] = Environment.TickCount64 + 1_000;
+                }
+            }
+        }
+        if (canResume?.Invoke() == false) return;
         if (toStop.Count > 0)
         {
             var stopResults = await Task.WhenAll(toStop.Select(async connector =>

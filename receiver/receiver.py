@@ -421,11 +421,10 @@ def show_standby(fullscreen):
         canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: on_power_opt_click(cmd))
 
     def current_version_label():
-        raw = str(snapshot.get("current_version") or "0.4.1").strip()
-        short = raw.split("-", 1)[0]
-        if not short.startswith("v"):
-            short = f"v{short}"
-        return f"{short} · {_device_badge()}"
+        raw = str(snapshot.get("current_version") or "").strip()
+        version, sep, revision = raw.rpartition("-")
+        label = (version if sep and revision.isdecimal() else raw).replace("~", "-").lstrip("vV")
+        return f"v{label} · {_device_badge()}" if label else _device_badge()
 
     def release_pill_info():
         rel = snapshot.get("receiver_release") if isinstance(snapshot.get("receiver_release"), dict) else None

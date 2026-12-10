@@ -101,6 +101,8 @@ func TestCompareDebianVersions(t *testing.T) {
 		{"0.2.1-1", "0.2.1-1", 0},
 		{"0.2.2-1", "0.2.1-1", 1},
 		{"0.4.1-1", "0.4.2~rc.1-1", -1},
+		{"0.4.2~rc.1-1", "0.4.2~rc.2-1", -1},
+		{"0.4.2~rc.2-1", "0.4.2-1", -1},
 		{"0.4.2~rc.1-1", "0.4.2", -1},
 		{"0.4.2~rc.1-1", "0.4.2-1", -1},
 		{"1:0.1.0-1", "0.9.9-1", 1},
@@ -108,6 +110,20 @@ func TestCompareDebianVersions(t *testing.T) {
 	for _, tc := range cases {
 		if got := CompareDebianVersions(tc.a, tc.b); got != tc.want {
 			t.Fatalf("CompareDebianVersions(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
+		}
+	}
+}
+
+func TestDebianAssetVersion(t *testing.T) {
+	for asset, want := range map[string]string{
+		"screenbridge-receiver_0.4.2.rc.1-1_amd64.deb": "0.4.2~rc.1-1",
+		"screenbridge-receiver_0.4.2.rc.2-1_amd64.deb": "0.4.2~rc.2-1",
+		"screenbridge-receiver_0.4.2~rc.1-1_amd64.deb": "0.4.2~rc.1-1",
+		"screenbridge-receiver_0.4.2-1_amd64.deb":      "0.4.2-1",
+		"wyse-3040-receiver_0.2.1.dev4-1_amd64.deb":    "0.2.1~dev4-1",
+	} {
+		if got := DebianAssetVersion(asset); got != want {
+			t.Errorf("DebianAssetVersion(%q) = %q, want %q", asset, got, want)
 		}
 	}
 }

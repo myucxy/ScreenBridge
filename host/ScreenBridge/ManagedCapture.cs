@@ -107,7 +107,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         }
     }
 
-    internal async Task<bool> CheckRunningAsync(CancellationToken cancellation = default)
+    internal async Task<bool> CheckRunningAsync(CancellationToken cancellation = default, bool requireConfirmation = false)
     {
         var port = Volatile.Read(ref _servicePort);
         if (port == 0) return _process is { HasExited: false };
@@ -120,7 +120,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             return confirmed;
         }
         // On transient pipe unavailability, avoid falsely tearing down an active stream.
-        return state ?? _serviceRunning;
+        return !requireConfirmation && (state ?? _serviceRunning);
     }
 
     async Task RefreshServiceRunningAsync(int port, long generation)

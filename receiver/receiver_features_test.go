@@ -91,6 +91,39 @@ func TestReceiverReleaseRequiresSignedPlatformPackage(t *testing.T) {
 	}
 }
 
+func TestReceiverCandidateChecksNextStableRelease(t *testing.T) {
+	for _, tc := range []struct {
+		installed, latest string
+		checkManifest     bool
+	}{
+		{"0.4.2~rc.1-1", "v0.4.1", false},
+		{"0.4.2~rc.1-1", "v0.4.2", true},
+		{"0.4.2~rc.1", "v0.4.2", true},
+		{"0.4.2-1", "v0.4.2", false},
+		{"0.4.2", "v0.4.2", false},
+	} {
+		t.Run(tc.installed+"_"+tc.latest, func(t *testing.T) {
+			checked := false
+			client := &http.Client{Transport: receiverTestTransport(func(r *http.Request) (*http.Response, error) {
+				switch r.URL.String() {
+				case releasePage + "latest":
+					return &http.Response{StatusCode: 302, Header: http.Header{"Location": {releasePage + "tag/" + tc.latest}}, Body: http.NoBody}, nil
+				case releasePage + "download/" + tc.latest + "/SHA256SUMS.txt":
+					checked = true
+					return &http.Response{StatusCode: 404, Body: http.NoBody}, nil
+				default:
+					t.Fatalf("unexpected URL %s", r.URL)
+					return nil, nil
+				}
+			})}
+			release, err := checkReceiverRelease(context.Background(), client, tc.installed, "android")
+			if checked != tc.checkManifest || (err != nil) != tc.checkManifest || release != nil {
+				t.Fatalf("manifest check = %v, release = %v, error = %v", checked, release, err)
+			}
+		})
+	}
+}
+
 func TestTouchRequiresCurrentExplicitLeaseAndPlayback(t *testing.T) {
 	now := time.Now()
 	const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"

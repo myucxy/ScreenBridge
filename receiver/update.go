@@ -30,7 +30,7 @@ const (
 )
 
 // Injected at build time via -ldflags "-X main.agentVersion=...".
-var agentVersion = "0.4.2~rc.1-1"
+var agentVersion = "0.4.2~rc.2-1"
 
 type StagedUpdateInfo struct {
 	Version  string `json:"version"`
@@ -204,10 +204,7 @@ func (a *Agent) verifyAndStageUpdate(debBytes, sumsBytes, sigBytes []byte, asset
 		return nil, updatesign.ErrInvalidChecksum
 	}
 	// Always derive version strictly from the validated asset filename (never trust untrusted header/body text).
-	trimmed := strings.TrimPrefix(assetName, "screenbridge-receiver_")
-	trimmed = strings.TrimPrefix(trimmed, "wyse-3040-receiver_")
-	trimmed = strings.TrimSuffix(trimmed, "_amd64.deb")
-	version := strings.ReplaceAll(trimmed, ".dev", "~dev")
+	version := updatesign.DebianAssetVersion(assetName)
 	_ = declaredVersion
 	if updatesign.CompareDebianVersions(version, agentVersion) < 0 {
 		return nil, errors.New("UPDATE_DOWNGRADE_BLOCKED")

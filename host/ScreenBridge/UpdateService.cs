@@ -79,9 +79,18 @@ static class UpdateVersion
             trimmed = trimmed["wyse-3040-receiver_".Length..];
         if (trimmed.EndsWith("_amd64.deb", StringComparison.Ordinal))
             trimmed = trimmed[..^"_amd64.deb".Length];
-        // GitHub Release asset filenames replace '~' with '.'; restore '~dev' for Debian version comparison.
-        return trimmed.Replace(".dev", "~dev", StringComparison.Ordinal);
+        // GitHub asset names replace '~' with '.'. Keep the package's original version for comparison.
+        return System.Text.RegularExpressions.Regex.Replace(
+            trimmed.Replace(".dev", "~dev", StringComparison.Ordinal),
+            @"^([0-9]+\.[0-9]+\.[0-9]+)\.(rc\.[0-9]+)(-[0-9]+)$", "$1~$2$3");
     }
+
+    internal static string ReceiverSemVer(string? platform, string version) => platform switch
+    {
+        "windows" when version.EndsWith("-receiver-preview", StringComparison.Ordinal) => version[..^"-receiver-preview".Length],
+        "android" when version.EndsWith("-android", StringComparison.Ordinal) => version[..^"-android".Length],
+        _ => version
+    };
 
     internal static int CompareSemVer(string? a, string? b)
     {

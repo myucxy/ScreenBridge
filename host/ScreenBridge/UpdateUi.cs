@@ -513,10 +513,10 @@ sealed partial class MainWindow
         if (info is null || _latestRelease is null || string.IsNullOrWhiteSpace(info.Version)) return false;
         if (info.Platform == "windows")
             return !_latestRelease.Prerelease && _latestRelease.WindowsReceiverAsset is not null &&
-                UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, info.Version) > 0;
+                UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, UpdateVersion.ReceiverSemVer(info.Platform, info.Version)) > 0;
         if (info.Platform == "android")
             return !_latestRelease.Prerelease && _latestRelease.AndroidReceiverAsset is not null &&
-                UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, info.Version) > 0;
+                UpdateVersion.CompareSemVer(_latestRelease.CleanVersion, UpdateVersion.ReceiverSemVer(info.Platform, info.Version)) > 0;
         return _latestRelease.ReceiverDebVersion is { } debVer &&
             _latestRelease.ChecksumsAsset is not null && _latestRelease.SignatureAsset is not null &&
             UpdateVersion.CompareDebian(debVer, info.Version) > 0;
@@ -748,7 +748,7 @@ sealed partial class MainWindow
                     Margin = new Padding(0, 2, 8, 0)
                 };
 
-                var curVer = string.IsNullOrWhiteSpace(info?.Version) ? Text("未知版本", "Unknown") : info!.Version!;
+                var curVer = string.IsNullOrWhiteSpace(info?.Version) ? Text("未知版本", "Unknown") : UpdateVersion.ReceiverSemVer(info.Platform, info.Version);
                 var badgeText = needsRepair ? Text("需重新配对", "Re-pair needed") :
                     offline ? Text("离线", "Offline") :
                     staged is not null ? $"{curVer} → {staged.Version}" :

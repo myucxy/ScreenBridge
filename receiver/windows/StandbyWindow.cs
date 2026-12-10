@@ -3,6 +3,7 @@ using System.Drawing.Drawing2D;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -43,7 +44,17 @@ sealed class StandbyWindow : Form
     string? releaseChecksum;
     string? releaseDownloadState;
     string? releaseDownloadPath;
-    string currentVersion = "v0.4.1";
+    static readonly string BuildVersion = FormatReceiverVersion(typeof(StandbyWindow).Assembly
+        .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion?.Split('+', 2)[0] ?? "");
+    string currentVersion = BuildVersion;
+
+    static string FormatReceiverVersion(string value)
+    {
+        const string suffix = "-receiver-preview";
+        var version = value.Trim().TrimStart('v', 'V');
+        if (version.EndsWith(suffix, StringComparison.Ordinal)) version = version[..^suffix.Length];
+        return version.Length == 0 ? "Windows x64" : $"v{version} · Windows x64";
+    }
     readonly string? playerError;
     readonly Dictionary<(string Family, float Size, FontStyle Weight), Font> fonts = [];
     readonly Dictionary<string, SecondaryStandbyWindow> secondaryWindows = new(StringComparer.OrdinalIgnoreCase);
@@ -414,8 +425,7 @@ sealed class StandbyWindow : Form
             available = true;
             if (details.TryGetProperty("current_version", out var curVer) && !string.IsNullOrWhiteSpace(curVer.GetString()))
             {
-                var raw = curVer.GetString()!.Split('-')[0];
-                currentVersion = raw.StartsWith("v", StringComparison.OrdinalIgnoreCase) ? raw : $"v{raw}";
+                currentVersion = FormatReceiverVersion(curVer.GetString()!);
             }
             var usageStr = details.TryGetProperty("usage", out var usage) ? usage.GetString() : null;
             busy = usageStr is "busy" or "shared";
@@ -804,7 +814,7 @@ sealed class StandbyWindow : Form
         TextAt(status, 0, 658, 620, 30, 16, Muted);
         var versionY = updateLink.Visible ? 677f : 658f;
         var versionSize = updateLink.Visible ? 13.5f : 16f;
-        TextAt($"{currentVersion} · Windows x64", 650, versionY, 390, 26, versionSize, Muted, align: StringAlignment.Far);
+        TextAt(currentVersion, 650, versionY, 390, 26, versionSize, Muted, align: StringAlignment.Far);
 
         surface.ResetTransform();
         if (powerMenuVisible) DrawPowerMenu(surface);
@@ -967,7 +977,7 @@ sealed class StandbyWindow : Form
         string pinText = "—";
         string[] ipList = [];
         bool zh;
-        string ver = "v0.4.1";
+        string ver = BuildVersion;
         bool sleeping;
 
         internal SecondaryStandbyWindow()
@@ -1027,7 +1037,7 @@ sealed class StandbyWindow : Form
             var mode = row is not null ? $"{row.Width} × {row.Height}" + (row.Refresh > 0 ? $" · {row.Refresh:0.##} Hz" : "") : "";
             var ip = ipList.FirstOrDefault() ?? "";
             g.DrawString($"{ip}   {mode}", smallFont, muted, 0, 658);
-            g.DrawString($"{ver} · Windows x64", smallFont, muted, new RectangleF(640, 658, 400, 28), far);
+            g.DrawString(ver, smallFont, muted, new RectangleF(640, 658, 400, 28), far);
         }
     }
 

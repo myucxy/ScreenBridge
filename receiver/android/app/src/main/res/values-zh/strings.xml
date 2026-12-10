@@ -26,8 +26,8 @@
     <string name="orientation_system_landscape">此显示器当前仍为横屏。</string>
     <string name="orientation_system_portrait">此显示器当前仍为竖屏。</string>
     <string name="mode_waiting">正在检测显示器</string>
-    <string name="preview">控制预览 · 串流播放开发中</string>
-    <string name="playback_preview">H.264 播放预览</string>
+    <string name="installed_version">当前版本 %1$s</string>
+    <string name="installed_control_version">仅控制 · %1$s</string>
     <string name="connecting">正在连接 Windows…</string>
     <string name="switch_language">English</string>
     <string name="exit">退出</string>

@@ -553,28 +553,31 @@ func (a *Agent) beginWakeEntriesLocked(targets []*sleepingOutput) {
 		for _, job := range jobs {
 			a.mu.Lock()
 			current := a.sleepingOutputs[job.connector]
-			wanted := current != nil && current.TransitionID == job.seq
+			wanted := current != nil && current.Waking && current.TransitionID == job.seq
 			a.mu.Unlock()
 			if !wanted {
 				continue
 			}
 			err := wakeOutputHardware(job.display, job.method)
 			a.mu.Lock()
-			cur, still := a.sleepingOutputs[job.connector]
-			if still && cur.TransitionID == job.seq {
-				if err == nil {
-					delete(a.sleepingOutputs, job.connector)
-				} else {
-					log.Printf("ScreenBridge per-display wake failed for %s: %v", job.connector, err)
-					cur.Waking = false
-					cur.LastError = "DISPLAY_WAKE_FAILED"
-				}
-				a.publishLocked()
+			if a.sleepingOutputs[job.connector] == current && current.TransitionID == job.seq {
+				a.finishConnectorWakeLocked(current, err)
 			}
 			a.mu.Unlock()
 			a.reconcileCastAsync()
 		}
 	}(hwJobs)
+}
+
+func (a *Agent) finishConnectorWakeLocked(s *sleepingOutput, err error) {
+	s.Waking = false
+	if err == nil {
+		delete(a.sleepingOutputs, s.Connector)
+	} else {
+		log.Printf("ScreenBridge per-display wake failed for %s: %v", s.Connector, err)
+		s.LastError = "DISPLAY_WAKE_FAILED"
+	}
+	a.publishLocked()
 }
 
 // wakeConnectorSynchronouslyReleasingMuLocked wakes a single sleeping connector synchronously under
@@ -590,33 +593,36 @@ func (a *Agent) wakeConnectorSynchronouslyReleasingMuLocked(owner, connector str
 		a.reconcileCastAsync()
 		return nil
 	}
-	a.sleepSeq++
-	seq := a.sleepSeq
-	s.TransitionID = seq
-	s.Waking = true
-	s.LastError = ""
+	if !s.Waking {
+		a.sleepSeq++
+		s.TransitionID = a.sleepSeq
+		s.Waking = true
+		s.LastError = ""
+		a.publishLocked()
+	}
+	seq := s.TransitionID
 	display, method := s.Display, s.Method
-	a.publishLocked()
 
 	a.mu.Unlock()
 	a.displayIOMu.Lock()
 	a.mu.Lock()
 	defer a.displayIOMu.Unlock()
-	if current := a.sleepingOutputs[connector]; current == nil || current.TransitionID != seq {
+	current := a.sleepingOutputs[connector]
+	if current == nil && s.TransitionID == seq && !s.Waking && s.LastError == "" {
+		return nil // A queued wake for this display completed while we waited for display I/O.
+	}
+	if current != s || s.TransitionID != seq {
 		return errDisplayWakeSuperseded
+	}
+	if !s.Waking {
+		return errors.New(s.LastError)
 	}
 	a.mu.Unlock()
 	wakeErr := wakeOutputHardware(display, method)
 	a.mu.Lock()
 
-	if cur, still := a.sleepingOutputs[connector]; still && cur.TransitionID == seq {
-		if wakeErr == nil {
-			delete(a.sleepingOutputs, connector)
-		} else {
-			cur.Waking = false
-			cur.LastError = "DISPLAY_WAKE_FAILED"
-		}
-		a.publishLocked()
+	if a.sleepingOutputs[connector] == s && s.TransitionID == seq {
+		a.finishConnectorWakeLocked(s, wakeErr)
 		a.reconcileCastAsync()
 	} else {
 		return errDisplayWakeSuperseded

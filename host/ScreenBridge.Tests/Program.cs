@@ -1032,6 +1032,17 @@ Require(UpdateVersion.CompareDebian("0.2.1~dev4-1","0.2.1-1")<0&&UpdateVersion.C
     "Debian version ordering failed");
 Require(UpdateVersion.ExtractDebVersion("wyse-3040-receiver_0.2.1.dev4-1_amd64.deb")=="0.2.1~dev4-1"&&
     UpdateVersion.ExtractDebVersion("screenbridge-receiver_0.3.0-1_amd64.deb")=="0.3.0-1","Debian asset version extraction failed");
+var candidateDeb=UpdateVersion.ExtractDebVersion("screenbridge-receiver_0.4.2.rc.1-1_amd64.deb");
+Require(candidateDeb=="0.4.2~rc.1-1"&&UpdateVersion.CompareDebian(candidateDeb,"0.4.2~rc.1-1")==0&&
+    UpdateVersion.CompareDebian("0.4.2-1",candidateDeb)>0,
+    "Debian must recognize an installed candidate and offer the subsequent stable release");
+foreach(var (platform,suffix) in new[]{("windows","-receiver-preview"),("android","-android")})
+{
+    var installedCandidate=UpdateVersion.ReceiverSemVer(platform,"0.4.2-rc.1"+suffix);
+    var installedStable=UpdateVersion.ReceiverSemVer(platform,"0.4.2"+suffix);
+    Require(installedCandidate=="0.4.2-rc.1"&&UpdateVersion.CompareSemVer("0.4.2",installedCandidate)>0&&
+        UpdateVersion.CompareSemVer("0.4.2",installedStable)==0,$"{platform} updater must preserve RC and ignore the platform suffix");
+}
 using(var relDoc=System.Text.Json.JsonDocument.Parse("""
 [
   {"tag_name":"v0.2.2-dev1","name":"v0.2.2-dev1","body":"pre","html_url":"https://github.com/myucxy/ScreenBridge/releases/tag/v0.2.2-dev1","prerelease":true,"draft":false,"published_at":"2026-12-06T00:00:00Z","assets":[
@@ -1510,6 +1521,19 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             "SameRunningRoute must keep healthy stream alive when only dynamic BitrateKbps changes");
         Require(!MultiDisplay.SameRunningRoute(running20m, wanted75hz) && !MultiDisplay.SameRunningRoute(running20m, wantedSharp),
             "SameRunningRoute must detect real resolution/FPS/quality changes");
+        var covered=new OutputStatus(running20m.Connector,"waiting_host",PowerState:"waking");
+        var liveMode=new Mode(running20m.Profile.Width,running20m.Profile.Height,running20m.Profile.Fps);
+        Require(MultiDisplay.CanResumeCoveredOutput(covered,running20m,wanted16m,"virtual-screen","VIRTUAL-SCREEN",liveMode),
+            "Wake should reuse the verified capture and allow a bitrate-only change");
+        Require(!MultiDisplay.CanResumeCoveredOutput(covered,running20m,wanted75hz,"virtual-screen","virtual-screen",liveMode)&&
+            !MultiDisplay.CanResumeCoveredOutput(covered,running20m,wanted16m,"virtual-screen","replacement",liveMode)&&
+            !MultiDisplay.CanResumeCoveredOutput(covered,running20m,wanted16m,null,null,liveMode)&&
+            !MultiDisplay.CanResumeCoveredOutput(covered,running20m,wanted16m,"virtual-screen","virtual-screen",liveMode with {Width=640}),
+            "Wake must not reuse an unverified or differently configured virtual display");
+        Require(!MultiDisplay.CanResumeCoveredOutput(covered with {LastError="VIDEO_PAIR_REQUIRED"},running20m,wanted16m,"virtual-screen","virtual-screen",liveMode)&&
+            !MultiDisplay.CanResumeCoveredOutput(covered with {Occupied=true},running20m,wanted16m,"virtual-screen","virtual-screen",liveMode)&&
+            !MultiDisplay.CanResumeCoveredOutput(covered with {PowerState="locked"},running20m,wanted16m,"virtual-screen","virtual-screen",liveMode),
+            "Wake must not bypass pairing recovery, another host's ownership, or lock protection");
     }
     finally { perfDir.Delete(recursive: true); }
 

@@ -159,6 +159,36 @@ func TestDisplayPowerIdentityUsesConnectorAndEDID(t *testing.T) {
 	}
 }
 
+func TestOutputApplyJoinsPendingConnectorWake(t *testing.T) {
+	const connector = "DP1"
+	sleep := &sleepingOutput{Owner: "host", Connector: connector, Method: "xrandr", Waking: true, TransitionID: 7}
+	a := Agent{stateDir: t.TempDir(), sleepSeq: 7, sleepingOutputs: map[string]*sleepingOutput{connector: sleep}}
+	a.displayIOMu.Lock()
+	entered := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		close(entered)
+		result <- a.wakeConnectorSynchronouslyReleasingMuLocked("host", connector)
+	}()
+	<-entered
+	a.mu.Lock()
+	seq := sleep.TransitionID
+	// The already queued hardware wake succeeds before output apply can enter display I/O.
+	a.finishConnectorWakeLocked(sleep, nil)
+	a.mu.Unlock()
+	a.displayIOMu.Unlock()
+	select {
+	case err := <-result:
+		if err != nil || seq != 7 {
+			t.Fatalf("output apply superseded the pending wake instead of reusing it: sequence=%d, err=%v", seq, err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiting for the existing connector wake stalled")
+	}
+}
+
 func TestHostDisplayPowerKeepsActiveSession(t *testing.T) {
 	monitor := "On"
 	token := strings.Repeat("a", 64)
