@@ -809,11 +809,21 @@ using(var windowsPower=new WindowsPower())
         var displayEvent=Message.Create(IntPtr.Zero,0x0218,(nint)0x8013,data);
         Marshal.WriteInt32(data,20,0);
         Require(windowsPower.Process(displayEvent)&&windowsPower.Asleep,"Windows display-off was not propagated");
-        windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,4,0));
+        Require(windowsPower.ReceiverState(true)==HostDisplayState.Off&&windowsPower.ReceiverState(false)==HostDisplayState.On,
+            "Only ordinary display-off should follow the receiver preference");
+        Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,4,0))&&windowsPower.ReceiverState(false)==HostDisplayState.Suspended,
+            "System suspend must be propagated even if the display was already off or the receiver opted out");
         Marshal.WriteInt32(data,20,2);
         Require(!windowsPower.Process(displayEvent)&&windowsPower.Asleep,"Dimmed display must not cancel system suspend");
         Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x0218,0x12,0))&&!windowsPower.Asleep&&windowsPower.WakeSequence==1,"Resume did not restore the powered-on display state");
         Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x7,0))&&windowsPower.Locked&&!windowsPower.Asleep,"Windows lock screen must mark session locked without marking asleep");
+        Require(windowsPower.ReceiverState(true)==HostDisplayState.Locked&&windowsPower.ReceiverState(false)==HostDisplayState.Locked,
+            "Lock protection must not be controlled by the receiver's display-off preference");
+        Marshal.WriteInt32(data,20,0);
+        Require(windowsPower.Process(displayEvent)&&windowsPower.ReceiverState(true)==HostDisplayState.Off,"Windows should time out normally while locked");
+        Marshal.WriteInt32(data,20,1);
+        Require(windowsPower.Process(displayEvent)&&windowsPower.ReceiverState(true)==HostDisplayState.Locked&&windowsPower.WakeSequence==2,
+            "Display wake before Windows unlock must switch back to the covered lock state");
         Require(!windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x7,0)),"Duplicate lock event should be idempotent");
         Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x8,0))&&!windowsPower.Locked&&windowsPower.UnlockSequence==1,"Windows unlock must clear session locked state and increment UnlockSequence");
         Require(windowsPower.Process(Message.Create(IntPtr.Zero,0x02B1,0x2,0))&&windowsPower.Locked,"Console disconnect must mark session unavailable");
@@ -848,6 +858,24 @@ Require(recovery.ShouldRetry(waiting with {LastError="FIRST_FRAME_TIMEOUT"},7000
 Require(!recovery.ShouldRetry(waiting with {State="paused"},7000),"Recovery would resume an explicitly paused session");
 Require(!recovery.ShouldRetry(waiting with {LastError="VIDEO_PAIR_REQUIRED"},7000),"Recovery would retry missing video authorization");
 var active=waiting with {State="rendering_unverified",LastError=null};
+{
+    const string address="192.0.2.10", lease="test-lease";
+    var delivery=new ReceiverPowerDelivery();
+    Require(delivery.Begin(address,lease,HostDisplayState.Locked,0),"First lock must send power state");
+    delivery.Confirm(address,lease,HostDisplayState.Locked,0,waiting);
+    Require(!delivery.Begin(address,lease,HostDisplayState.Locked,1),"A confirmed covered lock should not send twice");
+    Require(delivery.Begin(address,lease,HostDisplayState.Off,2),"Lock timeout must send display-off");
+    // A missing response does not say whether the receiver applied the previous command.
+    Require(delivery.Begin(address,lease,HostDisplayState.Locked,3),"Wake after an unacknowledged off must override the possibly delivered off");
+    var waking=waiting with {Outputs=[new("DP1","waiting_host",PowerState:"waking")]};
+    delivery.Confirm(address,lease,HostDisplayState.Locked,4,waking);
+    Require(delivery.Begin(address,lease,HostDisplayState.Locked,5),"Lock-screen wake should retry while hardware wake is pending");
+    var failed=waiting with {Outputs=[new("DP1","waiting_host",PowerState:"wake_failed")]};
+    delivery.Confirm(address,lease,HostDisplayState.Locked,6,failed);
+    Require(delivery.Begin(address,lease,HostDisplayState.Locked,7),"A hardware wake failure should not count as a covered lock acknowledgement");
+    delivery.Confirm(address,lease,HostDisplayState.Locked,8,waiting);
+    Require(delivery.Begin(address,"new-lease",HostDisplayState.Locked,9),"Power acknowledgements must be scoped to the active lease");
+}
 Require(!recovery.ShouldRetry(active,8000)&&!recovery.ShouldRetry(active,23000),"Recovery retried an active decoder");
 Require(recovery.ShouldRetry(waiting,24000),"Recovery was not available after the stream worked again");
 recovery.RecordAttempt(24000);
@@ -1328,6 +1356,7 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
         foreach (var m in new[] { StreamingPerformanceMode.Balanced, StreamingPerformanceMode.LowLatency, StreamingPerformanceMode.SharpText })
         {
             var cfg = SunshineConfigBuilder.Build(48989, "apps.json", m);
+            Require(cfg.Contains("keep_display_awake = false"), "Managed Sunshine must let Windows control display-off timing");
             Require(cfg.Contains("lan_encryption_mode = 2") && cfg.Contains("wan_encryption_mode = 2"), "Mandatory LAN/WAN encryption must never be disabled");
             Require(cfg.Contains("hevc_mode = 0") && cfg.Contains("av1_mode = 1"), "HEVC auto-probe and AV1 disabled invariants must hold");
             Require(cfg.Contains("stream_audio = disabled") && cfg.Contains("keyboard = disabled") && cfg.Contains("mouse = disabled"), "Isolated input/audio invariants must hold");

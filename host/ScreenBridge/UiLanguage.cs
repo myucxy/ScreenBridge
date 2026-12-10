@@ -63,6 +63,8 @@ public static class UiLanguage
         "INVALID_IDLE_TIMEOUT" => Text("熄屏时间无效。", "The standby timeout is invalid."),
         "POWER_UNAVAILABLE" => Text("接收端当前不支持控制显示器待机。", "Display standby control is unavailable on this receiver."),
         "DISPLAY_WAKE_FAILED" => Text("接收端无法唤醒显示器。请检查显示器的电源和输入。", "The receiver could not wake the display. Check its power and input."),
+        "HOST_DISPLAY_ASLEEP" => Text("Windows 显示器已熄屏或主机正在睡眠。", "Windows displays are off or the host is asleep."),
+        "HOST_SESSION_LOCKED" => Text("请先解锁 Windows，再恢复接收画面。", "Unlock Windows to restore remote video."),
         "SAVE_FAILED" => Text("接收端无法保存设置。", "The receiver could not save the settings."),
         "INVALID_HOST" => Text("无法识别主机地址。", "The host address could not be identified."),
         "INVALID_VIDEO_PORT" => Text("接收端不支持所选的串流端口。", "The receiver does not support the selected streaming port."),

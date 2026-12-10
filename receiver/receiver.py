@@ -401,11 +401,22 @@ def show_standby(fullscreen):
 
     def on_power_opt_click(cmd):
         pm = power_menu_state()
-        gen = int(pm.get("generation") or 0) if pm else 0
-        send_local_command({"action": "power_menu", "command": cmd, "generation": gen})
+        if not pm:
+            return
+        gen = int(pm.get("generation") or 0)
+        options = pm.get("options") or ["reboot", "poweroff", "cancel"]
+        selected = int(pm.get("selected") or 0)
+        if cmd == "cancel":
+            send_local_command({"action": "power_menu", "command": "cancel", "generation": gen})
+            return
+        if cmd in options:
+            idx = options.index(cmd)
+            if idx != selected:
+                send_local_command({"action": "power_menu", "command": "select", "index": idx, "generation": gen})
+                return
+            send_local_command({"action": "power_menu", "command": cmd, "generation": gen})
 
     canvas.tag_bind("update-btn", "<Button-1>", on_update_click)
-    canvas.tag_bind("power-trigger", "<Button-1>", lambda _e: send_local_command({"action": "power_menu", "command": "open"}))
     for _opt in ("reboot", "poweroff", "cancel"):
         canvas.tag_bind(f"power-opt-{_opt}", "<Button-1>", lambda _e, cmd=_opt: on_power_opt_click(cmd))
 
@@ -459,7 +470,7 @@ def show_standby(fullscreen):
                           text=tr("电源选项", "Power Options"), fill="#eef5ff",
                           font=(font_family, -title_px, "bold"), anchor="n", tags="power-osd")
         panel.create_text(x0 + box_w // 2, y0 + round(66 * scale),
-                          text=tr(f"短按电源键切换 · 长按确认 · {rem} 秒后关闭", f"Short press switch · Hold confirm · {rem}s"),
+                          text=tr(f"单按电源键切换 · 连按两下或长按确认 · {rem} 秒后关闭", f"Tap to switch · Double-tap or hold to confirm · {rem}s"),
                           fill=muted, font=(font_family, -sub_px), anchor="n", tags="power-osd")
         labels = {
             "reboot": tr("重启设备", "Reboot"),
@@ -655,8 +666,6 @@ def show_standby(fullscreen):
             text(1040, 58, tr(f"显示器 {number}", f"DISPLAY {number}"), 17, muted, anchor="ne")
         else:
             panel.coords(language_item, *px(1040, 57))
-            rect(816, 56, 84, 28, "#142942", "#2b4b69", ("content", "power-trigger"))
-            text(858, 70, tr("⏻ 电源", "⏻ Power"), 13, muted, anchor="center", tag="power-trigger", fit=76)
             if number := (primary or {}).get("number"):
                 text(1040, 101, tr(f"显示器 {number}", f"DISPLAY {number}"), 17, muted, anchor="ne")
 

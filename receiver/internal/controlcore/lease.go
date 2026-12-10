@@ -13,6 +13,8 @@ type Lease struct {
 	Owner, ID, Peer string
 	Expires         time.Time
 	Explicit        bool
+	PowerSequence   uint64
+	DisplayPower    string
 }
 
 func (l Lease) Expired(now time.Time) bool {

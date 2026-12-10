@@ -20,7 +20,7 @@
 
 包含自动检查功能的正式 APK 启动后会检查 GitHub 正式版，候选版本的签名清单通过校验后，等待页显示「有更新 · 下载」。点击后在应用内下载，核对 SHA-256、签名、包名和版本，再由系统安装器确认。首次使用应用内更新时，Android 可能要求允许由屏桥安装应用。
 
-正式构建将版本写入 `versionName`，并用 `1,000,000 + 主版本 × 1,000,000 + 次版本 × 1,000 + 修订号` 计算 `versionCode`。使用 `-PscreenBridgeVersion=<版本>` 和对应的 `-PmoonlightSource`，执行 `:app:assembleRelease :app:lintRelease` 即可重建未签名包。公开 APK 的证书 SHA-256 可与仓库中的指纹核对。 [正式下载](https://github.com/myucxy/ScreenBridge/releases/latest) · [发行证书指纹](release-signer.sha256)
+发行构建将版本写入 `versionName`。从 `0.4.2` 起，`versionCode` 为 `100,000,000 + (主版本 × 1,000,000 + 次版本 × 1,000 + 修订号) × 100 + 阶段`。`rc.1` 至 `rc.98` 使用对应阶段，正式版使用 99，其他预发布版本使用 0。使用 `-PscreenBridgeVersion=<版本>` 和对应的 `-PmoonlightSource`，执行 `:app:assembleRelease :app:lintRelease` 即可重建未签名包。公开 APK 的证书 SHA-256 可与仓库中的指纹核对。 [正式下载](https://github.com/myucxy/ScreenBridge/releases/latest) · [发行证书指纹](release-signer.sha256)
 
 ## 本地构建
 

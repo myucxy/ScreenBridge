@@ -14,12 +14,24 @@ def playerNotices = layout.buildDirectory.dir('generated/moonlight/notices')
 def releaseVersion = providers.gradleProperty('screenBridgeVersion').orNull
 int releaseCode = 6
 if (releaseVersion != null) {
-    def version = releaseVersion =~ /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$/
-    if (!version.matches() || version[0][1].toInteger() > 2098 || !moonlight.isPresent() || emulatorBuild.get()) {
+    def version = releaseVersion =~ /^(0|[1-9][0-9]{0,3})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})(?:-([0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*))?$/
+    if (!version.matches() || !moonlight.isPresent() || emulatorBuild.get()) {
         throw new GradleException('Release requires a valid ScreenBridge version and the ARM64 Moonlight build.')
     }
-    releaseCode = 1_000_000 + version[0][1].toInteger() * 1_000_000 +
-        version[0][2].toInteger() * 1000 + version[0][3].toInteger()
+    def (_, major, minor, patch, suffix) = version[0]
+    long versionBase = major.toLong() * 1_000_000 + minor.toLong() * 1000 + patch.toLong()
+    long code = 1_000_000 + versionBase
+    if (versionBase >= 4002) {
+        // Reserve 00–98 for previews and 99 for the stable build of the same version.
+        def rc = (suffix ?: '') =~ /^rc\.([1-9][0-9]?)$/
+        if (suffix?.startsWith('rc.') && (!rc.matches() || rc[0][1] == '99')) {
+            throw new GradleException('Android release candidates must use rc.1 through rc.98.')
+        }
+        int stage = suffix == null ? 99 : rc.matches() ? rc[0][1].toInteger() : 0
+        code = 100_000_000 + versionBase * 100 + stage
+    }
+    if (code > 2_100_000_000) throw new GradleException('Android versionCode exceeds the supported range.')
+    releaseCode = (int) code
 }
 
 def emulatorCompiler = {

@@ -6,10 +6,158 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"wyse-receiver/internal/controlcore"
 )
+
+func TestOrderedWindowsDisplayPowerPreservesCoverAndLease(t *testing.T) {
+	token := strings.Repeat("d", 64)
+	owner := digest(token)
+	other := digest(strings.Repeat("e", 64))
+	lease := &controlcore.Lease{Owner: owner, ID: strings.Repeat("a", 48), Peer: "192.0.2.10", Expires: time.Now().Add(time.Minute)}
+	second := &controlcore.Lease{Owner: other, ID: strings.Repeat("b", 48), Peer: "192.0.2.11", Expires: time.Now().Add(time.Minute)}
+	monitor := "On"
+	a := Agent{stateDir: t.TempDir(), controlOnly: true, platformPlayer: "test-player", saved: Saved{TokenHash: owner},
+		leases: map[string]*controlcore.Lease{owner: lease, other: second}}
+	// No display I/O or real player is involved. Closed done channels model the two running players.
+	done := make(chan struct{})
+	close(done)
+	a.outputs = map[string]*outputSession{
+		"DP1": {owner: owner, outputStatus: outputStatus{Connector: "DP1", State: "streaming"},
+			display: Display{Connector: "DP1"}, cancel: func() {}, done: done},
+		"DP2": {owner: other, outputStatus: outputStatus{Connector: "DP2", State: "streaming"},
+			display: Display{Connector: "DP2"}, cancel: func() {}, done: done},
+	}
+	a.power.state = "on"
+	a.power.run = func(args ...string) (string, error) {
+		switch strings.Join(args, " ") {
+		case "dpms force off":
+			monitor = "Off"
+		case "dpms force on":
+			monitor = "On"
+		}
+		return "DPMS is Enabled\nMonitor is " + monitor, nil
+	}
+	request := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.RemoteAddr = "192.0.2.10:12345"
+		r.Header.Set("Authorization", "Bearer "+token)
+		r.Header.Set(leaseHeader, lease.ID)
+		r.Header.Set(clientProtocolHeader, "3")
+		r.Header.Set(sharingHeader, "per-output")
+		for key, value := range headers {
+			r.Header.Set(key, value)
+		}
+		w := httptest.NewRecorder()
+		a.handle(w, r)
+		return w
+	}
+	power := func(state, mode string, sequence int) {
+		t.Helper()
+		headers := map[string]string{powerModeHeader: mode, powerSequenceHeader: strconv.Itoa(sequence)}
+		if w := request(http.MethodPut, "/v2/display/host-power", `{"state":"`+state+`"}`, headers); w.Code != 200 {
+			t.Fatalf("power %s, %s: %d %s", state, mode, w.Code, w.Body.String())
+		}
+	}
+	power("on", "locked", 1)
+	if monitor != "On" || !a.outputs["DP1"].covered || a.outputs["DP1"].cancel != nil || a.outputs["DP2"].cancel == nil {
+		t.Fatal("locking should cover only the owning host's output without hardware standby")
+	}
+	if !a.power.sleepAt.IsZero() {
+		t.Fatal("the local idle timer must stay inactive during the Windows lock screen")
+	}
+	power("off", "off", 2)
+	if monitor != "On" || a.sleepingOutputs["DP1"] == nil || a.sleepingOutputs["DP2"] != nil {
+		t.Fatal("shared standby affected a sibling output or skipped the covered output")
+	}
+	future := time.Now().Add(5 * time.Minute)
+	lease.Touch(future)
+	second.Touch(future)
+	a.expireLeaseLocked(future)
+	if !a.isOwnerDisplayOffLocked(owner, future) || a.sleepingOutputs["DP1"] == nil {
+		t.Fatal("ordinary display-off must last as long as the authenticated lease is kept alive")
+	}
+	power("on", "locked", 4)
+	power("off", "off", 3)
+	request(http.MethodPut, "/v2/display/host-power", `{"state":"off"}`, nil)
+	if a.statusForRequestLocked(owner, true).HostDisplay != "locked" || a.sleepingOutputs["DP1"] != nil || !a.outputs["DP1"].covered {
+		t.Fatal("a stale off changed the state or the wake removed the lock cover")
+	}
+	if w := request(http.MethodPut, "/v2/output/apply", `{"connector":"DP1"}`, nil); w.Code != 409 || !strings.Contains(w.Body.String(), "HOST_SESSION_LOCKED") {
+		t.Fatalf("new video was admitted on a locked screen: %d %s", w.Code, w.Body.String())
+	}
+	power("on", "on", 5)
+	if w := request(http.MethodPost, "/v2/output/stop", `{"connector":"DP1"}`, map[string]string{keepCoverHeader: "1"}); w.Code != 200 || !a.outputs["DP1"].covered {
+		t.Fatal("a recovery stop removed the cover before the next player was ready")
+	}
+	if st := a.statusForRequestLocked(other, true); len(st.Outputs) != 2 || !st.Outputs[0].Occupied {
+		t.Fatal("another host can claim a covered output while it is recovering")
+	}
+	power("off", "suspended", 6)
+	a.expireLeaseLocked(lease.Expires)
+	if a.leaseForOwnerLocked(owner) != nil || a.outputs["DP1"] != nil || a.sleepingOutputs["DP1"] != nil || a.outputs["DP2"].cancel == nil {
+		t.Fatal("expired host resources should be released independently of the other player's lease")
+	}
+}
+
+func TestConnectorWakeQueuedBeforeNewDisplayOff(t *testing.T) {
+	display := Display{Connector: "DP1", EDIDHash: "panel"}
+	a := Agent{stateDir: t.TempDir(), sleepingOutputs: map[string]*sleepingOutput{
+		"DP1": {Owner: "host", Connector: "DP1", Method: "xrandr", Display: display},
+	}, outputs: map[string]*outputSession{
+		"DP1": {owner: "host", covered: true, display: display, outputStatus: outputStatus{Connector: "DP1"}},
+	}}
+	a.displayIOMu.Lock()
+	result := make(chan error, 1)
+	go func() {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		result <- a.wakeConnectorSynchronouslyReleasingMuLocked("host", "DP1")
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		a.mu.Lock()
+		if a.sleepingOutputs["DP1"].Waking {
+			// A newer display-off replaces the pending wake while display I/O is busy.
+			a.controlOnly = true // The ordering test does not issue real xrandr commands.
+			a.sleepOwnerOutputsLocked("host")
+			a.mu.Unlock()
+			break
+		}
+		a.mu.Unlock()
+		if time.Now().After(deadline) {
+			a.displayIOMu.Unlock()
+			t.Fatal("wake did not queue for the display I/O lock")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	a.displayIOMu.Unlock()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errDisplayWakeSuperseded) {
+			t.Fatalf("queued wake was not discarded: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("queued wake did not finish")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s := a.sleepingOutputs["DP1"]; s == nil || s.Waking || s.Method != "xrandr" {
+		t.Fatal("new display-off must keep the hardware wake method for the still-disabled screen")
+	}
+}
+
+func TestDisplayPowerIdentityUsesConnectorAndEDID(t *testing.T) {
+	saved := Display{Connector: "DP1", EDIDHash: "panel"}
+	if !sameDisplayIdentity(saved, saved) || sameDisplayIdentity(Display{Connector: "DP2", EDIDHash: "panel"}, saved) ||
+		sameDisplayIdentity(Display{Connector: "DP1", EDIDHash: "replacement"}, saved) {
+		t.Fatal("display power should only act on the saved connector and EDID")
+	}
+}
 
 func TestHostDisplayPowerKeepsActiveSession(t *testing.T) {
 	monitor := "On"

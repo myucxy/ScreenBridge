@@ -117,6 +117,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                     if (snapshot.busy()) dismissOrientation();
                 }
                 updatePlayback(playback, viewSession);
+                updatePlaybackCover();
                 if (!requestedDownload.isEmpty() && requestedDownload.equals(snapshot.releaseTag()) &&
                     !snapshot.busy() && currentPlayback == null && snapshot.downloadState().equals("ready")) {
                     String tag = requestedDownload;
@@ -204,6 +205,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private void buildStandby() {
         if (root == null) {
             root = new FrameLayout(this);
+            root.setBackgroundColor(android.graphics.Color.BLACK);
             setContentView(root);
         }
         if (standby != null) root.removeView(standby);
@@ -213,9 +215,9 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             buildStandby();
         }, this::chooseOrientation, this::confirmExit, this::downloadRelease);
         root.addView(standby, new FrameLayout.LayoutParams(-1, -1));
-        standby.setVisibility(surface == null ? View.VISIBLE : View.GONE);
         standby.setOrientationSelection(landscape);
         standby.update(snapshot);
+        updatePlaybackCover();
     }
 
     private void downloadRelease() {
@@ -322,7 +324,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             connecting = null;
         }
         currentPlayback = request;
-        standby.setVisibility(View.VISIBLE);
+        updatePlaybackCover();
         if (request == null) return;
         dismissOrientation();
         if (!request.pairing()) {
@@ -340,6 +342,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             text.setTextSize(20);
             connecting = text;
             root.addView(text, new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER));
+            updatePlaybackCover();
         }
         player.update(request, surface, result -> runOnUiThread(() -> {
             if (currentPlayback != request || !foreground || session != viewSession) return;
@@ -349,6 +352,12 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             }
             WORKER.execute(() -> agent.report(viewSession, request.id(), result));
         }));
+    }
+
+    private void updatePlaybackCover() {
+        boolean showStandby = !snapshot.covered() && (currentPlayback == null || currentPlayback.pairing());
+        standby.setVisibility(showStandby ? View.VISIBLE : View.GONE);
+        if (connecting != null) connecting.setVisibility(snapshot.covered() ? View.GONE : View.VISIBLE);
     }
 
     private Context localized() {

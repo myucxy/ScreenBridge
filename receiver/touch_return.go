@@ -379,7 +379,7 @@ func (a *Agent) readLocalCommands(ctx context.Context, source io.Reader) {
 				a.startReceiverDownload(ctx, command.Download)
 			} else if command.PowerMenuAction != "" {
 				if a.powerKey != nil {
-					a.powerKey.HandleLocalAction(command.PowerMenuAction, 0)
+					a.powerKey.HandleLocalAction(command.PowerMenuAction, 0, 0)
 				}
 			} else {
 				a.acceptTouchFrame(command.touchFrame, time.Now())

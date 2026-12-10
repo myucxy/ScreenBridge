@@ -440,7 +440,7 @@ func (a *Agent) snapshotLocked() Status {
 func (a *Agent) busyStreamConnectorsLocked() map[string]bool {
 	busy := make(map[string]bool)
 	for connector, session := range a.outputs {
-		if session != nil && session.cancel != nil {
+		if session != nil && (session.cancel != nil || session.covered) {
 			busy[connector] = true
 		}
 	}
@@ -544,10 +544,15 @@ func (a *Agent) idleSeconds() int {
 func (a *Agent) updatePowerLocked() {
 	now := time.Now()
 	if a.hostDisplayOff(now) && a.power.run != nil && a.power.state != "unsupported" {
-		_ = a.power.sleep()
+		if a.powerMenu != nil {
+			// A receiver-side menu may light the screen while its host's video remains covered.
+			_ = a.power.wake(now)
+		} else {
+			_ = a.power.sleep()
+		}
 		return
 	}
-	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && len(a.sleepingOutputs) == 0 &&
+	idle := a.pairedLocked() && a.proc == nil && !a.hasOutputPlayersLocked() && len(a.sleepingConnectorsLocked()) == 0 &&
 		a.externalCast == nil && !a.hasAnyActiveHostSleepLocked(now) && (a.status.State == "paused" || a.status.State == "waiting_host")
 	a.power.update(now, idle, a.idleSeconds())
 }
@@ -591,6 +596,7 @@ func (a *Agent) wakeDisplayLocked() error {
 	}
 	return nil
 }
+
 type localPlayerInfo struct {
 	Connector string `json:"connector"`
 	PID       int    `json:"pid"`
@@ -1030,7 +1036,8 @@ func (a *Agent) refresh() {
 					a.power.sleepAt = time.Time{}
 					a.applyDisplaysLocked(probed, probeOK)
 				}
-			} else {
+			} else if probeOK {
+				probed = a.mergeSleepingDisplaysLocked(probed, true)
 				a.checkOutputsLocked(probed)
 				a.updateDisplaysLocked(probed)
 			}
@@ -1114,7 +1121,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"alternate_streaming": true,
 			"output_streaming":    a.supportsOutputSessions(),
 			"per_output_sharing":  a.perOutputSharingEnabled(),
-			"host_display_power":  a.power.run != nil || a.platformPlayer != "",
+			"host_display_power":  a.power.run != nil || a.platformPlayer != "" || a.androidPlayback != nil || a.supportsOutputSessions(),
 			"exact_output_modes":  true,
 			"quality_modes":       true,
 			"short_pairing":       true,
@@ -1170,7 +1177,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
 		!((a.platformPlayer != "" || a.androidPlayback != nil) &&
-			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll" || route == "POST /v3/touch/stream" || (a.platformPlayer != "" && route == "PUT /v2/display/host-power"))) {
+			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll" || route == "POST /v3/touch/stream" || route == "PUT /v2/display/host-power")) {
 		a.mu.Lock()
 		authorized := a.auth(r)
 		a.mu.Unlock()
@@ -1266,64 +1273,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if !a.allowControlLocked(w, r, false, true) {
 			return
 		}
-		owner, _ := a.authenticateLocked(r)
-		shared := a.isSharedRequest(r)
-		canDPMS := a.power.run != nil && a.power.state != "unsupported"
-		if !canDPMS && a.platformPlayer == "" {
-			fail(w, 409, "POWER_UNAVAILABLE")
-			return
-		}
-		now := time.Now()
-		switch in.State {
-		case "off":
-			if a.leases[owner] != nil {
-				if a.hostSleeps == nil {
-					a.hostSleeps = make(map[string]time.Time)
-				}
-				a.hostSleeps[owner] = now.Add(75 * time.Second)
-				// Always establish per-connector sleep & stop this host's players FIRST so that
-				// if a second host later wakes global DPMS, this asleep host's desktop is never exposed.
-				a.sleepOwnerOutputsLocked(owner)
-				if !a.hasOtherAwakeHostLocked(owner, now) && canDPMS {
-					if err := a.power.sleep(); err != nil {
-						log.Printf("global DPMS sleep fallback after per-connector sleep: %v", err)
-					}
-				}
-			} else if canDPMS {
-				a.hostSleepUntil = now.Add(75 * time.Second)
-				if err := a.power.sleep(); err != nil {
-					a.hostSleepUntil = time.Time{}
-					fail(w, 503, "POWER_UNAVAILABLE")
-					return
-				}
-			} else {
-				// Win64 exclusive per-display blackout sleep.
-				if a.hostSleeps == nil {
-					a.hostSleeps = make(map[string]time.Time)
-				}
-				a.hostSleeps[owner] = now.Add(75 * time.Second)
-				a.sleepOwnerOutputsLocked(owner)
-			}
-		case "on":
-			wasOff := a.isOwnerDisplayOffLocked(owner, now)
-			delete(a.hostSleeps, owner)
-			if a.lease.Owner == owner || !a.hasAnyLeaseLocked() {
-				a.hostSleepUntil = time.Time{}
-			}
-			a.wakeOwnerOutputsLocked(owner)
-			if canDPMS && (wasOff || a.power.state == "standby") {
-				if err := a.wakeDisplayLocked(); err != nil {
-					fail(w, 503, "DISPLAY_WAKE_FAILED")
-					return
-				}
-			}
-		default:
-			fail(w, 422, "INVALID_REQUEST")
-			return
-		}
-		a.updatePowerLocked()
-		a.publishLocked()
-		reply(w, 200, a.statusForRequestLocked(owner, shared))
+		a.handleHostPowerLocked(w, r, in.State)
 	case "POST /v2/output/stop":
 		var in struct {
 			Connector string `json:"connector"`
@@ -1337,7 +1287,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		owner, _ := a.authenticateLocked(r)
-		a.handleOutputStopLocked(w, owner, a.isSharedRequest(r), in.Connector)
+		a.handleOutputStopLocked(w, owner, a.isSharedRequest(r), in.Connector, r.Header.Get(keepCoverHeader) == "1")
 	case "POST /v2/output/pair", "PUT /v2/output/apply":
 		var in outputRequest
 		if !readJSON(w, r, &in) {
@@ -1387,6 +1337,10 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		owner, _ := a.authenticateLocked(r)
+		if lease := a.leaseForOwnerLocked(owner); lease != nil && lease.PowerSequence != 0 && a.isOwnerDisplayOffLocked(owner, time.Now()) {
+			fail(w, 409, "HOST_DISPLAY_ASLEEP")
+			return
+		}
 		shared := a.isSharedRequest(r)
 		if !a.hasAnyLeaseLocked() || a.lease.Owner == owner {
 			a.hostSleepUntil = time.Time{}
@@ -1425,6 +1379,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if !a.allowControlLocked(w, r, true, false) {
+			return
+		}
+		if a.rejectSleepingStreamLocked(w, a.lease.Owner) {
 			return
 		}
 		if len(a.leases) > 0 {
@@ -1485,6 +1442,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if !a.allowControlLocked(w, r, true, false) {
+			return
+		}
+		if a.rejectSleepingStreamLocked(w, a.lease.Owner) {
 			return
 		}
 		if len(a.leases) > 0 || a.hasOutputPlayersLocked() {

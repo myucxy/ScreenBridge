@@ -34,9 +34,10 @@ final class ControlAgent {
     }
 
     record Snapshot(boolean running, boolean online, boolean paired, boolean busy, String code,
-                    List<String> addresses, DisplayMode mode, String releaseTag, String downloadState, String touchEpoch) {
+                    List<String> addresses, DisplayMode mode, String releaseTag, String downloadState, String touchEpoch,
+                    boolean covered) {
         static Snapshot starting() {
-            return new Snapshot(true, false, false, false, "", Collections.emptyList(), null, "", "", "");
+            return new Snapshot(true, false, false, false, "", Collections.emptyList(), null, "", "", "", false);
         }
     }
 
@@ -139,7 +140,7 @@ final class ControlAgent {
     Snapshot snapshot(int request) {
         if (request != owner) return Snapshot.starting();
         var addresses = localAddresses();
-        if (process == null || !process.isAlive()) return new Snapshot(false, false, false, false, "", addresses, null, "", "", "");
+        if (process == null || !process.isAlive()) return new Snapshot(false, false, false, false, "", addresses, null, "", "", "", false);
         try {
             var path = new File(state, "local.json").toPath();
             var status = new JSONObject(new String(java.nio.file.Files.readAllBytes(path), StandardCharsets.UTF_8));
@@ -157,10 +158,11 @@ final class ControlAgent {
             var target = status.optJSONObject("touch_target");
             String epoch = target == null ? "" : target.optString("epoch");
             if (!epoch.matches("[0-9a-f]{32}")) epoch = "";
+            var covers = status.optJSONArray("sleeping_connectors");
             return new Snapshot(true, true, status.optBoolean("paired"), "busy".equals(status.optString("usage")),
-                code.matches("[0-9]{6}") ? code : "", addresses, output, tag, downloadState, epoch);
+                code.matches("[0-9]{6}") ? code : "", addresses, output, tag, downloadState, epoch, covers != null && covers.length() > 0);
         } catch (IOException | JSONException error) {
-            return new Snapshot(true, false, false, false, "", addresses, null, "", "", "");
+            return new Snapshot(true, false, false, false, "", addresses, null, "", "", "", false);
         }
     }
 

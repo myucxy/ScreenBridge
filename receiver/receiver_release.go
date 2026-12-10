@@ -22,6 +22,7 @@ import (
 const releasePage = "https://github.com/" + updatesign.RepoOwner + "/" + updatesign.RepoName + "/releases/"
 
 var stableReleaseTag = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+var installedReceiverVersion = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(~[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?(-[0-9]+)?$`)
 var receiverAssetName = regexp.MustCompile(`^ScreenBridge-Receiver-[0-9]+\.[0-9]+\.[0-9]+-(Windows-x64-Preview\.exe|Android-arm64\.apk)$`)
 var errReceiverDownloadExists = errors.New("receiver update destination already contains another file")
 
@@ -42,7 +43,7 @@ type receiverDownload struct {
 }
 
 func checkReceiverRelease(ctx context.Context, client *http.Client, current, platform string) (*receiverRelease, error) {
-	if !stableReleaseTag.MatchString("v" + current) {
+	if !installedReceiverVersion.MatchString(current) {
 		return nil, nil
 	}
 	// GitHub's stable release endpoint redirects to a tag on the same repository.
@@ -324,18 +325,17 @@ func receiverReleaseHTTPClient() *http.Client {
 }
 
 func (a *Agent) watchReceiverReleases(ctx context.Context, platform string) {
-	var version string
+	version := strings.TrimPrefix(agentVersion, "v")
 	switch platform {
 	case "windows":
-		version = strings.TrimSuffix(agentVersion, "-receiver-preview")
+		version = strings.Replace(strings.TrimSuffix(version, "-receiver-preview"), "-", "~", 1)
 	case "android":
-		version = strings.TrimSuffix(agentVersion, "-android")
+		version = strings.Replace(strings.TrimSuffix(version, "-android"), "-", "~", 1)
 	case "linux":
-		version = strings.SplitN(strings.TrimPrefix(agentVersion, "v"), "-", 2)[0]
 	default:
 		return
 	}
-	if !stableReleaseTag.MatchString("v" + version) {
+	if !installedReceiverVersion.MatchString(version) {
 		return
 	}
 	client := receiverReleaseHTTPClient()
@@ -388,6 +388,7 @@ func (a *Agent) watchLocalCommandFile(ctx context.Context) {
 			Action     string `json:"action"`
 			Tag        string `json:"tag,omitempty"`
 			Command    string `json:"command,omitempty"`
+			Index      int    `json:"index,omitempty"`
 			Generation uint64 `json:"generation,omitempty"`
 		}
 		if json.Unmarshal(data, &cmd) != nil {
@@ -400,7 +401,7 @@ func (a *Agent) watchLocalCommandFile(ctx context.Context) {
 			}
 		case "power_menu":
 			if a.powerKey != nil && cmd.Command != "" {
-				a.powerKey.HandleLocalAction(cmd.Command, cmd.Generation)
+				a.powerKey.HandleLocalAction(cmd.Command, cmd.Index, cmd.Generation)
 			}
 		}
 	}

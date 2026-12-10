@@ -299,54 +299,145 @@ func TestMultiHostLegacyExclusiveCompatibility(t *testing.T) {
 func TestPowerKeyStateMachine(t *testing.T) {
 	var sm powerKeyStateMachine
 	t0 := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+	const devA = "/dev/input/event0"
+	const devB = "/dev/input/event1"
 
-	// 1. In standby: short press (<600ms) wakes screen without opening menu.
-	sm.OnPress(t0, true)
-	res := sm.OnRelease(t0.Add(200*time.Millisecond), true)
+	// 1. In standby: x86 ACPI instantaneous press+release (<1ms) wakes screen immediately without opening menu.
+	sm.OnPressDev(devA, t0, true)
+	res := sm.OnReleaseDev(devA, t0.Add(500*time.Microsecond), true)
 	if !res.WakeScreen || res.Menu != nil || res.Action != "" {
-		t.Fatalf("standby short press unexpected result: %+v", res)
+		t.Fatalf("standby ACPI instant pulse unexpected result: %+v", res)
 	}
 
-	// 2. While awake: hold >=600ms opens Power Menu via tick, and subsequent release is ignored.
+	// 2. Duplicate contact bounce / dual LNXPWRBN+PNP0C0C event within 80ms of release is ignored.
+	sm.OnPressDev(devB, t0.Add(10*time.Millisecond), false)
+	if bounce := sm.OnReleaseDev(devB, t0.Add(11*time.Millisecond), false); bounce.Changed || bounce.Menu != nil {
+		t.Fatalf("bounce within 80ms of release should be ignored, got %+v", bounce)
+	}
+
+	// 3. While awake: x86 ACPI instantaneous press+release opens Power Menu with safe default "cancel" (index 2).
 	t1 := t0.Add(2 * time.Second)
-	sm.OnPress(t1, false)
-	res = sm.OnTick(t1.Add(650*time.Millisecond), false)
-	if res.Menu == nil || !res.Menu.Visible || res.Menu.Selected != 0 {
-		t.Fatalf("expected power menu opened at index 0, got %+v", res)
-	}
-	rel := sm.OnRelease(t1.Add(750*time.Millisecond), false)
-	if rel.Changed || rel.Action != "" {
-		t.Fatalf("release after hold-open should be ignored, got %+v", rel)
+	sm.OnPressDev(devA, t1, false)
+	res = sm.OnReleaseDev(devA, t1.Add(1*time.Millisecond), false)
+	if res.Menu == nil || !res.Menu.Visible || res.Menu.Selected != defaultPowerMenuSelection {
+		t.Fatalf("expected power menu opened at safe default cancel (%d), got %+v", defaultPowerMenuSelection, res)
 	}
 
-	// 3. While menu open: short press cycles 0 -> 1 ("poweroff") and resets 5s timer.
-	t2 := t1.Add(2 * time.Second)
-	sm.OnPress(t2, false)
-	res = sm.OnRelease(t2.Add(150*time.Millisecond), false)
-	if res.Menu == nil || res.Menu.Selected != 1 {
-		t.Fatalf("expected short press to select option 1 (poweroff), got %+v", res)
+	// 4. While menu open: single ACPI tap advances selection after double-tap window (2 cancel -> 0 reboot).
+	t2 := t1.Add(1 * time.Second)
+	sm.OnPressDev(devA, t2, false)
+	sm.OnReleaseDev(devA, t2.Add(1*time.Millisecond), false)
+	if early := sm.OnTick(t2.Add(200*time.Millisecond), false); early.Changed {
+		t.Fatalf("single tap should wait for double-tap window before switching, got %+v", early)
+	}
+	sw1 := sm.OnTick(t2.Add(500*time.Millisecond), false)
+	if sw1.Menu == nil || sw1.Menu.Selected != 0 {
+		t.Fatalf("expected single tap to advance from cancel(2) to reboot(0), got %+v", sw1)
 	}
 
-	// 4. While menu open: hold >=700ms confirms selected option ("poweroff").
+	// 5. Late press right after 450ms tap deadline (with tick delayed!) MUST resolve the due single tap first.
 	t3 := t2.Add(1 * time.Second)
-	sm.OnPress(t3, false)
-	res = sm.OnTick(t3.Add(750*time.Millisecond), false)
-	if res.Action != "poweroff" || res.Menu != nil {
-		t.Fatalf("expected confirm action=poweroff and menu closed, got %+v", res)
+	sm.OnPressDev(devA, t3, false)
+	sm.OnReleaseDev(devA, t3.Add(1*time.Millisecond), false) // pendingTapDeadline = t3 + 451ms
+	// Press at t3 + 500ms WITHOUT calling OnTick first: must advance 0->1 ("poweroff") and NOT confirm reboot!
+	latePress := sm.OnPressDev(devA, t3.Add(500*time.Millisecond), false)
+	if latePress.Action != "" || latePress.Menu == nil || latePress.Menu.Selected != 1 {
+		t.Fatalf("press after 450ms deadline without tick must advance to poweroff(1) without confirming, got %+v", latePress)
 	}
-	sm.OnRelease(t3.Add(850*time.Millisecond), false)
+	sm.OnReleaseDev(devA, t3.Add(501*time.Millisecond), false)
+	// Let that tap expire? Cancel it via OnDeviceLost to keep poweroff(1) highlighted cleanly.
+	sm.OnDeviceLost(devA)
 
-	// 5. Menu auto-closes after 5 seconds without input.
+	// 6. Cross-device second pulse MUST NOT confirm double-tap; same-device complete press+release DOES confirm.
 	t4 := t3.Add(2 * time.Second)
-	sm.OpenMenu(t4)
-	if tickEarly := sm.OnTick(t4.Add(4*time.Second), false); tickEarly.Changed {
+	sm.OnPressDev(devA, t4, false)
+	sm.OnReleaseDev(devA, t4.Add(1*time.Millisecond), false)
+	// Different device devB pressing at +200ms must NOT confirm.
+	crossPress := sm.OnPressDev(devB, t4.Add(200*time.Millisecond), false)
+	crossRel := sm.OnReleaseDev(devB, t4.Add(201*time.Millisecond), false)
+	if crossPress.Action != "" || crossRel.Action != "" {
+		t.Fatalf("cross-device pulse must not confirm destructive action: press=%+v rel=%+v", crossPress, crossRel)
+	}
+	// Now same-device double-tap on devB (second press > 80ms after release, < 450ms): confirms ONLY on complete release!
+	t5 := t4.Add(360 * time.Millisecond)
+	p2 := sm.OnPressDev(devB, t5, false)
+	if p2.Action != "" {
+		t.Fatalf("second down edge must NOT confirm before release, got %+v", p2)
+	}
+	r2 := sm.OnReleaseDev(devB, t5.Add(1*time.Millisecond), false)
+	if r2.Action != "poweroff" || r2.Menu != nil {
+		t.Fatalf("expected same-device complete double-tap release to confirm poweroff, got %+v", r2)
+	}
+
+	// 7. GPIO release bounce within 80ms after long tap (>80ms) MUST NOT trigger double-tap confirm.
+	t6 := t5.Add(2 * time.Second)
+	sm.OpenMenu(t6)
+	sm.SelectOption(t6.Add(100*time.Millisecond), 0, sm.generation) // highlight reboot(0)
+	sm.OnPressDev(devA, t6.Add(200*time.Millisecond), false)
+	sm.OnReleaseDev(devA, t6.Add(400*time.Millisecond), false) // 200ms GPIO press
+	// Bounce 20ms after release must be ignored!
+	bPress := sm.OnPressDev(devA, t6.Add(420*time.Millisecond), false)
+	bRel := sm.OnReleaseDev(devA, t6.Add(430*time.Millisecond), false)
+	if bPress.Action != "" || bRel.Action != "" {
+		t.Fatalf("GPIO release bounce within 80ms must never confirm, got press=%+v rel=%+v", bPress, bRel)
+	}
+
+	// 8. GPIO hold confirm (>=700ms) NEVER fires on OnTick timer; confirms ONLY on complete OnRelease.
+	t7 := t6.Add(2 * time.Second)
+	sm.CloseMenu()
+	sm.OnPressDev(devA, t7, false)
+	holdOpen := sm.OnTick(t7.Add(650*time.Millisecond), false)
+	if holdOpen.Menu == nil || !holdOpen.Menu.Visible || holdOpen.Menu.Selected != defaultPowerMenuSelection {
+		t.Fatalf("expected GPIO hold-open at safe default cancel, got %+v", holdOpen)
+	}
+	sm.OnReleaseDev(devA, t7.Add(750*time.Millisecond), false)
+	sm.SelectOption(t7.Add(900*time.Millisecond), 0, sm.generation) // reboot(0)
+	t8 := t7.Add(1 * time.Second)
+	sm.OnPressDev(devA, t8, false)
+	if tickHold := sm.OnTick(t8.Add(900*time.Millisecond), false); tickHold.Action != "" {
+		t.Fatalf("OnTick must never execute destructive confirm before release, got %+v", tickHold)
+	}
+	relHold := sm.OnReleaseDev(devA, t8.Add(950*time.Millisecond), false)
+	if relHold.Action != "reboot" || relHold.Menu != nil {
+		t.Fatalf("expected GPIO complete hold release to confirm reboot, got %+v", relHold)
+	}
+
+	// 9. Late press AFTER 5s menu expiry (with tick delayed!) MUST expire menu first, NOT revive destructive selection.
+	t9 := t8.Add(2 * time.Second)
+	sm.OpenMenu(t9)
+	sm.SelectOption(t9.Add(100*time.Millisecond), 1, sm.generation) // highlight poweroff(1), expires t9+5.1s
+	// Jump past 5.1s deadline without calling OnTick: pressing must expire old menu and open fresh menu on cancel(2)!
+	tExpired := t9.Add(5200 * time.Millisecond)
+	sm.OnPressDev(devA, tExpired, false)
+	fresh := sm.OnReleaseDev(devA, tExpired.Add(1*time.Millisecond), false)
+	if fresh.Action != "" || fresh.Menu == nil || fresh.Menu.Selected != defaultPowerMenuSelection {
+		t.Fatalf("press after expired menu must open fresh menu at cancel(%d), got %+v", defaultPowerMenuSelection, fresh)
+	}
+
+	// 10. Local OSD action enforces generation + expiry + two-step select/confirm.
+	gen := sm.generation
+	if badGen := sm.ConfirmLocalAction(tExpired.Add(100*time.Millisecond), "cancel", gen+99); badGen.Changed {
+		t.Fatalf("stale generation cancel must be ignored, got %+v", badGen)
+	}
+	if unSelected := sm.ConfirmLocalAction(tExpired.Add(150*time.Millisecond), "reboot", gen); unSelected.Action != "" {
+		t.Fatalf("confirming unselected reboot must be ignored, got %+v", unSelected)
+	}
+	sm.SelectOption(tExpired.Add(200*time.Millisecond), 0, gen)
+	if okConfirm := sm.ConfirmLocalAction(tExpired.Add(300*time.Millisecond), "reboot", gen); okConfirm.Action != "reboot" {
+		t.Fatalf("expected selected local reboot confirm to succeed, got %+v", okConfirm)
+	}
+
+	// 11. Menu auto-closes after 5 seconds without input.
+	t10 := tExpired.Add(2 * time.Second)
+	sm.OpenMenu(t10)
+	if tickEarly := sm.OnTick(t10.Add(4*time.Second), false); tickEarly.Changed {
 		t.Fatalf("menu closed too early at 4s: %+v", tickEarly)
 	}
-	if tickLate := sm.OnTick(t4.Add(5100*time.Millisecond), false); !tickLate.Changed || tickLate.Menu != nil {
+	if tickLate := sm.OnTick(t10.Add(5100*time.Millisecond), false); !tickLate.Changed || tickLate.Menu != nil {
 		t.Fatalf("expected menu auto-close after 5s, got %+v", tickLate)
 	}
 
-	// 6. Verify evdev KEY_POWER 24-byte and 16-byte parsers.
+	// 12. Verify evdev KEY_POWER 24-byte, 16-byte, SYN_DROPPED, and SYN_REPORT parsers.
 	raw64 := make([]byte, 24)
 	binary.LittleEndian.PutUint16(raw64[16:18], evKeyType)
 	binary.LittleEndian.PutUint16(raw64[18:20], keyPowerCode)
@@ -360,6 +451,12 @@ func TestPowerKeyStateMachine(t *testing.T) {
 	binary.LittleEndian.PutUint32(raw32[12:16], 0)
 	if ok, val := parsePowerKeyEvent(raw32); !ok || val != 0 {
 		t.Fatalf("32-bit KEY_POWER parse failed: ok=%v val=%d", ok, val)
+	}
+	rawDrop := make([]byte, 24)
+	binary.LittleEndian.PutUint16(rawDrop[16:18], evSynType)
+	binary.LittleEndian.PutUint16(rawDrop[18:20], synDroppedCode)
+	if ev := parseEvdevPowerEvent(rawDrop); !ev.IsDropped {
+		t.Fatalf("SYN_DROPPED parse failed: %+v", ev)
 	}
 }
 

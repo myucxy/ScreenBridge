@@ -1,0 +1,68 @@
+diff --git a/src/config.cpp b/src/config.cpp
+index e0e8647..bb72ed2 100644
+--- a/src/config.cpp
++++ b/src/config.cpp
+@@ -795,7 +795,8 @@ namespace config {
+     },  // display_device
+ 
+     0,  // max_bitrate
+-    0  // minimum_fps_target (0 = framerate)
++    0,  // minimum_fps_target (0 = framerate)
++    true  // keep_display_awake
+   };
+ 
+   /**
+@@ -1722,6 +1723,7 @@ namespace config {
+ 
+     int_f(vars, "max_bitrate", video.max_bitrate);
+     double_between_f(vars, "minimum_fps_target", video.minimum_fps_target, {0.0, 1000.0});
++    bool_f(vars, "keep_display_awake", video.keep_display_awake);
+ 
+     path_f(vars, "pkey", nvhttp.pkey);
+     path_f(vars, "cert", nvhttp.cert);
+diff --git a/src/config.h b/src/config.h
+index 7861538..bbcdef9 100644
+--- a/src/config.h
++++ b/src/config.h
+@@ -219,6 +219,7 @@ namespace config {
+ 
+     int max_bitrate;  ///< Maximum bitrate ceiling in kbps for bitrate requested from the client.
+     double minimum_fps_target;  ///< Lowest framerate that will be used when streaming. Range 0-1000, 0 = half of client's requested framerate.
++    bool keep_display_awake;  ///< Keep Windows display awake (ES_DISPLAY_REQUIRED) while capturing.
+   };
+ 
+   /**
+diff --git a/src/platform/windows/display_base.cpp b/src/platform/windows/display_base.cpp
+index 151b8a6..4e39a4d 100644
+--- a/src/platform/windows/display_base.cpp
++++ b/src/platform/windows/display_base.cpp
+@@ -242,9 +242,14 @@ namespace platf::dxgi {
+     // capture, best case is that capture stops until it powers back on. However,
+     // worst case it will trigger us to reinit DD, waking the display back up in
+     // a neverending cycle of waking and sleeping the display of an idle machine.
+-    SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+-    auto clear_display_required = util::fail_guard([]() {
+-      SetThreadExecutionState(ES_CONTINUOUS);
++    const bool keep_awake = config::video.keep_display_awake;
++    if (keep_awake) {
++      SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
++    }
++    auto clear_display_required = util::fail_guard([keep_awake]() {
++      if (keep_awake) {
++        SetThreadExecutionState(ES_CONTINUOUS);
++      }
+     });
+ 
+     sleep_overshoot_logger.reset();
+@@ -547,8 +552,9 @@ namespace platf::dxgi {
+         break;
+       }
+ 
+-      // If we made it here without finding an output, try to power on the display and retry.
+-      if (tries == 0) {
++      // If we made it here without finding an output, try to power on the display and retry
++      // unless keep_display_awake is disabled (so an intentionally sleeping display is not woken).
++      if (tries == 0 && config::video.keep_display_awake) {
+         SetThreadExecutionState(ES_DISPLAY_REQUIRED);
+         Sleep(500);
+       }

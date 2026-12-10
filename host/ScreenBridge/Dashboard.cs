@@ -1346,6 +1346,16 @@ sealed partial class MainWindow
             $"{UiLanguage.Text("实际输出","Current output")}    {Describe(display.Active?display.Current:null)}\n"+
             $"{UiLanguage.Text("Windows 虚拟屏","Windows virtual display")}    {Describe(targetCtrl.ReadWindowsMode(display.Connector))}\n"+
             $"{UiLanguage.Text("串流模式","Stream mode")}    {streamDesc}";
+        var displayPower=output?.PowerState switch
+        {
+            "standby"=>Text("显示器待机","Display standby"),
+            "blackout"=>Text("屏幕遮黑","Screen blacked out"),
+            "locked"=>Text("Windows 已锁定","Windows is locked"),
+            "waking"=>Text("正在恢复画面","Restoring display"),
+            "wake_failed"=>Text("显示器唤醒失败","Display wake failed"),
+            _=>null
+        };
+        if(displayPower is not null)text+=$"\n{Text("电源状态","Display power")}    {displayPower}";
         if(output is not null&&(!string.IsNullOrWhiteSpace(output.Codec)||!string.IsNullOrWhiteSpace(output.Decoder)||output.ConnectMs>0))
         {
             var decodeParts=new List<string>();
@@ -1603,7 +1613,7 @@ sealed partial class MainWindow
         _resumePending.Remove(address);
         _unverifiedPlans.Remove(address);
         _resumeRetry.Remove(address);
-        _powerSent.Remove(address);
+        _powerDelivery.Forget(address);
         _unifiedConnectErrors.Remove(address);
         _lastReceiverProbe.Remove(address);
         if(_receiverFilter==address)_receiverFilter=null;

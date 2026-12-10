@@ -29,7 +29,7 @@ public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, 
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
     HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
-    string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false);
+    string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false, string? PowerState = null);
 public sealed record VideoPairing(string VideoPin);
 
 public static class Profiles
@@ -62,6 +62,7 @@ public sealed class BoxClient : IDisposable
     readonly string _token;
     readonly object _leaseLock=new();
     Lease? _lease;
+    long _powerSequence;
     sealed record Lease(string Id,CancellationTokenSource Stop,bool Shared);
     const string LeaseHeader="X-ScreenBridge-Lease";
     internal System.Net.IPAddress Address { get; }
@@ -88,7 +89,8 @@ public sealed class BoxClient : IDisposable
             if(current is System.Security.Authentication.AuthenticationException)return true;
         return false;
     }
-    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null,bool includeSharing=true)
+    async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null,bool includeSharing=true,
+        (string Name,string Value)[]? headers=null)
     {
         using var request=new HttpRequestMessage(method,path);
         if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
@@ -98,6 +100,7 @@ public sealed class BoxClient : IDisposable
         lock(_leaseLock){ lease=leaseOverride??_lease?.Id; leaseShared=_lease?.Shared??true; }
         if(includeSharing&&leaseShared) request.Headers.Add("X-ScreenBridge-Sharing","per-output");
         if(lease is not null)request.Headers.Add(LeaseHeader,lease);
+        if(headers is not null)foreach(var (name,value) in headers)request.Headers.Add(name,value);
         if(payload!=null) request.Content=JsonContent.Create(payload, options:Json);
         using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         deadline.CancelAfter(timeout??TimeSpan.FromSeconds(23));
@@ -129,16 +132,30 @@ public sealed class BoxClient : IDisposable
     public Task<BoxStatus> Status(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Get,"/v1/status",cancellation:cancellation);
     public Task<BoxStatus> WakeDisplay(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Post,"/v1/display/wake",cancellation:cancellation);
     public Task<BoxStatus> SetIdleTimeout(int seconds)=>Send<BoxStatus>(HttpMethod.Put,"/v1/display/power",new {idle_seconds=seconds});
-    internal Task<BoxStatus> HostDisplayPower(bool asleep,CancellationToken cancellation=default) =>
-        Send<BoxStatus>(HttpMethod.Put,"/v2/display/host-power",new {state=asleep?"off":"on"},cancellation);
+    internal Task<BoxStatus> HostDisplayPower(HostDisplayState power,string leaseId,CancellationToken cancellation=default)
+    {
+        bool shared;
+        lock(_leaseLock)
+        {
+            if(_lease is not { } lease || lease.Id!=leaseId)throw new BoxRequestException("SESSION_EXPIRED");
+            shared=lease.Shared;
+        }
+        // Older receivers enforce the original JSON schema and ignore new headers.
+        var state=power is HostDisplayState.Off or HostDisplayState.Suspended ? "off" : "on";
+        var mode=power switch { HostDisplayState.Locked=>"locked", HostDisplayState.Suspended=>"suspended", _=>state };
+        var sequence=Interlocked.Increment(ref _powerSequence).ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return Send<BoxStatus>(HttpMethod.Put,"/v2/display/host-power",new {state},cancellation,leaseOverride:leaseId,includeSharing:shared,
+            headers:[("X-ScreenBridge-Power-Sequence",sequence),("X-ScreenBridge-Power-Mode",mode)]);
+    }
     public Task<BoxStatus> Presence(string state,CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Put,"/v1/host/presence",new{state},cancellation);
     public Task<VideoPairing> VideoPair(int videoPort=0,CancellationToken cancellation=default)=>Send<VideoPairing>(HttpMethod.Post,"/v1/video/pair",videoPort==0?null:new{video_port=videoPort},cancellation);
     internal Task<VideoPairing> PairOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
         Send<VideoPairing>(HttpMethod.Post, "/v2/output/pair", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort),cancellation);
     internal Task<BoxStatus> ApplyOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
         Send<BoxStatus>(HttpMethod.Put, "/v2/output/apply", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort, route.Profile),cancellation);
-    internal Task<BoxStatus> StopOutput(string connector,CancellationToken cancellation=default) =>
-        Send<BoxStatus>(HttpMethod.Post, "/v2/output/stop", new { connector },cancellation);
+    internal Task<BoxStatus> StopOutput(string connector,CancellationToken cancellation=default,bool keepCover=false) =>
+        Send<BoxStatus>(HttpMethod.Post, "/v2/output/stop", new { connector },cancellation,
+            headers:keepCover?[("X-ScreenBridge-Keep-Cover","1")]:null);
     public Task<BoxStatus> Apply(long generation,Profile profile,string layout="extend",int videoPort=0,CancellationToken cancellation=default)
     {
         var request=new ApplyRequest(Guid.NewGuid().ToString("N"),generation,profile,layout,videoPort);

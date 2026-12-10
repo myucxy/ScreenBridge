@@ -117,6 +117,7 @@ static class SunshineConfigBuilder
             "dd_configuration_option = verify_only",
             "dd_resolution_option = disabled",
             "dd_refresh_rate_option = disabled",
+            "keep_display_awake = false",
             "hevc_mode = 0",
             "av1_mode = 1",
             $"minimum_fps_target = {minFpsTarget}",

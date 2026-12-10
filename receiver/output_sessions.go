@@ -31,14 +31,15 @@ type outputRequest struct {
 }
 
 type outputStatus struct {
-	Connector string   `json:"connector"`
-	State     string   `json:"state"`
-	Profile   *Profile `json:"stream_profile,omitempty"`
-	LastError string   `json:"last_error,omitempty"`
-	Codec     string   `json:"codec,omitempty"`
-	Decoder   string   `json:"decoder,omitempty"`
-	ConnectMs int64    `json:"connect_ms,omitempty"`
-	Occupied  bool     `json:"occupied,omitempty"`
+	Connector  string   `json:"connector"`
+	State      string   `json:"state"`
+	Profile    *Profile `json:"stream_profile,omitempty"`
+	LastError  string   `json:"last_error,omitempty"`
+	Codec      string   `json:"codec,omitempty"`
+	Decoder    string   `json:"decoder,omitempty"`
+	ConnectMs  int64    `json:"connect_ms,omitempty"`
+	Occupied   bool     `json:"occupied,omitempty"`
+	PowerState string   `json:"power_state,omitempty"`
 }
 
 type outputSession struct {
@@ -54,6 +55,7 @@ type outputSession struct {
 	restorePairing func()
 	playerPID      int
 	fallbackCompat bool
+	covered        bool
 	startedAt      time.Time
 }
 
@@ -160,11 +162,32 @@ func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
 
 func (a *Agent) outputSnapshotLocked() []outputStatus {
 	statuses := make([]outputStatus, 0, len(a.outputs))
+	now := time.Now()
 	for _, session := range a.outputs {
-		statuses = append(statuses, session.outputStatus)
+		statuses = append(statuses, a.outputStatusLocked(session, now))
 	}
 	slices.SortFunc(statuses, func(l, r outputStatus) int { return strings.Compare(l.Connector, r.Connector) })
 	return statuses
+}
+
+func (a *Agent) outputStatusLocked(session *outputSession, now time.Time) outputStatus {
+	status := session.outputStatus
+	sleep := a.sleepingOutputs[session.Connector]
+	switch {
+	case sleep != nil && sleep.LastError != "":
+		status.PowerState = "wake_failed"
+	case sleep != nil && sleep.Waking:
+		status.PowerState = "waking"
+	case sleep != nil && (sleep.Method != "blackout" || a.power.state == "standby"):
+		status.PowerState = "standby"
+	case sleep != nil:
+		status.PowerState = "blackout"
+	case session.covered && a.ownerDisplayPowerLocked(session.owner, now) == "locked":
+		status.PowerState = "locked"
+	case session.covered:
+		status.PowerState = "waking"
+	}
+	return status
 }
 
 func (a *Agent) hasOutputPlayersLocked() bool {
@@ -195,6 +218,22 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 	}
 	session.State, session.LastError, session.Profile = "waiting_host", code, nil
 	session.Codec, session.Decoder, session.ConnectMs = "", "", 0
+}
+
+func (a *Agent) coverOwnerOutputsLocked(owner string) {
+	var stopping []*outputSession
+	for _, session := range a.outputs {
+		if session.owner == owner {
+			session.covered = true
+			if session.cancel != nil {
+				session.cancel()
+				stopping = append(stopping, session)
+			}
+		}
+	}
+	for _, session := range stopping {
+		a.stopOutputLocked(session, "")
+	}
 }
 
 func (a *Agent) clearOwnerOutputsLocked(owner string) {
@@ -405,8 +444,11 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	session := &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
 		owner:        owner, peer: peer, leaseID: leaseID,
-		request:      in, display: display, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
-		startedAt:    time.Now(),
+		request: in, display: display, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
+		startedAt: time.Now(),
+	}
+	if previous := a.outputs[in.Connector]; previous != nil && previous.owner == owner {
+		session.covered = previous.covered
 	}
 	if !pairing {
 		session.Profile = &effectiveProfile
@@ -444,6 +486,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 				a.mu.Lock()
 				if a.outputs[in.Connector] == session && session.State == "starting" {
 					session.State = "rendering_unverified"
+					session.covered = false
 					if evidence.codec != "" {
 						session.Codec = evidence.codec
 					} else if fallbackCompat || (a.platformPlayer == "" && !a.effectiveHardwareProfile().HasCodec("HEVC")) {
@@ -738,19 +781,21 @@ func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bo
 	return args
 }
 
-func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, owner string, shared bool, connector string) {
+func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, owner string, shared bool, connector string, keepCover bool) {
 	if session := a.outputs[connector]; session != nil {
 		if session.owner != "" && owner != "" && session.owner != owner {
 			fail(w, 409, "OUTPUT_IN_USE")
 			return
 		}
 		a.stopOutputLocked(session, "")
-		delete(a.outputs, connector)
+		if !keepCover || !session.covered {
+			delete(a.outputs, connector)
+		}
 		a.updatePowerLocked()
 		a.publishLocked()
 		a.reconcileCastAsync()
 	}
-	if sleep := a.sleepingOutputs[connector]; sleep != nil {
+	if sleep := a.sleepingOutputs[connector]; sleep != nil && !keepCover {
 		if sleep.Owner != "" && owner != "" && sleep.Owner != owner {
 			fail(w, 409, "OUTPUT_IN_USE")
 			return
@@ -761,16 +806,15 @@ func (a *Agent) handleOutputStopLocked(w http.ResponseWriter, owner string, shar
 }
 
 func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared bool, in outputRequest, route string) {
+	if a.rejectSleepingStreamLocked(w, owner) {
+		return
+	}
 	if !a.supportsOutputSessions() {
 		if a.androidPlayback != nil {
 			fail(w, 503, "PLAYBACK_UNAVAILABLE")
 		} else {
 			fail(w, 503, "MULTI_DISPLAY_NEEDS_MAPPING")
 		}
-		return
-	}
-	if a.isOwnerDisplayOffLocked(owner, time.Now()) {
-		fail(w, 409, "HOST_DISPLAY_ASLEEP")
 		return
 	}
 	if a.proc != nil {
@@ -781,7 +825,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		fail(w, 409, "CAST_IN_USE")
 		return
 	}
-	if existing := a.outputs[in.Connector]; existing != nil && existing.cancel != nil && existing.owner != "" && existing.owner != owner {
+	if existing := a.outputs[in.Connector]; existing != nil && (existing.cancel != nil || existing.covered) && existing.owner != "" && existing.owner != owner {
 		fail(w, 409, "OUTPUT_IN_USE")
 		return
 	}
@@ -805,6 +849,10 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 	}
 	if sleep := a.sleepingOutputs[in.Connector]; sleep != nil && sleep.Owner == owner {
 		if err := a.wakeConnectorSynchronouslyReleasingMuLocked(owner, in.Connector); err != nil {
+			if errors.Is(err, errDisplayWakeSuperseded) {
+				fail(w, 409, "DISPLAY_CHANGED")
+				return
+			}
 			fail(w, 503, "DISPLAY_WAKE_FAILED")
 			return
 		}
@@ -826,8 +874,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		return
 	}
 	peer = lease.Peer
-	if a.isOwnerDisplayOffLocked(owner, time.Now()) {
-		fail(w, 409, "HOST_DISPLAY_ASLEEP")
+	if a.rejectSleepingStreamLocked(w, owner) {
 		return
 	}
 	if a.proc != nil {
@@ -838,7 +885,7 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		fail(w, 409, "CAST_IN_USE")
 		return
 	}
-	if existing := a.outputs[in.Connector]; existing != nil && existing.cancel != nil && existing.owner != "" && existing.owner != owner {
+	if existing := a.outputs[in.Connector]; existing != nil && (existing.cancel != nil || existing.covered) && existing.owner != "" && existing.owner != owner {
 		fail(w, 409, "OUTPUT_IN_USE")
 		return
 	}
@@ -917,6 +964,15 @@ func (a *Agent) refreshOutputsLocked() {
 
 func (a *Agent) applyDisplaysLocked(displays []Display, probeOK bool) {
 	displays = a.mergeSleepingDisplaysLocked(displays, probeOK)
+	if probeOK {
+		for conn, session := range a.outputs {
+			if session.covered && !slices.ContainsFunc(displays, func(d Display) bool {
+				return d.Connector == conn && sameDisplayIdentity(d, session.display)
+			}) {
+				session.covered = false
+			}
+		}
+	}
 	if a.platformDisplays != nil {
 		if a.platformPlayer != "" && len(a.platformPlaybackBlockers(displays)) != 0 {
 			a.checkOutputsLocked(nil)

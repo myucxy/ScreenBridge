@@ -15,6 +15,12 @@ import (
 	"unsafe"
 )
 
+const (
+	// EVIOCSCLOCKID = _IOW('E', 0xa0, int) = 0x400445a0 (identical on Linux amd64 & arm64)
+	eviocSClockID  = 0x400445a0
+	clockMonotonic = int32(1)
+)
+
 type powerDevEvent struct {
 	dev  string
 	val  int32
@@ -24,6 +30,7 @@ type powerDevEvent struct {
 
 type powerLocalCmd struct {
 	action     string
+	index      int
 	generation uint64
 }
 
@@ -32,7 +39,6 @@ type powerKeyManager struct {
 	agent   *Agent
 	runner  func(action string) error
 	localCh chan powerLocalCmd
-	devices []string
 }
 
 func newPowerKeyManager(a *Agent) *powerKeyManager {
@@ -52,15 +58,38 @@ func newPowerKeyManager(a *Agent) *powerKeyManager {
 	}
 }
 
-// hasPowerKeyCapability verifies /sys/class/input/eventX/device/capabilities/key advertises KEY_POWER (116)
-// and does NOT advertise standard alphanumeric keyboard keys (e.g. KEY_Q=16, KEY_A=30, KEY_SPACE=57).
+func capBitmapAllZero(sysPath, capName string) bool {
+	raw, err := os.ReadFile(filepath.Join(sysPath, "device", "capabilities", capName))
+	if err != nil {
+		return true
+	}
+	for _, field := range strings.Fields(strings.TrimSpace(string(raw))) {
+		v, err := strconv.ParseUint(field, 16, 64)
+		if err != nil || v != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// hasPowerKeyCapability verifies /sys/class/input/eventX is a dedicated ACPI/platform power button
+// with KEY_POWER (116), zero pointer/touch axes (rel/abs == 0), and zero standard keyboard keys (1..88).
 func hasPowerKeyCapability(sysPath string) bool {
 	nameBytes, err := os.ReadFile(filepath.Join(sysPath, "device", "name"))
 	if err != nil {
 		return false
 	}
-	lower := strings.ToLower(strings.TrimSpace(string(nameBytes)))
-	if !strings.Contains(lower, "power button") && !strings.Contains(lower, "pwrbtn") {
+	lowerName := strings.ToLower(strings.TrimSpace(string(nameBytes)))
+	physBytes, _ := os.ReadFile(filepath.Join(sysPath, "device", "phys"))
+	lowerPhys := strings.ToLower(strings.TrimSpace(string(physBytes)))
+	isTrustedACPI := (lowerName == "power button" || strings.Contains(lowerName, "pwrbtn")) &&
+		(strings.HasPrefix(lowerPhys, "lnxpwrbn/") || strings.HasPrefix(lowerPhys, "pnp0c0c/"))
+	isPureGPIO := lowerName == "gpio-keys"
+	if !isTrustedACPI && !isPureGPIO {
+		return false
+	}
+	// Reject any device advertising relative/absolute pointer or touch axes.
+	if !capBitmapAllZero(sysPath, "rel") || !capBitmapAllZero(sysPath, "abs") {
 		return false
 	}
 	raw, err := os.ReadFile(filepath.Join(sysPath, "device", "capabilities", "key"))
@@ -85,18 +114,20 @@ func hasPowerKeyCapability(sysPath string) bool {
 	if !hasBit(keyPowerCode) {
 		return false
 	}
-	if hasBit(16) || hasBit(30) || hasBit(57) {
-		return false
+	// Reject any node advertising standard keyboard keys (KEY_ESC=1 .. KEY_F12=88).
+	for code := 1; code <= 88; code++ {
+		if hasBit(code) {
+			return false
+		}
 	}
 	return true
 }
 
-func discoverPowerKeyDevices() []string {
+func discoverPowerKeyDevices() (readable []string, unreadable []string) {
 	entries, err := filepath.Glob("/sys/class/input/event*")
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	var out []string
 	for _, sysPath := range entries {
 		if !hasPowerKeyCapability(sysPath) {
 			continue
@@ -104,10 +135,12 @@ func discoverPowerKeyDevices() []string {
 		devPath := filepath.Join("/dev/input", filepath.Base(sysPath))
 		if f, err := os.OpenFile(devPath, os.O_RDONLY|syscall.O_NONBLOCK, 0); err == nil {
 			_ = f.Close()
-			out = append(out, devPath)
+			readable = append(readable, devPath)
+		} else {
+			unreadable = append(unreadable, devPath)
 		}
 	}
-	return out
+	return readable, unreadable
 }
 
 func (m *powerKeyManager) Start(ctx context.Context) {
@@ -115,17 +148,109 @@ func (m *powerKeyManager) Start(ctx context.Context) {
 		return
 	}
 	evCh := make(chan powerDevEvent, 32)
-	devs := discoverPowerKeyDevices()
-	if len(devs) == 0 {
-		log.Printf("ScreenBridge power key: no readable power button evdev device found (OSD menu still available)")
-	} else {
-		m.devices = devs
-		log.Printf("ScreenBridge power key: monitoring %v", devs)
-		for _, dev := range devs {
-			go m.readDevice(ctx, dev, evCh)
+	go m.holdLogindInhibitor(ctx)
+	go m.watchDevices(ctx, evCh)
+	go m.loop(ctx, evCh)
+}
+
+// holdLogindInhibitor holds a runtime handle-power-key inhibitor bound to a pipe owned by this process.
+// Because `cat` blocks on stdin, both graceful context cancellation AND SIGKILL close the pipe write end
+// immediately, causing `cat` and `systemd-inhibit` to exit with zero orphan lock left behind.
+func (m *powerKeyManager) holdLogindInhibitor(ctx context.Context) {
+	inhibitBin, err := exec.LookPath("systemd-inhibit")
+	if err != nil {
+		log.Printf("ScreenBridge power key: systemd-inhibit not found (relying on logind.conf.d)")
+		return
+	}
+	catBin, err := exec.LookPath("cat")
+	if err != nil {
+		catBin = "/bin/cat"
+	}
+	for ctx.Err() == nil {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(10 * time.Second):
+				continue
+			}
+		}
+		cmd := exec.CommandContext(ctx, inhibitBin,
+			"--what=handle-power-key",
+			"--who=ScreenBridge",
+			"--why=Physical power key wake and power menu",
+			"--mode=block",
+			catBin,
+		)
+		cmd.Stdin = pr
+		if err := cmd.Start(); err != nil {
+			_ = pr.Close()
+			_ = pw.Close()
+			log.Printf("ScreenBridge power key: failed to acquire logind inhibitor: %v", err)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+				continue
+			}
+		}
+		_ = pr.Close() // child owns read end; parent keeps pw open until exit or SIGKILL
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-ctx.Done():
+			_ = pw.Close()
+			<-done
+			return
+		case waitErr := <-done:
+			_ = pw.Close()
+			if ctx.Err() == nil {
+				log.Printf("ScreenBridge power key: logind inhibitor exited (%v), retrying", waitErr)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(15 * time.Second):
+				}
+			}
 		}
 	}
-	go m.loop(ctx, evCh)
+}
+
+func (m *powerKeyManager) watchDevices(ctx context.Context, evCh chan<- powerDevEvent) {
+	watched := make(map[string]bool)
+	warned := false
+	scan := func() {
+		readable, unreadable := discoverPowerKeyDevices()
+		for _, dev := range readable {
+			if watched[dev] {
+				continue
+			}
+			watched[dev] = true
+			nameBytes, _ := os.ReadFile(filepath.Join("/sys/class/input", filepath.Base(dev), "device", "name"))
+			log.Printf("ScreenBridge power key: monitoring %s (%s)", dev, strings.TrimSpace(string(nameBytes)))
+			go m.readDevice(ctx, dev, evCh)
+		}
+		if len(watched) == 0 && !warned {
+			warned = true
+			if len(unreadable) > 0 {
+				log.Printf("ScreenBridge power key: found %v but lacked read permission (check screenbridge-update group / udev)", unreadable)
+			} else {
+				log.Printf("ScreenBridge power key: no physical power button evdev device found yet")
+			}
+		}
+	}
+	scan()
+	ticker := time.NewTicker(10 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			scan()
+		}
+	}
 }
 
 func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<- powerDevEvent) {
@@ -157,6 +282,14 @@ func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<
 				continue
 			}
 		}
+		// Switch kernel evdev timestamps to CLOCK_MONOTONIC so wall-clock/NTP jumps can never forge a hold.
+		clk := clockMonotonic
+		_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), uintptr(eviocSClockID), uintptr(unsafe.Pointer(&clk)))
+		monoOK := errno == 0
+		var anchorGo time.Time
+		var anchorKernel time.Duration
+		dropping := false
+
 		for ctx.Err() == nil {
 			n, err := f.Read(buf)
 			if err != nil {
@@ -172,15 +305,36 @@ func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<
 				emit(powerDevEvent{dev: path, lost: true})
 				break
 			}
+			readNow := time.Now()
 			for offset := 0; offset+eventSize <= n; offset += eventSize {
 				ev := parseEvdevPowerEvent(buf[offset : offset+eventSize])
 				if ev.IsDropped {
-					// SYN_DROPPED: kernel event buffer overflowed — cancel any in-flight press immediately.
+					// SYN_DROPPED: discard remaining corrupted events until next SYN_REPORT and reset gesture.
+					dropping = true
 					emit(powerDevEvent{dev: path, lost: true})
-				} else if ev.IsPowerKey {
-					at := ev.Timestamp
-					if at.IsZero() {
-						at = time.Now()
+					continue
+				}
+				if dropping {
+					if ev.IsSynReport {
+						dropping = false
+					}
+					continue
+				}
+				if ev.IsPowerKey {
+					at := readNow
+					if monoOK && ev.RawSec >= 0 && ev.RawUsec >= 0 && ev.RawUsec < 1_000_000 {
+						kDur := time.Duration(ev.RawSec)*time.Second + time.Duration(ev.RawUsec)*time.Microsecond
+						if anchorGo.IsZero() {
+							anchorGo = readNow
+							anchorKernel = kDur
+						}
+						at = anchorGo.Add(kDur - anchorKernel)
+						// Re-anchor if monotonic drift exceeds 500ms (e.g., suspend/resume gap).
+						if readNow.Sub(at) > 500*time.Millisecond || at.Sub(readNow) > 500*time.Millisecond {
+							anchorGo = readNow
+							anchorKernel = kDur
+							at = readNow
+						}
 					}
 					emit(powerDevEvent{dev: path, val: ev.Value, at: at})
 				}
@@ -198,15 +352,10 @@ func (m *powerKeyManager) readDevice(ctx context.Context, path string, out chan<
 func (m *powerKeyManager) loop(ctx context.Context, evCh <-chan powerDevEvent) {
 	ticker := time.NewTicker(80 * time.Millisecond)
 	defer ticker.Stop()
-	activeDev := ""
 	handleDevEvent := func(ev powerDevEvent) {
 		inStandby := m.isInStandby()
 		if ev.lost {
-			if activeDev == ev.dev {
-				activeDev = ""
-				m.sm.pressed = false
-				m.sm.holdConsumed = false
-			}
+			m.sm.OnDeviceLost(ev.dev)
 			return
 		}
 		now := ev.at
@@ -216,15 +365,9 @@ func (m *powerKeyManager) loop(ctx context.Context, evCh <-chan powerDevEvent) {
 		var res powerKeyEventResult
 		switch ev.val {
 		case 1:
-			if activeDev == "" {
-				activeDev = ev.dev
-				res = m.sm.OnPress(now, inStandby)
-			}
+			res = m.sm.OnPressDev(ev.dev, now, inStandby)
 		case 0:
-			if activeDev == ev.dev || activeDev == "" {
-				activeDev = ""
-				res = m.sm.OnRelease(now, inStandby)
-			}
+			res = m.sm.OnReleaseDev(ev.dev, now, inStandby)
 		}
 		m.applyResult(res)
 	}
@@ -238,23 +381,14 @@ func (m *powerKeyManager) loop(ctx context.Context, evCh <-chan powerDevEvent) {
 			now := time.Now()
 			var res powerKeyEventResult
 			switch cmd.action {
-			case "open":
-				activeDev = ""
-				res = m.sm.OpenMenu(now)
-			case "cancel":
-				res = m.sm.CloseMenu()
-			case "reboot", "poweroff":
-				// Strictly require matching active menu generation and unexpired deadline.
-				if m.sm.menuVisible && cmd.generation == m.sm.generation && now.Before(m.sm.menuExpiresAt) {
-					res = m.sm.CloseMenu()
-					res.Action = cmd.action
-					res.Changed = true
-				}
+			case "select":
+				res = m.sm.SelectOption(now, cmd.index, cmd.generation)
+			case "cancel", "reboot", "poweroff":
+				res = m.sm.ConfirmLocalAction(now, cmd.action, cmd.generation)
 			}
 			m.applyResult(res)
 		case now := <-ticker.C:
-			// Drain any queued evdev release/loss events BEFORE evaluating hold timers so a queued
-			// release can never be beaten by a timer-based destructive confirmation.
+			// Drain queued evdev events before evaluating non-destructive timers.
 			drained := false
 			for !drained {
 				select {
@@ -271,12 +405,12 @@ func (m *powerKeyManager) loop(ctx context.Context, evCh <-chan powerDevEvent) {
 	}
 }
 
-func (m *powerKeyManager) HandleLocalAction(action string, generation uint64) {
+func (m *powerKeyManager) HandleLocalAction(action string, index int, generation uint64) {
 	if m == nil || m.localCh == nil {
 		return
 	}
 	select {
-	case m.localCh <- powerLocalCmd{action: action, generation: generation}:
+	case m.localCh <- powerLocalCmd{action: action, index: index, generation: generation}:
 	default:
 	}
 }
@@ -287,7 +421,10 @@ func (m *powerKeyManager) isInStandby() bool {
 	}
 	m.agent.mu.Lock()
 	defer m.agent.mu.Unlock()
-	return m.agent.power.state == "standby"
+	if m.agent.power.state == "standby" {
+		return true
+	}
+	return len(m.agent.sleepingOutputs) > 0 && len(m.agent.outputs) == 0
 }
 
 func (m *powerKeyManager) applyResult(res powerKeyEventResult) {

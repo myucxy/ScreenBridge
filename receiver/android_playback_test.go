@@ -86,18 +86,19 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 			t.Fatalf("playback failure %s did not retain its diagnosis", report)
 		}
 	}
+	a.coverOwnerOutputsLocked(owner)
 	if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, ""); err != nil {
 		t.Fatal(err)
 	}
 	writeReport(pairID, "first_frame")
 	a.refreshAndroidPlaybackLocked(now)
-	if a.outputs[in.Connector].State != "starting" {
-		t.Fatal("stale frame callback changed the active request")
+	if a.outputs[in.Connector].State != "starting" || !a.outputs[in.Connector].covered {
+		t.Fatal("stale frame callback changed the active request or removed the cover")
 	}
 	writeReport(bridge.request.ID, "first_frame")
 	a.refreshAndroidPlaybackLocked(now)
-	if a.outputs[in.Connector].State != "streaming" {
-		t.Fatal("first-frame acknowledgement did not promote the matching request")
+	if a.outputs[in.Connector].State != "streaming" || a.outputs[in.Connector].covered {
+		t.Fatal("first-frame acknowledgement did not reveal the matching request")
 	}
 	a.refreshAndroidPlaybackLocked(now.Add(androidHeartbeat + time.Second))
 	if _, err := os.Stat(bridge.path("request")); !os.IsNotExist(err) || a.outputs[in.Connector].LastError != "PLAYER_EXIT" {

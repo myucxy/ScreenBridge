@@ -174,7 +174,7 @@ sealed partial class MainWindow : Form
     bool _pendingLayoutApply;
     readonly HashSet<string> _resumePending=new(StringComparer.Ordinal);
     readonly HashSet<string> _unverifiedPlans=new(StringComparer.Ordinal);
-    readonly Dictionary<string,(bool Asleep,long Sent)> _powerSent=new(StringComparer.Ordinal);
+    readonly ReceiverPowerDelivery _powerDelivery=new();
     readonly Dictionary<string,long> _resumeRetry=new(StringComparer.Ordinal);
     readonly bool _launchHidden;
     bool _renderingOutputs;
@@ -341,7 +341,10 @@ sealed partial class MainWindow : Form
         else if(message.Msg==0x0016)_windowsShuttingDown=message.WParam!=IntPtr.Zero;
         if(message.Msg is 0x007E or 0x0219)MultiDisplay.InvalidateTopologyCache();
         if (_windowsPower?.Process(message)==true && IsHandleCreated && !IsDisposed)
-            BeginInvoke(new Action(async()=>{try{await ApplyWindowsPower();}catch{}}));
+        {
+            if(_windowsPower.Locked||_windowsPower.Asleep)_touchRun?.Cancel();
+            _=ApplyWindowsPowerNotification();
+        }
         base.WndProc(ref message);
         if(message.Msg is 0x001a or 0x031a)
         {
@@ -350,6 +353,12 @@ sealed partial class MainWindow : Form
             WindowChrome.ApplyDarkScrollbars(_outputList);
             if(_settingsWindow is { IsDisposed:false })WindowChrome.Apply(_settingsWindow);
         }
+    }
+
+    async Task ApplyWindowsPowerNotification()
+    {
+        try { await ApplyWindowsPower(); }
+        catch(ObjectDisposedException) { }
     }
 
     async Task ApplyWindowsPower()
@@ -380,22 +389,17 @@ sealed partial class MainWindow : Form
                 triggerPoll=true;
                 unlockDelay=unlocked;
             }
-            var receivers=_pairedReceivers.Where(pair=>_outputControllers.TryGetValue(pair.Key,out var ctrl)&&(ctrl.Requested||
-                _desiredConnection&&pair.Value==_client)).ToArray();
+            var receivers=_pairedReceivers.ToArray();
             await Task.WhenAll(receivers.Select(async pair=>{
                 var (address,client)=pair;
+                if(client.TouchLeaseId is not { } lease ||
+                    _receiverInfo.TryGetValue(address,out var info)&&!info.HostDisplayPower)return;
                 bool followWindows;
                 try { followWindows=_preferences.Read(client).FollowWindows; }
                 catch(Exception error) when(error is IOException or UnauthorizedAccessException or JsonException or ObjectDisposedException){return;}
-                var asleep=windowsAsleep&&followWindows;
-                var hadState=_powerSent.TryGetValue(address,out var last);
-                if(!asleep&&!hadState || hadState&&last.Asleep==asleep&&(!asleep||Environment.TickCount64-last.Sent<20_000))return;
-                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                try
-                {
-                    await client.HostDisplayPower(asleep,deadline.Token);
-                    if(_pairedReceivers.ContainsKey(address))_powerSent[address]=(asleep,Environment.TickCount64);
-                }
+                var state=_windowsPower.ReceiverState(followWindows);
+                if(!_powerDelivery.Begin(address,lease,state,Environment.TickCount64))return;
+                try { await SendReceiverPower(client,lease,state); }
                 catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException or ObjectDisposedException) { }
             }));
             if(triggerPoll&&!_windowsPower.Locked&&!_windowsPower.Asleep&&!_cleanedUp&&IsHandleCreated&&!IsDisposed)
@@ -404,6 +408,32 @@ sealed partial class MainWindow : Form
                     if(!_windowsPower.Locked&&!_windowsPower.Asleep&&!_busy&&!_waitingForAction&&!_cleanedUp&&!IsDisposed)
                         await Act(Poll);
                 }));
+        }
+        finally { if(!_cleanedUp)try{_powerSync.Release();}catch(ObjectDisposedException){} }
+    }
+
+    async Task<BoxStatus> SendReceiverPower(BoxClient client,string lease,HostDisplayState state)
+    {
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var status=await client.HostDisplayPower(state,lease,deadline.Token);
+        var address=client.Address.ToString();
+        if(_pairedReceivers.GetValueOrDefault(address)==client&&client.TouchLeaseId==lease&&
+            _windowsPower.ReceiverState(SafeReadPreferences(client).FollowWindows)==state)
+            _powerDelivery.Confirm(address,lease,state,Environment.TickCount64,status);
+        return status;
+    }
+
+    async Task<BoxStatus> RepairReceiverPower(BoxClient client,BoxStatus status)
+    {
+        if(status.HostDisplay is not ("off" or "locked" or "suspended"))return status;
+        try { await _powerSync.WaitAsync(); }
+        catch(ObjectDisposedException){return status;}
+        try
+        {
+            if(_cleanedUp||_windowsPower.ReceiverState(SafeReadPreferences(client).FollowWindows)!=HostDisplayState.On||
+                client.TouchLeaseId is not { } lease)return status;
+            _powerDelivery.Forget(client.Address.ToString());
+            return await SendReceiverPower(client,lease,HostDisplayState.On);
         }
         finally { if(!_cleanedUp)try{_powerSync.Release();}catch(ObjectDisposedException){} }
     }
@@ -630,7 +660,7 @@ sealed partial class MainWindow : Form
         var legacy=_desiredConnection;
         _desiredConnection=false;
         _resumePending.Remove(client.Address.ToString());
-        _powerSent.Remove(client.Address.ToString());
+        _powerDelivery.Forget(client.Address.ToString());
         ChangePreferences(p=>p with {ResumeRequested=false},updateStartup:true);
         try
         {
@@ -699,7 +729,7 @@ sealed partial class MainWindow : Form
             ReleaseLegacyDisplay();
         }
         _resumePending.Remove(address);
-        _powerSent.Remove(address);
+        _powerDelivery.Forget(address);
 
         try
         {
@@ -915,8 +945,9 @@ sealed partial class MainWindow : Form
         var box=_box;var screen=_screen;
         var connectors=box.Displays is {Length:>0} ? string.Join(", ",box.Displays.Select(display=>display.Connector)) : box.Display.Connector;
         SetStatus(()=>UiLanguage.Text($"接收端：{State(box.State)}  屏幕：{connectors}\n",$"Receiver: {State(box.State)}  Displays: {connectors}\n")+
-            (box.HostDisplay=="off"?Text("显示器已随 Windows 待机。\n", "Displays are following Windows standby.\n"):
-                box.PowerState=="standby"?Text("接收端显示器待机。\n", "Receiver displays are in standby.\n"):"")+
+            (box.HostDisplay=="locked"?Text("Windows 已锁定，接收画面已隐藏。\n", "Windows is locked. Remote video is hidden.\n"):
+                box.PowerState=="standby"?Text("接收端显示器待机。\n", "Receiver displays are in standby.\n"):
+                box.HostDisplay is "off" or "suspended"?Text("接收端已响应 Windows 熄屏。\n", "The receiver followed Windows display-off.\n"):"")+
             (_multi.Requested?Text("扩展桌面 · 各屏独立连接", "Extended desktop · independent displays"):
                 box.Display.Connector==""&&box.Displays?.Count(display=>display.Active)>1?Error("MULTI_DISPLAY_NEEDS_MAPPING"):
                 SelectedLayout=="mirror"?UiLanguage.Text("复制 Windows 主屏。","Mirror the Windows primary display."):
@@ -960,7 +991,7 @@ sealed partial class MainWindow : Form
         var activeNonPrimary=_outputControllers
             .Where(entry=>entry.Value.Requested&&entry.Key!=_client?.Address.ToString())
             .Select(entry=>(Address:entry.Key,Controller:entry.Value,Client:_pairedReceivers[entry.Key]))
-            .Where(item=>!(_windowsPower.Asleep&&_preferences.Read(item.Client).FollowWindows))
+            .Where(item=>_windowsPower.ReceiverState(SafeReadPreferences(item.Client).FollowWindows)==HostDisplayState.On)
             .ToArray();
         if(activeNonPrimary.Length>0&&!_windowsPower.Locked)
         {
@@ -992,12 +1023,9 @@ sealed partial class MainWindow : Form
                         await HandleReceiverLeaseLost(probe.Client,probe.Controller,status);
                         continue;
                     }
-                    if(!_windowsPower.Asleep&&!_windowsPower.Locked&&status.HostDisplay=="off")
-                    {
-                        using var wakeDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                        status=await probe.Client.HostDisplayPower(false,wakeDeadline.Token);
-                        _powerSent[probe.Address]=(false,Environment.TickCount64);
-                    }
+                    if(_windowsPower.ReceiverState(SafeReadPreferences(probe.Client).FollowWindows)!=HostDisplayState.On)continue;
+                    status=await RepairReceiverPower(probe.Client,status);
+                    if(_windowsPower.ReceiverState(SafeReadPreferences(probe.Client).FollowWindows)!=HostDisplayState.On)continue;
                     await probe.Controller.Poll(probe.Client,status);
                 }
                 catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
@@ -1027,7 +1055,7 @@ sealed partial class MainWindow : Form
             if(!_windowsPower.Locked)UpdateOutputList();
             return;
         }
-        if(_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+        if(_windowsPower.ReceiverState(SafeReadPreferences(Client).FollowWindows)!=HostDisplayState.On)return;
         try { await RefreshBox(); }
         catch(InvalidOperationException error) when(error.InnerException is HttpRequestException or OperationCanceledException or BoxRequestException)
         {
@@ -1053,24 +1081,17 @@ sealed partial class MainWindow : Form
         }
         if(_multi.Requested&&_box is not null)
         {
-            if(_windowsPower.Locked||_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
-            if(_box.HostDisplay=="off")
-            {
-                try
-                {
-                    using var wakeTimeout=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-                    _box=await Client.HostDisplayPower(false,wakeTimeout.Token);
-                    _powerSent[Client.Address.ToString()]=(false,Environment.TickCount64);
-                }
-                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { return; }
-            }
+            if(_windowsPower.ReceiverState(SafeReadPreferences(Client).FollowWindows)!=HostDisplayState.On)return;
+            try { _box=await RepairReceiverPower(Client,_box); }
+            catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { return; }
+            if(_windowsPower.ReceiverState(SafeReadPreferences(Client).FollowWindows)!=HostDisplayState.On)return;
             try { await _multi.Poll(Client,_box,Visible?ConfigureVirtualDisplays:null); }
             catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { return; }
             UpdateOutputList();UpdateDpi();RefreshDisplayLayoutPageIfClean();
             return;
         }
         if(!_desiredConnection||_desiredProfile==null||_box==null||_desiredLayout==null)return;
-        if(_windowsPower.Locked||_windowsPower.Asleep&&_preferences.Read(Client).FollowWindows)return;
+        if(_windowsPower.ReceiverState(SafeReadPreferences(Client).FollowWindows)!=HostDisplayState.On)return;
         try
         {
             VerifyLayout(_desiredLayout,_desiredVideoPort);
@@ -1110,7 +1131,7 @@ sealed partial class MainWindow : Form
     {
         var requested=controller.Requested;
         controller.Stop();
-        _powerSent.Remove(client.Address.ToString());
+        _powerDelivery.Forget(client.Address.ToString());
         if(requested&&status.Usage!="busy"&&_preferences.Read(client).ResumeRequested)
             _resumePending.Add(client.Address.ToString());
         await ReleaseReceiverLease(client);

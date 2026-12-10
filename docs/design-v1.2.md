@@ -410,7 +410,13 @@ Windows 在同一扇窗口中添加、选择和连接多台接收端。每台接
 
 每条勾选以连接器和有效 EDID 指纹共同标识。同一块屏拔出时继续保存勾选记录，接回后可恢复。换屏时新 EDID 需要单独选择。缺少可用 EDID 时以连接器为依据。完成首次配对后，由用户勾选并保存明确的显示器清单。后续新接入的屏幕可在列表中勾选。显式「断开」会关闭自动恢复意图并保留清单。自动恢复在当前用户登录后运行，并且只使用已准备的虚拟显示能力。需要首次管理员授权的容量扩张从前台连接发起。
 
-「跟随 Windows 熄屏和唤醒」默认开启，可按接收端关闭。Windows 报告屏幕关闭或系统进入睡眠时，接收端执行 Xorg DPMS；亮屏信号到达后唤醒已有会话。普通锁屏跟随 Windows 自己的屏幕关闭计时。Windows 的亮度、色彩和每块物理显示器的单独电源由各自系统和硬件决定，现有接收端 DPMS 作用于本机全部输出。无连接时回到独立的接收端闲置倒计时，默认为 120 秒。断网时根据最后收到的电源信号和连接存活状态恢复本地待机规则。
+「跟随 Windows 熄屏和唤醒」默认开启，可按接收端关闭。屏桥管理的 Sunshine 在用户模式和后台服务模式都显式关闭保持亮屏请求。普通锁屏沿用 Windows 的熄屏时间。锁屏时接收端停止对应的播放器并遮住画面，Windows 立即撤回本次触控访问。Windows 亮屏后仍锁定时，接收端唤醒输出并保留遮罩。解锁后，每块屏在原有虚拟显示路由和分辨率上恢复，播放器报告新会话进入解码或呈现之后才撤掉遮罩。触控需在 Windows 端重新允许。
+
+普通熄屏保留 Windows 虚拟屏、显示排列和租约。电源消息以已认证的租约为范围递增排序，接收端忽略旧消息。整机睡眠时尝试发送待机通知，长时间离线按活跃租约的 30 秒超时回收。主机解锁并恢复网络后，已启用恢复的连接按保存方案重连。手动断开时释放占用。无连接时回到接收端本地闲置倒计时，默认为 120 秒。
+
+Debian 接收端按连接器尝试 DDC/CI 待机、停用单路视频输出或遮黑。全部已连接主机都息屏且无外部投屏时，才使用全局 DPMS。Win64 和 Android 使用软件遮罩，是否能控制硬件背光取决于平台和设备。Windows 显示器详情分别显示待机、遮黑、锁定、恢复中或唤醒失败，以及 Windows 桌面模式、串流模式和接收端当前输出模式。
+
+实机验收使用同一 Windows 电源计划下的有线副屏作为对照，核对 `powercfg /requests`、锁屏超时、亮屏未解锁、正确首帧、整机睡眠恢复、双屏隔离和 1366 × 768 原生模式，检查窗口、排列和缩放是否保持。
 
 ## 12. Windows 一键连接与拓扑恢复
 
@@ -901,3 +907,4 @@ Windows 首次需按手机和权限类别授权。Windows 主动在现有固定�
   - 停止发布单文件绿色版（`ScreenBridge-*-Windows-x64.exe`），仅发布 `ScreenBridge-<ver>-Setup-x64.exe`；自更新器持只读共享锁（`FileShare.Read`）跨越 SHA-256 校验与进程启动消除 TOCTOU，Inno Setup 静默 `/RELAUNCH` 入口声明 `runasoriginaluser` 确保以原桌面用户身份恢复 DPAPI 配对数据。
 - **独立审查留档**：已完成两轮 Codex 高级模型独立代码审查（首轮 `work/agy-review/20261207-v0.4.0-codex-code-review.md` 与增量复核 `work/agy-review/20261207-v0.4.0-recheck-codex-review.md`）。针对两轮审查指出的关键阻塞项均已闭环修复：双主机 `Usage="owned"` 防误断、手动视频配对/v1 播放显式独占租约、DRM 实时连接与 EDID 校验的 I2C 总线 DDC、`Waking` 过渡占位与 `/v2/output/apply` 同步唤醒防竞态、Win64 `SDL_VIDEO_WINDOW_POS` 目标屏直启 + 实时 `GetWindowRect` 边界验证后再揭幕、Debian 电源键 `SYN_DROPPED` 取消 + 内核时间戳 + 菜单代际（`generation`）门控防陈旧点击、Win64 电源菜单默认安全选中「取消」且二次点击/Enter 确认、以及 Windows 安装版自更新改为「原未提权用户会话助手等待父 PID 退出 → `FileShare.Read` 锁定验签运行 `Setup-x64.exe` → 校验退出码后以原用户身份拉起新版本」。全部修改均通过 Go + `.NET 10` 全量单元测试与 Linux `amd64`/`arm64` `.deb` 打包验证。
 - **v0.4.1 热修复补充**：修复双主机共享同一多屏接收端时因 `PerOutputMaxBitrateKbps` 动态变化触发的 `MultiDisplay` 互踢重连死循环（控制端 `SameRunningRoute` 忽略纯码率微调、接收端 `host_access.go` 按 `len(a.leases)` 稳定预算且 `output_sessions.go` 按已占用码率扣减剩余预算 `hwMax - committedKbps` 确保不超解码上限）；优化 Win64 `TouchOverlay.IsWindowOnMonitor` 全屏中心点 + 90% 覆盖率校验与窗口模式目标屏迁移（兼容高 DPI 缩放）；断开本机连接时保留他主 `Occupied / in_use` 状态消除列表闪烁；同步更新 `README.md`。本热修复已通过 Codex 高级模型审查（`work/agy-review/20261207-v0.4.1-codex-code-review.md`）并修复全部 4 项建议后复测全绿。
+- **物理电源键修正与界面清理**：彻底移除 Debian（`receiver/receiver.py`）与 Win64（`receiver/windows/StandbyWindow.cs`）待机桌面右上角多余的「电源」UI 按钮，恢复清爽待机界面；修复 Debian 物理电源键在真实 x86 ACPI 硬件（如 Dell Wyse 3040）上的多项根因：① 适配 Linux `drivers/acpi/button.c` 瞬时 `<1ms` 脉冲上报，使用 `EVIOCSCLOCKID(CLOCK_MONOTONIC)` 单调时钟、`SYN_DROPPED→SYN_REPORT` 丢包恢复、以释放边沿起算的 `80ms` 去抖、以及按设备与菜单代际绑定的完整按压-释放确认（破坏性重启/关机绝不在按下边沿或定时器上盲触发），实现息屏单按立即唤醒、亮屏单按呼出默认安全高亮「取消」的 5 秒 OSD、单按切换、连按两下（`≤450ms`）或 GPIO 长按释放（`≥700ms`）确认；② 收紧 `65-screenbridge-powerkey.rules` 仅对 `SUBSYSTEMS=="acpi"` 且 `Power Button` + `LNXPWRBN/*` / `PNP0C0C/*` 的节点授予只读 `0440`（`screenbridge-update` 组，绝不使用 `uaccess`、绝不放行键盘/鼠标/触屏），并在 Go 端校验 `rel/abs == 0`、`KEY_POWER(116)` 置位且 `1..88` 标准键位全零；③ 运行时通过管道绑定 `systemd-inhibit --what=handle-power-key ... cat`（进程退出或 `SIGKILL` 立即关闭管道释放锁，零孤儿进程），确保升级后无需重启即可接管物理电源键；④ 统一 Debian 与 Win64 OSD 的过期校验、左键限定与两步点击确认。Win64 接收端因 Windows 内核不向用户态透传物理电源键事件，仅保留无按钮的全局快捷键 `Ctrl+Alt+Shift+P`。全部修改经 Codex 独立审查（`work/agy-review/20261207-v0.4.2-powerkey-codex-review.md`）并闭环修复全部 5 项 P1 与 2 项 P2 建议。

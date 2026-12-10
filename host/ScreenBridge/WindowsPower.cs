@@ -2,6 +2,31 @@ using System.Runtime.InteropServices;
 
 namespace ScreenBridge;
 
+enum HostDisplayState { On, Locked, Off, Suspended }
+
+sealed class ReceiverPowerDelivery
+{
+    readonly Dictionary<string,(string Lease,HostDisplayState State,long Sent)> _confirmed=new(StringComparer.Ordinal);
+
+    internal bool Begin(string address,string lease,HostDisplayState state,long now)
+    {
+        if(_confirmed.TryGetValue(address,out var last)&&last.Lease==lease&&last.State==state&&
+            (state!=HostDisplayState.Off||now-last.Sent<20_000))return false;
+        // A request may take effect even when its response times out. Reconcile the next state from scratch.
+        Forget(address);
+        return true;
+    }
+
+    internal void Confirm(string address,string lease,HostDisplayState state,long now,BoxStatus status)
+    {
+        if(state==HostDisplayState.Locked&&status.Outputs?.Any(output=>!output.Occupied&&
+            output.PowerState is "waking" or "wake_failed")==true)return;
+        _confirmed[address]=(lease,state,now);
+    }
+
+    internal void Forget(string address)=>_confirmed.Remove(address);
+}
+
 sealed class WindowsPower : IDisposable
 {
     static readonly Guid SessionDisplayStatus = new("2b84c20e-ad23-4ddf-93db-05ffbd7efca5");
@@ -28,6 +53,11 @@ sealed class WindowsPower : IDisposable
     internal bool Locked => _locked || _sessionDetached;
     internal int WakeSequence => _wakeSequence;
     internal int UnlockSequence => _unlockSequence;
+
+    internal HostDisplayState ReceiverState(bool followWindows) =>
+        _suspended ? HostDisplayState.Suspended :
+        followWindows && _displayOff ? HostDisplayState.Off :
+        Locked ? HostDisplayState.Locked : HostDisplayState.On;
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern nint RegisterPowerSettingNotification(nint recipient, in Guid setting, uint flags);
@@ -82,6 +112,7 @@ sealed class WindowsPower : IDisposable
         }
         if (message.Msg != WmPowerBroadcast) return false;
         var before = Asleep;
+        var beforeSuspended = _suspended;
         switch ((int)message.WParam)
         {
             case 0x0004: _suspended = true; break;
@@ -96,7 +127,7 @@ sealed class WindowsPower : IDisposable
                 break;
         }
         if (before && !Asleep) _wakeSequence++;
-        return before != Asleep;
+        return before != Asleep || beforeSuspended != _suspended;
     }
 
     public void Dispose()

@@ -677,7 +677,7 @@ sealed partial class MainWindow
         var isLegacy = _client == client && _desiredConnection;
         if (isLegacy) _desiredConnection = false;
         _resumePending.Remove(address);
-        _powerSent.Remove(address);
+        _powerDelivery.Forget(address);
         _unifiedConnectErrors.Remove(address);
         if (TryReadPreferences(client, out var pref))
         {

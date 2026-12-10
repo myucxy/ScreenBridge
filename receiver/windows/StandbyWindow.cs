@@ -36,7 +36,6 @@ sealed class StandbyWindow : Form
     readonly TouchOverlay touchOverlay;
     readonly PairingCodeView pin = new() { Name = "PairingCode" };
     readonly ComboBox language = new() { Name = "Language", DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(24, 43, 68), ForeColor = Ink };
-    readonly Button powerButton = new() { Name = "PowerMenuButton", FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(20, 41, 66), ForeColor = Muted, Cursor = Cursors.Hand, TabStop = false };
     readonly LinkLabel updateLink = new() { AutoEllipsis = true, LinkColor = Accent, ActiveLinkColor = Ink, VisitedLinkColor = Accent, Visible = false, TextAlign = ContentAlignment.MiddleRight, BackColor = Color.Transparent };
     static readonly Regex ReleaseTag = new(@"\Av(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z", RegexOptions.CultureInvariant);
     string? releaseTag;
@@ -113,7 +112,6 @@ sealed class StandbyWindow : Form
             Text = T("屏桥接收端 · Windows x64", "ScreenBridge Receiver · Windows x64");
             pin.AccessibleName = T("6 位配对码", "Six-digit pairing code");
             language.AccessibleName = T("界面语言", "Language");
-            powerButton.Text = T("电源", "Power");
             RefreshReleaseLink();
             try { File.WriteAllText(languagePath, chinese ? "zh" : "en"); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
@@ -121,14 +119,8 @@ sealed class StandbyWindow : Form
             Invalidate();
         };
 
-        powerButton.Text = T("电源", "Power");
-        powerButton.FlatAppearance.BorderColor = Color.FromArgb(43, 75, 105);
-        powerButton.FlatAppearance.BorderSize = 1;
-        powerButton.FlatAppearance.MouseOverBackColor = Color.FromArgb(28, 62, 92);
-        powerButton.Click += (_, _) => OpenPowerMenu();
-
         updateLink.LinkClicked += (_, _) => OnUpdateLinkClicked();
-        Controls.AddRange([pin, language, powerButton, updateLink]);
+        Controls.AddRange([pin, language, updateLink]);
         if (!windowed) SetFullscreen(true);
         timer.Tick += (_, _) => { TickPowerMenu(); ReadStatus(); };
         pointerTimer.Tick += (_, _) => { UpdatePlaybackVisibility(); touchOverlay.Track(); };
@@ -215,11 +207,13 @@ sealed class StandbyWindow : Form
         Invalidate();
     }
 
+    bool IsPowerMenuActive => powerMenuVisible && Environment.TickCount64 < powerMenuExpiresTick;
+
     void MovePowerMenuSelection(int delta)
     {
-        if (!powerMenuVisible)
+        if (!IsPowerMenuActive)
         {
-            OpenPowerMenu();
+            if (powerMenuVisible) ClosePowerMenu();
             return;
         }
         powerMenuSelected = (powerMenuSelected + delta + PowerMenuOptions.Length) % PowerMenuOptions.Length;
@@ -232,6 +226,11 @@ sealed class StandbyWindow : Form
 
     void ClickPowerMenuOption(int index)
     {
+        if (!IsPowerMenuActive)
+        {
+            if (powerMenuVisible) ClosePowerMenu();
+            return;
+        }
         if (index < 0 || index >= PowerMenuOptions.Length) return;
         if (powerMenuSelected == index)
         {
@@ -246,6 +245,11 @@ sealed class StandbyWindow : Form
 
     void ExecutePowerOption(string option)
     {
+        if (!IsPowerMenuActive)
+        {
+            if (powerMenuVisible) ClosePowerMenu();
+            return;
+        }
         ClosePowerMenu();
         var shutdownExe = Path.Combine(Environment.SystemDirectory, "shutdown.exe");
         switch (option)
@@ -310,7 +314,12 @@ sealed class StandbyWindow : Form
 
     void OnStandbyMouseDown(object? sender, MouseEventArgs e)
     {
-        if (!powerMenuVisible) return;
+        if (!IsPowerMenuActive)
+        {
+            if (powerMenuVisible) ClosePowerMenu();
+            return;
+        }
+        if (e.Button != MouseButtons.Left) return;
         var rects = GetPowerMenuOptionRects();
         for (var i = 0; i < rects.Length; i++)
         {
@@ -490,7 +499,6 @@ sealed class StandbyWindow : Form
             var primarySleeping = IsPrimarySleeping;
             pin.Visible = !primarySleeping;
             language.Visible = !primarySleeping;
-            powerButton.Visible = !primarySleeping;
             RefreshReleaseLink();
 
             UpdatePlaybackVisibility();
@@ -667,15 +675,11 @@ sealed class StandbyWindow : Form
             var old = languageFont;
             languageFont = new Font("Segoe UI", langFontPx, FontStyle.Regular, GraphicsUnit.Pixel);
             language.Font = languageFont;
-            powerButton.Font = languageFont;
             old?.Dispose();
         }
         var langWidth = Math.Max(100, (int)Math.Round(150 * scale));
         var langRight = (int)Math.Round(left + 1040 * scale);
         language.SetBounds(langRight - langWidth, (int)Math.Round(top + 54 * scale), langWidth, language.Height);
-        var powerWidth = Math.Max(64, (int)Math.Round(84 * scale));
-        powerButton.SetBounds(language.Left - powerWidth - Math.Max(6, (int)Math.Round(10 * scale)),
-            language.Top, powerWidth, language.Height);
 
         // Place upgrade link in the bottom-right footer right above the version badge.
         updateLink.Font = languageFont;
@@ -887,7 +891,7 @@ sealed class StandbyWindow : Form
     {
         if (m.Msg == WmHotkey && m.WParam.ToInt32() == PowerHotkeyId)
         {
-            if (powerMenuVisible) CyclePowerMenu();
+            if (IsPowerMenuActive) CyclePowerMenu();
             else OpenPowerMenu();
             return;
         }
@@ -896,7 +900,8 @@ sealed class StandbyWindow : Form
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
-        if (powerMenuVisible)
+        if (powerMenuVisible && !IsPowerMenuActive) ClosePowerMenu();
+        if (IsPowerMenuActive)
         {
             switch (keyData)
             {
@@ -1052,6 +1057,7 @@ sealed class StandbyWindow : Form
             BackColor = Color.FromArgb(16, 34, 56);
             MouseDown += (_, e) =>
             {
+                if (e.Button != MouseButtons.Left) return;
                 for (var i = 0; i < PowerMenuOptions.Length; i++)
                 {
                     var r = new Rectangle(32, 106 + i * 60, Width - 64, 50);

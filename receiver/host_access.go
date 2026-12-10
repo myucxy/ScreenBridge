@@ -66,47 +66,38 @@ func (a *Agent) peerForOwnerLocked(owner string) string {
 }
 
 func (a *Agent) isOwnerDisplayOffLocked(owner string, now time.Time) bool {
+	state := a.ownerDisplayPowerLocked(owner, now)
+	return state == "off" || state == "suspended"
+}
+
+func (a *Agent) ownerDisplayPowerLocked(owner string, now time.Time) string {
+	if lease := a.leaseForOwnerLocked(owner); lease != nil && lease.PowerSequence != 0 && !lease.Expired(now) {
+		return lease.DisplayPower
+	}
 	if owner != "" {
 		if until, ok := a.hostSleeps[owner]; ok && now.Before(until) {
-			return true
+			return "off"
 		}
 		if a.lease.Owner == owner && now.Before(a.hostSleepUntil) {
-			return true
+			return "off"
 		}
-		return false
+		return ""
 	}
-	return now.Before(a.hostSleepUntil)
+	if now.Before(a.hostSleepUntil) {
+		return "off"
+	}
+	return ""
 }
 
 func (a *Agent) hasAnyActiveHostSleepLocked(now time.Time) bool {
 	if now.Before(a.hostSleepUntil) {
 		return true
 	}
-	for _, until := range a.hostSleeps {
-		if now.Before(until) {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *Agent) hasOtherAwakeHostLocked(owner string, now time.Time) bool {
-	if a.externalCast != nil {
+	if a.lease.Owner != "" && a.isOwnerDisplayOffLocked(a.lease.Owner, now) {
 		return true
 	}
-	if a.lease.Owner != "" && a.lease.Owner != owner && !now.Before(a.hostSleepUntil) {
-		return true
-	}
-	for other := range a.leases {
-		if other == owner {
-			continue
-		}
-		if until, ok := a.hostSleeps[other]; !ok || !now.Before(until) {
-			return true
-		}
-	}
-	for _, session := range a.outputs {
-		if session != nil && session.cancel != nil && session.owner != owner {
+	for owner := range a.leases {
+		if a.isOwnerDisplayOffLocked(owner, now) {
 			return true
 		}
 	}
@@ -118,13 +109,13 @@ func (a *Agent) allLeasesSleepingLocked(now time.Time) bool {
 		return false
 	}
 	if a.lease.Owner != "" {
-		return now.Before(a.hostSleepUntil)
+		return a.isOwnerDisplayOffLocked(a.lease.Owner, now)
 	}
 	if len(a.leases) == 0 {
 		return now.Before(a.hostSleepUntil)
 	}
 	for owner := range a.leases {
-		if until, ok := a.hostSleeps[owner]; !ok || !now.Before(until) {
+		if !a.isOwnerDisplayOffLocked(owner, now) {
 			return false
 		}
 	}
@@ -164,6 +155,7 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 		s.Usage = "busy"
 		if a.lease.Owner == owner {
 			s.Usage = "owned"
+			s.HostDisplay = a.ownerDisplayPowerLocked(owner, now)
 		} else {
 			s.Host, s.Profile, s.Outputs, s.RequestID, s.LastError, s.Layout = "", nil, nil, "", "", ""
 		}
@@ -174,11 +166,7 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 		if l := a.leases[owner]; l != nil && len(a.leases) == 1 {
 			s.Usage = "owned"
 			s.Host = l.Peer
-			if a.isOwnerDisplayOffLocked(owner, now) {
-				s.HostDisplay = "off"
-			} else {
-				s.HostDisplay = ""
-			}
+			s.HostDisplay = a.ownerDisplayPowerLocked(owner, now)
 			return s
 		}
 		s.Usage = "busy"
@@ -198,14 +186,14 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 			continue
 		}
 		if session.owner == owner {
-			st := session.outputStatus
+			st := a.outputStatusLocked(session, now)
 			st.Occupied = false
 			outputs = append(outputs, st)
 			seenConn[conn] = true
-			if session.cancel != nil {
+			if session.cancel != nil || session.covered {
 				ownHasOutput = true
 			}
-		} else if session.cancel != nil {
+		} else if session.cancel != nil || session.covered {
 			outputs = append(outputs, outputStatus{
 				Connector: conn,
 				State:     "in_use",
@@ -213,7 +201,9 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 			})
 			seenConn[conn] = true
 			occupiedByOther[conn] = true
-			otherActiveStreams++
+			if session.cancel != nil {
+				otherActiveStreams++
+			}
 		}
 	}
 	for conn, sleep := range a.sleepingOutputs {
@@ -239,11 +229,7 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 		s.Host = ""
 		s.Profile, s.RequestID, s.LastError = nil, "", ""
 	}
-	if a.isOwnerDisplayOffLocked(owner, now) {
-		s.HostDisplay = "off"
-	} else {
-		s.HostDisplay = ""
-	}
+	s.HostDisplay = a.ownerDisplayPowerLocked(owner, now)
 
 	// Recompute overall State strictly from owner's own outputs so another host's stream does not mislead this host.
 	if s.Layout == "outputs" {
@@ -557,6 +543,11 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 				fail(w, 409, "RECEIVER_IN_USE")
 				return
 			}
+			if a.leases == nil {
+				a.leases = make(map[string]*controlcore.Lease)
+			}
+			previous := a.lease
+			a.leases[owner] = &previous
 			a.lease = controlcore.Lease{}
 			if !a.hostSleepUntil.IsZero() {
 				if a.hostSleeps == nil {
@@ -595,6 +586,7 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 			fail(w, 409, "RECEIVER_IN_USE")
 			return
 		}
+		a.lease = *existing
 		delete(a.leases, owner)
 		if until, ok := a.hostSleeps[owner]; ok {
 			a.hostSleepUntil = until

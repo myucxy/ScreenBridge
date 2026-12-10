@@ -442,7 +442,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         {
             var stopResults = await Task.WhenAll(toStop.Select(async connector =>
             {
-                try { await client.StopOutput(connector, cancellation); return (connector, Error: (string?)null); }
+                try { await client.StopOutput(connector, cancellation,keepCover:routes.ContainsKey(connector)); return (connector, Error: (string?)null); }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
                 catch (Exception error) when (error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException)
                 { return (connector, Error: (string?)error.Message); }
@@ -583,7 +583,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                         if (running is not null)
                         {
                             running.Capture.Dispose();
-                            await StopRemoteOutput(client, connector);
+                            await StopRemoteOutput(client, connector,keepCover:true);
                         }
                         continue;
                     }
@@ -651,15 +651,15 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         catch
         {
             capture.Dispose();
-            if(touchedReceiver)await StopRemoteOutput(client,route.Connector);
+            if(touchedReceiver)await StopRemoteOutput(client,route.Connector,keepCover:true);
             throw;
         }
     }
 
-    static async Task StopRemoteOutput(BoxClient client,string connector)
+    static async Task StopRemoteOutput(BoxClient client,string connector,bool keepCover=false)
     {
         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(3));
-        try { await client.StopOutput(connector,deadline.Token); }
+        try { await client.StopOutput(connector,deadline.Token,keepCover); }
         catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException or IOException) { }
     }
 

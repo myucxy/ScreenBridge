@@ -99,10 +99,12 @@ func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputReques
 	if a.outputs == nil {
 		a.outputs = make(map[string]*outputSession)
 	}
+	previous := a.outputs[in.Connector]
 	a.outputs[in.Connector] = &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state, Profile: profile},
 		owner:        owner, peer: peer.Unmap().String(),
-		request:      in, display: display, done: done,
+		request: in, display: display, done: done,
+		covered: previous != nil && previous.owner == owner && previous.covered,
 		cancel: func() {
 			if p.request.ID == request.ID {
 				_ = os.Remove(p.path("request"))
@@ -133,6 +135,7 @@ func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {
 			case "first_frame":
 				if session.State == "starting" && !reported.After(p.deadline) {
 					session.State = "streaming"
+					session.covered = false
 				}
 			case "paired":
 				if session.State == "video_pairing" && !reported.After(p.deadline) {

@@ -4,9 +4,11 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log"
 	"math"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +18,116 @@ import (
 	"strings"
 	"time"
 )
+
+const powerSequenceHeader = "X-ScreenBridge-Power-Sequence"
+const powerModeHeader = "X-ScreenBridge-Power-Mode"
+const keepCoverHeader = "X-ScreenBridge-Keep-Cover"
+
+var errDisplayWakeSuperseded = errors.New("display wake was superseded")
+
+func (a *Agent) rejectSleepingStreamLocked(w http.ResponseWriter, owner string) bool {
+	switch a.ownerDisplayPowerLocked(owner, time.Now()) {
+	case "off", "suspended":
+		fail(w, 409, "HOST_DISPLAY_ASLEEP")
+	case "locked":
+		fail(w, 409, "HOST_SESSION_LOCKED")
+	default:
+		return false
+	}
+	return true
+}
+
+func (a *Agent) handleHostPowerLocked(w http.ResponseWriter, r *http.Request, state string) {
+	owner, _ := a.authenticateLocked(r)
+	shared := a.isSharedRequest(r)
+	now := time.Now()
+	lease := a.leaseForOwnerLocked(owner)
+	mode := r.Header.Get(powerModeHeader)
+	if state != "on" && state != "off" {
+		fail(w, 422, "INVALID_REQUEST")
+		return
+	}
+	var sequence uint64
+	if value := r.Header.Get(powerSequenceHeader); value != "" {
+		var err error
+		sequence, err = strconv.ParseUint(value, 10, 64)
+		if err != nil || sequence == 0 {
+			fail(w, 422, "INVALID_REQUEST")
+			return
+		}
+	}
+	ordered := sequence != 0
+	if mode != "" && !(ordered && (mode == state || state == "on" && mode == "locked" || state == "off" && mode == "suspended")) {
+		fail(w, 422, "INVALID_REQUEST")
+		return
+	}
+	if ordered && lease == nil {
+		fail(w, 409, "SESSION_EXPIRED")
+		return
+	}
+	if lease != nil && lease.PowerSequence != 0 && sequence <= lease.PowerSequence {
+		reply(w, 200, a.statusForRequestLocked(owner, shared))
+		return
+	}
+	canDPMS := a.power.run != nil && a.power.state != "unsupported"
+	if !canDPMS && a.platformPlayer == "" && a.androidPlayback == nil && (!ordered || a.controlOnly) {
+		fail(w, 409, "POWER_UNAVAILABLE")
+		return
+	}
+	wasOff := a.isOwnerDisplayOffLocked(owner, now)
+	if ordered {
+		lease.PowerSequence = sequence
+		if mode == "" {
+			mode = state
+		}
+		lease.DisplayPower = ""
+		if mode != "on" {
+			lease.DisplayPower = mode
+		}
+	}
+	delete(a.hostSleeps, owner)
+	if a.lease.Owner == owner || !a.hasAnyLeaseLocked() {
+		a.hostSleepUntil = time.Time{}
+	}
+	if ordered && (state == "off" || mode == "locked") {
+		a.coverOwnerOutputsLocked(owner)
+		if a.lease.Owner == owner && a.proc != nil {
+			a.stopLocked("waiting_host")
+		}
+	}
+	if state == "off" {
+		perOutput := ordered || a.leases[owner] != nil || !canDPMS
+		if !ordered {
+			if perOutput {
+				if a.hostSleeps == nil {
+					a.hostSleeps = make(map[string]time.Time)
+				}
+				a.hostSleeps[owner] = now.Add(75 * time.Second)
+			} else {
+				a.hostSleepUntil = now.Add(75 * time.Second)
+			}
+		}
+		if perOutput {
+			a.sleepOwnerOutputsLocked(owner)
+		} else if err := a.power.sleep(); err != nil {
+			a.hostSleepUntil = time.Time{}
+			fail(w, 503, "POWER_UNAVAILABLE")
+			return
+		}
+	} else {
+		if canDPMS && (wasOff || a.power.state == "standby") {
+			if err := a.wakeDisplayLocked(); err != nil {
+				a.publishLocked()
+				fail(w, 503, "DISPLAY_WAKE_FAILED")
+				return
+			}
+		}
+		a.wakeOwnerOutputsLocked(owner)
+	}
+	a.updatePowerLocked()
+	a.publishLocked()
+	reply(w, 200, a.statusForRequestLocked(owner, shared))
+}
 
 // sleepingOutput tracks a single display that was put to sleep independently
 // while another host continues using a different display on the same receiver.
@@ -30,12 +142,14 @@ type sleepingOutput struct {
 }
 
 func (a *Agent) sleepingConnectorsLocked() []string {
-	if len(a.sleepingOutputs) == 0 {
-		return nil
-	}
-	list := make([]string, 0, len(a.sleepingOutputs))
+	var list []string
 	for conn := range a.sleepingOutputs {
 		list = append(list, conn)
+	}
+	for conn, session := range a.outputs {
+		if session != nil && session.covered && a.sleepingOutputs[conn] == nil {
+			list = append(list, conn)
+		}
 	}
 	slices.Sort(list)
 	return list
@@ -130,7 +244,7 @@ func resolveVerifiedConnectorDDCBus(connector, expectedEDID string) (int, bool) 
 // sleepOutputHardware attempts per-display hardware sleep on Linux without disturbing other active monitors.
 // Order: 1) DDC/CI via live DRM-verified I2C bus + EDID (VCP 0xD6 = 0x04), 2) atomic xrandr --off using a fresh
 // hardware snapshot excluding reserved sleepers, 3) pure-black software overlay fallback ("blackout").
-func sleepOutputHardware(target Display, reservedSleepers map[string]bool) string {
+func sleepOutputHardware(target Display, reservedSleepers map[string]bool, previousMethod string) string {
 	if runtime.GOOS != "linux" || os.Getenv("DISPLAY") == "" {
 		return "blackout"
 	}
@@ -150,6 +264,20 @@ func sleepOutputHardware(target Display, reservedSleepers map[string]bool) strin
 	// Tier 2: Build atomic xrandr --off from a FRESH hardware snapshot, explicitly excluding all reserved sleepers.
 	live, ok := displaySnapshotChecked()
 	if !ok {
+		if previousMethod == "xrandr" {
+			// Keep the wake method for a possibly still disabled output until we can probe again.
+			return previousMethod
+		}
+		return "blackout"
+	}
+	index := slices.IndexFunc(live, func(d Display) bool { return sameDisplayIdentity(d, target) })
+	if index == -1 {
+		return "blackout"
+	}
+	if !live[index].Active {
+		if previousMethod == "xrandr" {
+			return previousMethod
+		}
 		return "blackout"
 	}
 	var siblings []Display
@@ -245,6 +373,10 @@ func wakeOutputHardware(target Display, method string) error {
 		if target.Current.Width <= 0 || target.Current.Height <= 0 {
 			return nil
 		}
+		live, ok := displaySnapshotChecked()
+		if !ok || !slices.ContainsFunc(live, func(d Display) bool { return sameDisplayIdentity(d, target) }) {
+			return fmt.Errorf("display identity changed before waking %s", target.Connector)
+		}
 		args := []string{
 			"--output", target.Connector,
 			"--mode", fmt.Sprintf("%dx%d", target.Current.Width, target.Current.Height),
@@ -260,12 +392,18 @@ func wakeOutputHardware(target Display, method string) error {
 			return fmt.Errorf("xrandr wake %s: %w: %s", target.Connector, err, strings.TrimSpace(string(out)))
 		}
 		after, ok := displaySnapshotChecked()
-		idx := slices.IndexFunc(after, func(d Display) bool { return d.Connector == target.Connector })
-		if !ok || idx < 0 || !after[idx].Active {
-			return fmt.Errorf("xrandr wake read-back did not activate %s", target.Connector)
+		idx := slices.IndexFunc(after, func(d Display) bool { return sameDisplayIdentity(d, target) })
+		if !ok || idx < 0 || !after[idx].Active || after[idx].X != target.X || after[idx].Y != target.Y ||
+			after[idx].Current.Width != target.Current.Width || after[idx].Current.Height != target.Current.Height ||
+			math.Abs(after[idx].Current.Rate-target.Current.Rate) > .25 {
+			return fmt.Errorf("xrandr wake read-back did not restore %s", target.Connector)
 		}
 	}
 	return nil
+}
+
+func sameDisplayIdentity(current, saved Display) bool {
+	return current.Connector == saved.Connector && current.EDIDHash == saved.EDIDHash
 }
 
 func (a *Agent) sleepOwnerOutputsLocked(owner string) {
@@ -278,18 +416,23 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 	}
 	var jobs []sleepJob
 	for conn, s := range a.outputs {
-		if s != nil && s.owner == owner && s.cancel != nil {
+		sleep := a.sleepingOutputs[conn]
+		if s != nil && s.owner == owner && (s.cancel != nil || s.covered) && (sleep == nil || sleep.Waking || sleep.LastError != "") {
 			a.stopOutputLocked(s, "")
 			a.sleepSeq++
 			seq := a.sleepSeq
 			if a.sleepingOutputs == nil {
 				a.sleepingOutputs = make(map[string]*sleepingOutput)
 			}
+			method := "blackout"
+			if sleep != nil {
+				method = sleep.Method
+			}
 			a.sleepingOutputs[conn] = &sleepingOutput{
 				Owner:        owner,
 				Connector:    conn,
 				Display:      s.display,
-				Method:       "blackout",
+				Method:       method,
 				TransitionID: seq,
 			}
 			jobs = append(jobs, sleepJob{target: s.display, seq: seq})
@@ -311,15 +454,17 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 				a.mu.Lock()
 				cur, still := a.sleepingOutputs[job.target.Connector]
 				valid := still && !cur.Waking && cur.Owner == owner && cur.TransitionID == job.seq
+				if !valid {
+					a.mu.Unlock()
+					continue
+				}
+				previousMethod := cur.Method
 				reserved := make(map[string]bool, len(a.sleepingOutputs))
 				for c := range a.sleepingOutputs {
 					reserved[c] = true
 				}
 				a.mu.Unlock()
-				if !valid {
-					continue
-				}
-				method := sleepOutputHardware(job.target, reserved)
+				method := sleepOutputHardware(job.target, reserved, previousMethod)
 				a.mu.Lock()
 				cur, still = a.sleepingOutputs[job.target.Connector]
 				if still && !cur.Waking && cur.Owner == owner && cur.TransitionID == job.seq {
@@ -377,6 +522,9 @@ func (a *Agent) beginWakeEntriesLocked(targets []*sleepingOutput) {
 	}
 	var hwJobs []wakeJob
 	for _, s := range targets {
+		if s.Waking {
+			continue
+		}
 		if a.controlOnly || s.Method == "blackout" {
 			delete(a.sleepingOutputs, s.Connector)
 			continue
@@ -403,6 +551,13 @@ func (a *Agent) beginWakeEntriesLocked(targets []*sleepingOutput) {
 		a.displayIOMu.Lock()
 		defer a.displayIOMu.Unlock()
 		for _, job := range jobs {
+			a.mu.Lock()
+			current := a.sleepingOutputs[job.connector]
+			wanted := current != nil && current.TransitionID == job.seq
+			a.mu.Unlock()
+			if !wanted {
+				continue
+			}
 			err := wakeOutputHardware(job.display, job.method)
 			a.mu.Lock()
 			cur, still := a.sleepingOutputs[job.connector]
@@ -445,9 +600,14 @@ func (a *Agent) wakeConnectorSynchronouslyReleasingMuLocked(owner, connector str
 
 	a.mu.Unlock()
 	a.displayIOMu.Lock()
-	wakeErr := wakeOutputHardware(display, method)
 	a.mu.Lock()
 	defer a.displayIOMu.Unlock()
+	if current := a.sleepingOutputs[connector]; current == nil || current.TransitionID != seq {
+		return errDisplayWakeSuperseded
+	}
+	a.mu.Unlock()
+	wakeErr := wakeOutputHardware(display, method)
+	a.mu.Lock()
 
 	if cur, still := a.sleepingOutputs[connector]; still && cur.TransitionID == seq {
 		if wakeErr == nil {
@@ -458,6 +618,8 @@ func (a *Agent) wakeConnectorSynchronouslyReleasingMuLocked(owner, connector str
 		}
 		a.publishLocked()
 		a.reconcileCastAsync()
+	} else {
+		return errDisplayWakeSuperseded
 	}
 	return wakeErr
 }
