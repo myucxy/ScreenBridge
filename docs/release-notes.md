@@ -4,12 +4,13 @@
 
 ## 简体中文
 
-### 候选版变更
+### 本版变更
 
-- 修复 Windows「接收端更新」页直接显示 Debian 包版本的问题。当前版本、可升级版本、暂存状态、安装进度和结果都使用 `v0.4.2-rc.3` 这样的发行版本。Debian 自带等待页的暂存提示也使用相同格式。系统包管理器仍显示 Debian 内部版本。
+- Windows 电源计划决定何时熄屏和亮屏。普通熄屏期间保留虚拟扩展屏和布局。Windows 锁定时遮住接收端画面，并撤回本次触控访问。
 - Windows 亮屏或解锁后优先恢复正在使用的扩展屏，并取消原有的解锁固定等待。原虚拟屏、显示模式和 Sunshine 采集均验证通过时，只重开需要恢复的串流。采集、屏幕绑定或配对需要恢复时，仍执行完整重连。
 - 接收端复用已开始的单屏硬件唤醒，保持各屏独立。新串流就绪后才撤下遮罩，锁定期间继续遮住画面。
-- Debian、Win64 和 Android 等待页显示完整候选版本。修复 Windows 更新页把已装的同一 Debian 候选版重复提示为新版，以及 Win64 和 Android 平台后缀干扰版本比较的问题。
+- Windows「接收端更新」页和各接收端等待页统一显示发行版本。修复 Windows 更新页把已装的同一 Debian 候选版重复提示为新版，以及 Win64 和 Android 平台后缀干扰版本比较的问题。
+- Debian 接收端支持物理电源键唤醒，亮屏时可打开电源菜单。Win64 通过 `Ctrl+Alt+Shift+P` 打开对应菜单。
 
 ### 下载与升级
 
@@ -18,7 +19,7 @@
 - `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` 用于 Android 9 及以上的 ARM64 设备。
 - `@DEBIAN_ASSET@` 用于 Debian 13 amd64 接收端，包括 Wyse 3040。
 
-正式更新渠道继续提供当前正式版。Windows 主控端可在更新设置中启用「包含预发布测试版」。接收端候选包可从本页手动下载；已安装 `rc.1` 的 Android 设备可使用同一发行签名覆盖安装。建议同时更新主控端与接收端，以获得完整的快速唤醒行为。
+本版通过正式更新渠道提供。`v0.4.1` 和 `v0.4.2` 系列候选版可升级到本版。Android 使用相同发行证书签名，可覆盖此前同签名版本。建议同时更新主控端与接收端，以获得完整的快速唤醒行为。
 
 ### 验证范围
 
@@ -26,12 +27,13 @@ Windows、Go、Debian 等待界面回归以及 Android 播放版构建和 Lint �
 
 ## English
 
-### Release candidate changes
+### Changes
 
-- Fixed Debian package version text in the Windows receiver update panel. The installed version, available update, staged update, installation progress, and result now use release labels such as `v0.4.2-rc.3`. The Debian standby screen uses the same format for staged updates. The system package manager continues to show Debian's internal package version.
+- The Windows power plan controls when screens turn off and back on. Display-off preserves the virtual displays and layout. Locking Windows covers receiver video and revokes the current touch session.
 - Windows prioritizes displays in use after display-on or unlock and skips the former fixed unlock delay. When the original virtual display, mode, and Sunshine capture pass verification, only the affected stream restarts. Full reconnection remains available when capture, display binding, or pairing needs recovery.
 - Each receiver output joins a hardware wake already in progress. The receiver keeps the screen covered until the new stream is ready and while Windows is locked.
-- The Debian, Win64 and Android standby screens show the full candidate version. Fixed repeated update prompts for an installed Debian candidate and version comparisons affected by Win64 and Android platform suffixes.
+- The Windows receiver update panel and receiver standby screens use consistent release labels. Fixed repeated update prompts for an installed Debian candidate and version comparisons affected by Win64 and Android platform suffixes.
+- The Debian physical power button can wake the display and open the power menu when the screen is on. Win64 opens its menu with `Ctrl+Alt+Shift+P`.
 
 ### Downloads and upgrades
 
@@ -40,7 +42,7 @@ Windows、Go、Debian 等待界面回归以及 Android 播放版构建和 Lint �
 - `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` supports ARM64 devices running Android 9 or later.
 - `@DEBIAN_ASSET@` is the Debian 13 amd64 receiver package, including support for the Wyse 3040.
 
-The stable update channel continues to serve the current stable release. Windows hosts can enable **Include pre-release builds** in update settings. Receiver candidates are available for manual download here. The Android APK can install over `rc.1` with the same signing certificate. Update both the host and receiver for the full fast-wake behavior.
+This release is available on the stable update channel. It supports upgrades from `v0.4.1` and the `v0.4.2` release candidates. The Android APK uses the same release certificate and can install over earlier builds signed with that certificate. Update both the host and receiver for the full fast-wake behavior.
 
 ### Verification scope
 
