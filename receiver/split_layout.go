@@ -1,12 +1,16 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"math"
 	"net/http"
+	"os/exec"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
+	"time"
 )
 
 type splitSlot struct {
@@ -18,6 +22,56 @@ type splitSlot struct {
 	Selected bool `json:"selected"`
 }
 
+const splitStreamLimit = 2
+const desktopSplitBitrate = 32000
+
+func (a *Agent) supportsSplitPlayback() bool {
+	if a.androidPlayback != nil {
+		return a.androidPlayback.secondary != nil
+	}
+	return (a.desktopSplitPlayer != "" && a.desktopSplitPlayer == a.outputPlayer() ||
+		a.platformPlayer != "" && a.platformRegionPlacement && a.platformWindowMode != "windowed") && a.supportsOutputSessions()
+}
+
+func supportsX11Regions(player string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	result, err := exec.CommandContext(ctx, player, "--screenbridge-region-version").Output()
+	return err == nil && strings.TrimSpace(string(result)) == "screenbridge-x11-region 1"
+}
+
+func (a *Agent) splitLimits() (width, height, budget int, pixelsPerSecond int64) {
+	switch {
+	case a.androidPlayback != nil:
+		return 1920, 1920, androidBitrateBudget, 1920 * 1080 * 60
+	case a.platformPlayer != "":
+		return 3840, 2160, desktopSplitBitrate, 2 * 1920 * 1080 * 60
+	default:
+		return 3840, 2160, a.effectiveHardwareProfile().MaxBitrateKbps, 1920 * 1080 * 60
+	}
+}
+
+func (a *Agent) playbackSplitPreview(plan splitPlan, mode Mode) (splitPreview, error) {
+	width, height, budget, pixelBudget := a.splitLimits()
+	result, err := calculateSplit(plan, mode, a.status.Generation, budget)
+	if err != nil {
+		return result, err
+	}
+	rate := splitFrameRate(plan, mode)
+	var pixels int64
+	selected := 0
+	for i := range result.Regions {
+		r := &result.Regions[i]
+		r.ModeSupported = r.ModeSupported && r.Width <= width && r.Height <= height
+		if r.Selected {
+			selected++
+			pixels += int64(r.Width) * int64(r.Height) * int64(splitFrameCount(rate))
+		}
+	}
+	result.BudgetFits = result.BudgetFits && selected <= splitStreamLimit && pixels <= pixelBudget
+	return result, nil
+}
+
 func (a *Agent) logicalSplitDisplays(displays []Display) []Display {
 	if a.splitPlan == nil {
 		return nil
@@ -27,7 +81,7 @@ func (a *Agent) logicalSplitDisplays(displays []Display) []Display {
 	if !ok {
 		return nil
 	}
-	computed, err := calculateSplit(plan, parent.Current, a.status.Generation, androidBitrateBudget)
+	computed, err := a.playbackSplitPreview(plan, parent.Current)
 	if err != nil || !computed.BudgetFits {
 		return nil
 	}
@@ -36,19 +90,28 @@ func (a *Agent) logicalSplitDisplays(displays []Display) []Display {
 		if !region.Selected {
 			continue
 		}
-		if !region.ModeSupported || region.Width > 1920 || region.Height > 1920 {
+		if !region.ModeSupported {
 			return nil
 		}
-		mode := Mode{region.Width, region.Height, parent.Current.Rate}
-		if plan.PlaybackFPS != 0 {
-			mode.Rate = min(mode.Rate, float64(plan.PlaybackFPS))
-		}
+		mode := Mode{region.Width, region.Height, splitFrameRate(plan, parent.Current)}
 		outputs = append(outputs, Display{Connector: parent.Connector + "~" + strconv.Itoa(region.ID), Parent: parent.Connector,
 			WidthMM:  int(math.Round(float64(parent.WidthMM) * float64(region.Width) / float64(parent.Current.Width))),
 			HeightMM: int(math.Round(float64(parent.HeightMM) * float64(region.Height) / float64(parent.Current.Height))),
 			EDIDHash: parent.EDIDHash, Current: mode, Modes: []Mode{mode}, X: region.X, Y: region.Y, Active: true, Number: region.ID, SharedEDID: true})
 	}
 	return outputs
+}
+
+// Protocol coordinates are relative to the parent. Only the desktop player sees the desktop origin.
+func splitDesktopPlacement(displays []Display, region Display) (Display, Display, bool) {
+	parent, ok := outputTarget(displays, region.Parent, region.EDIDHash)
+	if !ok || region.X < 0 || region.Y < 0 || region.Current.Width <= 0 || region.Current.Height <= 0 ||
+		region.Current.Width > parent.Current.Width-region.X || region.Current.Height > parent.Current.Height-region.Y {
+		return Display{}, Display{}, false
+	}
+	region.X += parent.X
+	region.Y += parent.Y
+	return parent, region, true
 }
 
 func (a *Agent) resolveOutput(displays []Display, owner, connector, edid string) (Display, bool) {
@@ -79,7 +142,7 @@ func (a *Agent) handleSplitApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	owner, _ := a.authenticateLocked(r)
-	if a.androidPlayback == nil || a.androidPlayback.secondary == nil {
+	if in.Plan != nil && !a.supportsSplitPlayback() {
 		fail(w, 501, "PLAYBACK_UNAVAILABLE")
 		return
 	}
@@ -94,7 +157,7 @@ func (a *Agent) handleSplitApply(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
-	if a.hasOtherLeaseLocked(owner) || (a.splitOwner != "" && a.splitOwner != owner) {
+	if in.Plan != nil && a.androidPlayback != nil && a.hasOtherLeaseLocked(owner) || a.splitOwner != "" && a.splitOwner != owner {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return
 	}
@@ -108,23 +171,51 @@ func (a *Agent) handleSplitApply(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "DISPLAY_CHANGED")
 			return
 		}
-		preview, err := calculateSplit(*in.Plan, parent.Current, a.status.Generation, androidBitrateBudget)
+		if a.proc != nil || a.isConnectorBusyByCastLocked(parent.Connector) {
+			fail(w, 409, "OUTPUT_IN_USE")
+			return
+		}
+		if existing := a.outputs[parent.Connector]; existing != nil && existing.owner != owner && (existing.cancel != nil || existing.covered) {
+			fail(w, 409, "OUTPUT_IN_USE")
+			return
+		}
+		if sleep := a.sleepingOutputs[parent.Connector]; sleep != nil && sleep.Owner != owner {
+			fail(w, 409, "OUTPUT_IN_USE")
+			return
+		}
+		preview, err := a.playbackSplitPreview(*in.Plan, parent.Current)
 		if err != nil {
 			fail(w, 422, "INVALID_REQUEST")
 			return
 		}
 		selected := 0
+		var pixels int64
+		fps := splitFrameCount(splitFrameRate(*in.Plan, parent.Current))
 		for _, region := range preview.Regions {
 			if !region.Selected {
 				continue
 			}
 			selected++
-			if !region.ModeSupported || region.Width > 1920 || region.Height > 1920 {
+			pixels += int64(region.Width) * int64(region.Height) * int64(fps)
+			if !region.ModeSupported {
 				fail(w, 422, "MODE_UNSUPPORTED")
 				return
 			}
 		}
-		if selected == 0 || selected > 2 || !preview.BudgetFits {
+		if selected == 0 || !preview.BudgetFits {
+			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
+			return
+		}
+		_, _, budget, pixelBudget := a.splitLimits()
+		bitrate := preview.MinimumBitrate
+		for _, session := range a.outputs {
+			if session != nil && session.owner != owner && session.cancel != nil && session.Profile != nil {
+				selected++
+				bitrate += session.Profile.Bitrate
+				pixels += int64(session.Profile.Width) * int64(session.Profile.Height) * int64(session.Profile.FPS)
+			}
+		}
+		if selected > splitStreamLimit || budget > 0 && bitrate > budget || pixels > pixelBudget {
 			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
 			return
 		}
@@ -205,11 +296,23 @@ func splitEdges(length int, weights []int) ([]int, error) {
 	return edges, nil
 }
 
-func splitModeSupported(width, height int, rate float64) bool {
+func splitFrameRate(plan splitPlan, mode Mode) float64 {
+	if plan.PlaybackFPS != 0 {
+		return min(mode.Rate, float64(plan.PlaybackFPS))
+	}
+	return mode.Rate
+}
+
+func splitFrameCount(rate float64) int {
 	fps := int(math.Round(rate))
 	if fps == 59 && math.Abs(rate-59) <= .2 {
-		fps = 60
+		return 60
 	}
+	return fps
+}
+
+func splitModeSupported(width, height int, rate float64) bool {
+	fps := splitFrameCount(rate)
 	return width >= 640 && width <= 3840 && height >= 480 && height <= 2160 &&
 		width%2 == 0 && height%2 == 0 && fps >= 24 && fps <= 75
 }
@@ -229,6 +332,7 @@ func calculateSplit(plan splitPlan, mode Mode, generation uint64, budget int) (s
 	cols, rows := len(x)-1, len(y)-1
 	var used [3][3]bool
 	var ids [10]bool
+	rate := splitFrameRate(plan, mode)
 	result := splitPreview{DisplayGeneration: generation, ParentWidth: mode.Width, ParentHeight: mode.Height,
 		RefreshRate: mode.Rate, Budget: budget, Regions: make([]splitRegion, 0, len(plan.Slots))}
 	for _, s := range plan.Slots {
@@ -247,7 +351,7 @@ func calculateSplit(plan splitPlan, mode Mode, generation uint64, budget int) (s
 		}
 		width := x[s.Column+s.Columns] - x[s.Column]
 		height := y[s.Row+s.Rows] - y[s.Row]
-		result.Regions = append(result.Regions, splitRegion{s.ID, x[s.Column], y[s.Row], width, height, s.Selected, splitModeSupported(width, height, mode.Rate)})
+		result.Regions = append(result.Regions, splitRegion{s.ID, x[s.Column], y[s.Row], width, height, s.Selected, splitModeSupported(width, height, rate)})
 		if s.Selected {
 			result.MinimumBitrate += 8000
 		}
@@ -299,13 +403,14 @@ func (a *Agent) handleSplitPreview(w http.ResponseWriter, r *http.Request) {
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
-	budget := 0 // Windows has no measured split decoder budget yet.
-	if !a.controlOnly {
-		budget = a.effectiveHardwareProfile().MaxBitrateKbps
-	} else if a.androidPlayback != nil {
-		budget = androidBitrateBudget
+	var result splitPreview
+	var err error
+	if a.supportsSplitPlayback() {
+		result, err = a.playbackSplitPreview(in.Plan, parent.Current)
+	} else {
+		_, _, budget, _ := a.splitLimits()
+		result, err = calculateSplit(in.Plan, parent.Current, a.status.Generation, budget)
 	}
-	result, err := calculateSplit(in.Plan, parent.Current, a.status.Generation, budget)
 	if err != nil {
 		fail(w, 422, "INVALID_REQUEST")
 		return

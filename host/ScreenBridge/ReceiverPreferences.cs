@@ -46,10 +46,11 @@ sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool Resum
         try
         {
             var selected=plan.Calculate(parent.Current).Where(region=>region.Selected).ToArray();
-            if(selected.Length is <1 or >2||selected.Any(r=>!r.ModeSupported||r.Width>1920||r.Height>1920))return [];
+            if(selected.Length is <1 or >2||selected.Any(r=>!r.ModeSupported||r.Width>status.SplitWidthLimit||r.Height>status.SplitHeightLimit))return [];
             return selected.Select(r=>{
                 var mode=new Mode(r.Width,r.Height,plan.RegionRate(parent.Current.Rate));
-                return new DisplayInfo($"{parent.Connector}~{r.Id}",0,0,mode,[mode],Active:true,X:r.X,Y:r.Y,
+                return new DisplayInfo($"{parent.Connector}~{r.Id}",(int)Math.Round((double)parent.WidthMm*r.Width/parent.Current.Width),
+                    (int)Math.Round((double)parent.HeightMm*r.Height/parent.Current.Height),mode,[mode],Active:true,X:r.X,Y:r.Y,
                     EdidSha256:parent.EdidSha256,Number:r.Id,SharedEdid:true,Parent:parent.Connector);
             }).ToArray();
         }

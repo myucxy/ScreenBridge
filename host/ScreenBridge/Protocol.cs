@@ -18,7 +18,12 @@ public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string S
     string? LastError, string? Host, bool Paired, string? RequestId, string? Layout, DisplayInfo[]? Displays=null,
     string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null,
     bool? PlaybackSupported=null, string[]? PlaybackBlockers=null, ExternalCastInfo? ExternalCast=null, CastCapabilityInfo? Cast=null,
-    int PerOutputMaxBitrateKbps=0, bool SplitPlayback=false,DisplayInfo[]? SplitDisplays=null);
+    int PerOutputMaxBitrateKbps=0, bool SplitPlayback=false,DisplayInfo[]? SplitDisplays=null,
+    int SplitMaxWidth=0,int SplitMaxHeight=0,int SplitBudgetKbps=0)
+{
+    internal int SplitWidthLimit=>SplitMaxWidth>0?SplitMaxWidth:1920;
+    internal int SplitHeightLimit=>SplitMaxHeight>0?SplitMaxHeight:1920;
+}
 public sealed record StagedUpdateInfo(string Version, string Asset, string Sha256, string StagedAt, string Source, string? JobId = null);
 public sealed record LastUpdateResult(string? JobId, string? Version, string Status, string? Error, string At);
 public sealed record UpdateStageResponse(bool Ok, StagedUpdateInfo? StagedUpdate);

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math"
@@ -18,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"wyse-receiver/internal/controlcore"
 )
 
 const outputPortInterval = 32
@@ -50,6 +53,8 @@ type outputSession struct {
 	leaseID        string
 	request        outputRequest
 	display        Display
+	parent         Display
+	placementID    string
 	cancel         context.CancelFunc
 	done           <-chan struct{}
 	timer          *time.Timer
@@ -173,6 +178,9 @@ func (a *Agent) outputSnapshotLocked() []outputStatus {
 
 func (a *Agent) outputStatusLocked(session *outputSession, now time.Time) outputStatus {
 	status := session.outputStatus
+	if status.State == "placing" {
+		status.State = "starting"
+	}
 	sleep := a.sleepingOutputs[session.Connector]
 	switch {
 	case sleep != nil && sleep.LastError != "":
@@ -327,6 +335,10 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 			continue
 		}
 		actual, ok := a.resolveOutput(displays, session.owner, session.request.Connector, session.request.EDID)
+		if ok && session.parent.Connector != "" {
+			parent, _, placed := splitDesktopPlacement(displays, actual)
+			ok = placed && sameOutputGeometry(parent, session.parent)
+		}
 		if !ok || !sameOutputGeometry(actual, session.display) {
 			a.stopOutputLocked(session, "DISPLAY_CHANGED")
 		}
@@ -341,23 +353,46 @@ var errOutputBudget = errors.New("output bitrate budget exhausted")
 
 // The caller holds a.mu, so an additional stream cannot reserve the same remaining budget concurrently.
 func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profile, bool) {
-	if a.platformPlayer != "" {
+	if a.platformPlayer != "" && a.splitPlan == nil {
 		return profile, true
 	}
 	budget := a.effectiveHardwareProfile().MaxBitrateKbps
-	if a.androidPlayback != nil {
-		budget = androidBitrateBudget
-		if regions := a.logicalSplitDisplays(a.status.Displays); len(regions) > 1 && slices.ContainsFunc(regions, func(d Display) bool { return d.Connector == connector }) {
-			// Leave room for every selected region, even when a sibling has yet to start.
-			profile.Bitrate = min(profile.Bitrate, budget-(len(regions)-1)*8000)
-		}
+	if a.androidPlayback != nil || a.splitPlan != nil {
+		_, _, budget, _ = a.splitLimits()
 	}
 	if budget <= 0 {
 		return profile, true
 	}
+	active := 0
 	for conn, session := range a.outputs {
 		if conn != connector && session != nil && session.cancel != nil && session.Profile != nil {
 			budget -= session.Profile.Bitrate
+			active++
+		}
+	}
+	if a.splitPlan != nil {
+		// Reserve a decoder and the minimum bitrate for each selected region before it starts.
+		_, _, _, pixelBudget := a.splitLimits()
+		pixels := int64(profile.Width) * int64(profile.Height) * int64(profile.FPS)
+		reserved := make(map[string]bool, splitStreamLimit)
+		for _, d := range a.logicalSplitDisplays(a.status.Displays) {
+			reserved[d.Connector] = true
+			if d.Connector == connector {
+				continue
+			}
+			pixels += int64(d.Current.Width) * int64(d.Current.Height) * int64(splitFrameCount(d.Current.Rate))
+			if s := a.outputs[d.Connector]; s == nil || s.cancel == nil || s.Profile == nil {
+				budget -= 8000
+				active++
+			}
+		}
+		for conn, s := range a.outputs {
+			if conn != connector && !reserved[conn] && s != nil && s.cancel != nil && s.Profile != nil {
+				pixels += int64(s.Profile.Width) * int64(s.Profile.Height) * int64(s.Profile.FPS)
+			}
+		}
+		if active >= splitStreamLimit || pixels > pixelBudget {
+			return profile, false
 		}
 	}
 	if budget < 8000 {
@@ -379,6 +414,20 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		return a.startAndroidOutputLocked(owner, peer, in, display, pin)
 	}
 	pairing := pin != ""
+	var parent Display
+	placement := display
+	var placementID string
+	if display.Parent != "" && !pairing {
+		var ok bool
+		parent, placement, ok = splitDesktopPlacement(a.status.Displays, display)
+		if !ok || !a.supportsSplitPlayback() {
+			return errors.New("split output placement unavailable")
+		}
+		if a.platformPlayer != "" {
+			placementID = hex.EncodeToString(controlcore.RandomBytes(16))
+		}
+		fallbackCompat = true // The initial desktop split path uses H.264 4:2:0.
+	}
 	effectiveProfile := in.Profile
 	if !pairing {
 		var ok bool
@@ -432,10 +481,10 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		if !pairing {
 			// Bind SDL2 window creation directly to the target monitor's origin so Moonlight
 			// never flashes on a sibling monitor before the receiver shell verifies bounds.
-			cmd.Env = append(os.Environ(), fmt.Sprintf("SDL_VIDEO_WINDOW_POS=%d,%d", display.X, display.Y))
+			cmd.Env = append(os.Environ(), fmt.Sprintf("SDL_VIDEO_WINDOW_POS=%d,%d", placement.X, placement.Y))
 			// The touch window is composed over the SDL client area in Windows.
 			mode := "borderless"
-			if a.platformWindowMode == "windowed" {
+			if a.platformWindowMode == "windowed" || placement.Parent != "" {
 				mode = "windowed"
 			}
 			for i, arg := range cmd.Args {
@@ -450,7 +499,12 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER=x11", "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
 		cmd.Env = append(cmd.Env, a.effectiveHardwareProfile().EnvVars()...)
 		if !pairing {
-			cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", display.X, display.Y, display.Current.Width, display.Current.Height))
+			output := placement
+			if placement.Parent != "" {
+				cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_REGION_RECT=%d,%d,%d,%d", placement.X, placement.Y, placement.Current.Width, placement.Current.Height))
+				output = parent
+			}
+			cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", output.X, output.Y, output.Current.Width, output.Current.Height))
 		}
 	}
 	configureChildProcess(cmd)
@@ -474,7 +528,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	session := &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
 		owner:        owner, peer: peer, leaseID: leaseID,
-		request: in, display: display, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
+		request: in, display: display, parent: parent, placementID: placementID, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
 		startedAt: time.Now(),
 	}
 	if previous := a.outputs[in.Connector]; previous != nil && previous.owner == owner {
@@ -499,7 +553,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		defer reader.Close()
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
-		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != "", softwareOK: a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode}
+		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != "", region: placementID == "" && display.Parent != "", softwareOK: a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode}
 		for scanner.Scan() {
 			line := scanner.Text()
 			a.appendPlayerLog(logPrefix + line)
@@ -516,7 +570,6 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 				a.mu.Lock()
 				if a.outputs[in.Connector] == session && session.State == "starting" {
 					session.State = "rendering_unverified"
-					session.covered = false
 					if evidence.codec != "" {
 						session.Codec = evidence.codec
 					} else if fallbackCompat || (a.platformPlayer == "" && !a.effectiveHardwareProfile().HasCodec("HEVC")) {
@@ -526,9 +579,11 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 						session.Decoder = evidence.decoder
 					}
 					session.ConnectMs = elapsedMs
-					if session.timer != nil {
-						session.timer.Stop()
-						session.timer = nil
+					if session.placementID == "" {
+						a.finishOutputPlacementLocked(session)
+					} else {
+						// The Windows shell reveals it after validating the exact client rectangle.
+						session.State = "placing"
 					}
 					a.publishLocked()
 				}
@@ -575,7 +630,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		ownerLease := a.leaseForOwnerLocked(owner)
 		if !pairing && canFallback && !session.fallbackCompat && session.State == "starting" && code == "PLAYER_EXIT" &&
 			ownerLease != nil && ownerLease.Explicit && !ownerLease.Expired(time.Now()) && ownerLease.ID == leaseID {
-			actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
+			actual, ok := a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
 			if ok && in.Generation == a.status.Generation {
 				a.appendPlayerLog(logPrefix + "auto-fallback to H.264 4:2:0 decode")
 				if session.timer != nil {
@@ -601,7 +656,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	session.timer = time.AfterFunc(timeout, func() {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.outputs[in.Connector] == session && session.State == state {
+		if a.outputs[in.Connector] == session && (session.State == state || session.State == "placing") {
 			code := session.LastError
 			if code == "" {
 				code = "FIRST_FRAME_TIMEOUT"
@@ -613,7 +668,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			ownerLease := a.leaseForOwnerLocked(owner)
 			if !pairing && a.platformPlayer != "" && !session.fallbackCompat && code == "FIRST_FRAME_TIMEOUT" &&
 				ownerLease != nil && ownerLease.Explicit && !ownerLease.Expired(time.Now()) && ownerLease.ID == leaseID {
-				actual, ok := outputTarget(a.status.Displays, in.Connector, in.EDID)
+				actual, ok := a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
 				if ok && in.Generation == a.status.Generation {
 					a.appendPlayerLog(logPrefix + "Win64 first-frame timeout; auto-fallback to H.264 4:2:0 hardware decode")
 					a.stopOutputLocked(session, "")
@@ -634,6 +689,37 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		}
 	})
 	return nil
+}
+
+func (a *Agent) finishOutputPlacementLocked(session *outputSession) {
+	session.State = "rendering_unverified"
+	session.covered = false
+	if session.timer != nil {
+		session.timer.Stop()
+		session.timer = nil
+	}
+}
+
+// Only the local Windows receiver shell can acknowledge a specific player's client rectangle.
+func (a *Agent) updateLocalPlacement(id string, placed bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, s := range a.outputs {
+		if s.placementID != id || s.cancel == nil {
+			continue
+		}
+		if !placed {
+			a.stopOutputLocked(s, "DISPLAY_CHANGED")
+			a.updatePowerLocked()
+			a.publishLocked()
+			return
+		}
+		if s.State == "placing" {
+			a.finishOutputPlacementLocked(s)
+			a.publishLocked()
+		}
+		return
+	}
 }
 
 var reinitContextPattern = regexp.MustCompile(`Reinit context to (\d+)x(\d+)\b`)
@@ -726,6 +812,7 @@ func decoderFromReinitLine(line string) string {
 type playerEvidence struct {
 	width, height      int
 	windows            bool
+	region             bool
 	softwareOK         bool
 	positioned, frames bool
 	codec, decoder     string
@@ -752,7 +839,11 @@ func (e *playerEvidence) observe(line string) bool {
 			}
 		}
 	} else {
-		e.positioned = e.positioned || strings.Contains(line, "Wyse pinned output ready")
+		marker := "Wyse pinned output ready"
+		if e.region {
+			marker = "ScreenBridge pinned region ready"
+		}
+		e.positioned = e.positioned || strings.Contains(line, marker)
 		if !e.frames && matchesDecodedFrameSize(line, e.width, e.height) {
 			dec := decoderFromReinitLine(line)
 			if dec == "vaapi" || (e.softwareOK && dec != "") {
@@ -1012,6 +1103,10 @@ func (a *Agent) applyDisplaysLocked(displays []Display, probeOK bool) {
 				if session.display.Parent != "" {
 					actual, ok := a.resolveOutput(displays, session.owner, conn, session.display.EDIDHash)
 					session.covered = ok && sameOutputGeometry(actual, session.display)
+					if session.covered && session.parent.Connector != "" {
+						parent, _, located := splitDesktopPlacement(displays, actual)
+						session.covered = located && sameOutputGeometry(parent, session.parent)
+					}
 				} else {
 					session.covered = slices.ContainsFunc(displays, func(d Display) bool {
 						return d.Connector == conn && sameDisplayIdentity(d, session.display)

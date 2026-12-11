@@ -626,7 +626,7 @@ def show_standby(fullscreen):
         panel.delete("sleep-cover")
         connector_id = (secondary or primary or {}).get("connector")
         sleeping_list = snapshot.get("sleeping_connectors") or []
-        if connector_id and connector_id in sleeping_list:
+        if connector_id and (connector_id in sleeping_list or connector_id == snapshot.get("split_parent")):
             panel.create_rectangle(0, 0, width, height, fill="#000000", outline="", tags="sleep-cover")
             if not secondary:
                 panel.itemconfigure(language_item, state="hidden")

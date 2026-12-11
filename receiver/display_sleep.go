@@ -166,6 +166,13 @@ func (a *Agent) mergeSleepingDisplaysLocked(live []Display, probeOK bool) []Disp
 			liveByConn[d.Connector] = i
 		}
 		for conn, sleep := range a.sleepingOutputs {
+			if sleep.Display.Parent != "" {
+				region, ok := a.resolveOutput(live, sleep.Owner, conn, sleep.Display.EDIDHash)
+				if !ok || !sameOutputGeometry(region, sleep.Display) {
+					delete(a.sleepingOutputs, conn)
+				}
+				continue
+			}
 			idx, present := liveByConn[conn]
 			if !present {
 				delete(a.sleepingOutputs, conn)
@@ -415,6 +422,7 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 		seq    uint64
 	}
 	var jobs []sleepJob
+	changed := false
 	for conn, s := range a.outputs {
 		sleep := a.sleepingOutputs[conn]
 		if s != nil && s.owner == owner && (s.cancel != nil || s.covered) && (sleep == nil || sleep.Waking || sleep.LastError != "") {
@@ -435,10 +443,13 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 				Method:       method,
 				TransitionID: seq,
 			}
-			jobs = append(jobs, sleepJob{target: s.display, seq: seq})
+			changed = true
+			if s.display.Parent == "" {
+				jobs = append(jobs, sleepJob{target: s.display, seq: seq})
+			}
 		}
 	}
-	if len(jobs) == 0 {
+	if !changed {
 		return
 	}
 	a.publishLocked()
@@ -446,7 +457,7 @@ func (a *Agent) sleepOwnerOutputsLocked(owner string) {
 
 	// Upgrade blackout to hardware sleep asynchronously under displayIOMu.
 	// If the output was woken or superseded while hardware sleep ran, immediately run compensating wake.
-	if !a.controlOnly {
+	if !a.controlOnly && len(jobs) > 0 {
 		go func(owner string, jobs []sleepJob) {
 			a.displayIOMu.Lock()
 			defer a.displayIOMu.Unlock()

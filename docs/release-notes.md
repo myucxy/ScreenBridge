@@ -6,9 +6,9 @@
 
 ### 本版变更
 
-- Windows 控制端新增「显示拆分」。支持左右和上下双区、自定义行列比例、拖动分割线，以及在九宫格里合并矩形区域。预览随修改更新，草稿可单独保存。
-- 兼容的 Android 接收端可在同一块物理屏上播放最多两路独立 Windows 扩展屏。可选 30、45、60 fps 的串流上限，两路共享 20 Mbps 码率预算。Debian 和 Win64 接收端支持拆分布局预览，播放使用整屏模式。
-- 修复「布局预设」所在设置行底边被裁切的问题。三个下拉框都按控件需要的高度排版。
+- Debian 13/Xorg 和 Win64 全屏接收端新增分区播放预览。一块物理屏最多显示两块独立的 Windows 扩展屏。Debian 随包提供支持区域定位的 Moonlight 播放器，Win64 按物理像素限制每路播放器窗口的位置和尺寸。
+- Windows 控制端按接收端能力验证所选区域的尺寸、帧率和资源预算。继续支持自定义比例、实时预览、九宫格合并和单独保存草稿。
+- Android 延续双区播放和分区触控。Debian 和 Win64 分区模式本版提供视频播放，整屏触控继续走原有路径。
 
 ### 下载与升级
 
@@ -17,19 +17,19 @@
 - `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` 用于 Android 9 及以上的 ARM64 设备。
 - `@DEBIAN_ASSET@` 用于 Debian 13 amd64 接收端，包括 Wyse 3040。
 
-这是预发布版，可从本页手动下载安装。体验实际双区串流需要同时更新 Windows 控制端和 Android 接收端。Android APK 使用现有发行证书签名，可覆盖此前同签名的正式版。
+这是预发布版，可从本页手动下载安装。请使用本版 Windows 控制端与对应接收端测试桌面双区串流。已经通过双区联测的小米 6 调试包可以继续使用。发行版 Android APK 可覆盖同一应用 ID、同发行证书的早期版本。
 
 ### 验证范围
 
-本机验证了宽、窄窗口的下拉框，以及小米 6 上的双区串流、分区触控路由、单区停止和切回整屏。小米 6 双路离屏解码测试中，30 和 45 fps 接近目标帧率，60 fps 出现明显丢帧。自定义 Windows 虚拟显示模式和更多 Android 机型仍待实测。AGY 因服务配额限制未返回本次下拉框改动的独立复核结果。
+本地回归验证覆盖布局几何、分区路由、资源准入和窗口放置确认。此前小米 6 已验证双区串流、分区触控路由、单区停止和切回整屏。Debian 和 Win64 的实机双区串流、稳定帧率、锁屏恢复与 Windows 自定义虚拟屏模式仍待验收。
 
 ## English
 
 ### Changes
 
-- The Windows controller adds Display split with side-by-side and stacked presets, custom row and column ratios, draggable dividers, and rectangular merges on a 3 × 3 grid. The preview updates as you edit, and you can save drafts separately.
-- Compatible Android receivers can show up to two independent Windows extended displays on one physical panel. You can cap streaming at 30, 45, or 60 fps, and both streams share a 20 Mbps bitrate budget. Debian and Win64 receivers can preview split layouts and use full-screen playback.
-- Fixed clipping at the bottom of the layout preset row. All three dropdowns now use their preferred height.
+- Debian 13/Xorg and full-screen Win64 receivers add a split-playback preview. One physical panel can show up to two independent Windows extended displays. The Debian package includes a region-capable Moonlight player. The Win64 receiver bounds each player window in physical pixels.
+- The Windows controller checks the selected regions against the receiver's size, frame-rate, and resource limits. Custom ratios, live preview, rectangular merges on a 3 × 3 grid, and separately saved drafts remain available.
+- Android retains dual-region playback and per-region touch. Debian and Win64 split mode provides video playback. Full-screen touch continues to use the existing path.
 
 ### Downloads and upgrades
 
@@ -38,11 +38,11 @@
 - `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` supports ARM64 devices running Android 9 or later.
 - `@DEBIAN_ASSET@` is the Debian 13 amd64 receiver package, including support for the Wyse 3040.
 
-Download and install this prerelease manually from this page. Update both the Windows controller and Android receiver for split streaming. The Android APK uses the existing release certificate and can install over earlier stable builds signed with that certificate.
+Download and install this prerelease manually from this page. Use the Windows controller and matching receiver from this release to test desktop split playback. The previously tested Mi 6 debug APK remains usable. The Android release APK can upgrade earlier builds with the same application ID and release certificate.
 
 ### Verification scope
 
-Local checks covered the dropdowns at wide and narrow window widths, along with dual-region streaming on a Xiaomi Mi 6, per-region touch routing, stopping one region, and returning to full-screen playback. In off-screen dual-decoder tests on the Mi 6, 30 and 45 fps were close to target and 60 fps dropped noticeably more frames. Custom Windows virtual display modes and additional Android devices still need device testing. AGY did not return an independent review of the dropdown fix due to service quota limits.
+Local regression checks cover layout geometry, region routing, resource admission, and window-placement acknowledgement. Previous Mi 6 testing covered dual-region streaming, per-region touch routing, stopping one region, and returning to full-screen playback. Debian and Win64 still need device testing for dual-region playback, sustained frame rates, lock-screen recovery, and custom Windows virtual display modes.
 
 ## 校验与上游源码 · Verification and upstream source
 

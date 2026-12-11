@@ -1,0 +1,131 @@
+diff --git a/app/main.cpp b/app/main.cpp
+index b45c7c7..0eb6be7 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -13,6 +13,7 @@
+ #include <QElapsedTimer>
+ #include <QTemporaryFile>
+ #include <QRegularExpression>
++#include <cstdio>
+ 
+ #ifdef Q_OS_UNIX
+ #include <sys/socket.h>
+@@ -420,6 +421,11 @@ void configureSignalHandlers()
+ 
+ int main(int argc, char *argv[])
+ {
++    if (argc == 2 && qstrcmp(argv[1], "--screenbridge-region-version") == 0) {
++        std::puts("screenbridge-x11-region 1");
++        return 0;
++    }
++
+     SDL_SetMainReady();
+ 
+     // Set the app version for the QCommandLineParser's showVersion() command
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 3438054..8ae7b7c 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1505,6 +1505,9 @@ void Session::updateOptimalWindowDisplayMode()
+ 
+ void Session::toggleFullscreen()
+ {
++    if (qEnvironmentVariableIsSet("WYSE_REGION_RECT")) {
++        return;
++    }
+     bool fullScreen = !(SDL_GetWindowFlags(m_Window) & m_FullScreenFlag);
+ 
+ #if defined(Q_OS_WIN32) || defined(Q_OS_DARWIN)
+@@ -1799,8 +1802,19 @@ void Session::exec()
+     getWindowDimensions(x, y, width, height);
+ 
+     const bool outputPinned = qEnvironmentVariableIsSet("WYSE_OUTPUT_RECT");
+-    const QStringList outputRect = qEnvironmentVariable("WYSE_OUTPUT_RECT").split(',');
++    const bool regionPinned = qEnvironmentVariableIsSet("WYSE_REGION_RECT");
+     SDL_Rect requestedOutput {};
++    SDL_Rect requestedRegion {};
++    auto readRect = [](const char* name, SDL_Rect& rect) {
++        const auto parts = qEnvironmentVariable(name).split(',');
++        if (parts.size() != 4) {
++            return false;
++        }
++        bool xOk, yOk, wOk, hOk;
++        rect = {parts[0].toInt(&xOk), parts[1].toInt(&yOk), parts[2].toInt(&wOk), parts[3].toInt(&hOk)};
++        return xOk && yOk && wOk && hOk && rect.w > 0 && rect.w <= 32768 && rect.h > 0 && rect.h <= 32768 &&
++                rect.x >= -32768 && rect.x <= 32768 && rect.y >= -32768 && rect.y <= 32768;
++    };
+     auto resolveOutput = [&requestedOutput]() {
+         int selected = -1;
+         for (int index = 0; index < SDL_GetNumVideoDisplays(); ++index) {
+@@ -1829,24 +1843,20 @@ void Session::exec()
+         QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
+     };
+ 
+-    if (outputPinned) {
+-        bool validX = false, validY = false, validWidth = false, validHeight = false;
+-        if (outputRect.size() == 4) {
+-            requestedOutput.x = outputRect[0].toInt(&validX);
+-            requestedOutput.y = outputRect[1].toInt(&validY);
+-            requestedOutput.w = outputRect[2].toInt(&validWidth);
+-            requestedOutput.h = outputRect[3].toInt(&validHeight);
+-        }
++    if (outputPinned || regionPinned) {
++        const bool validOutput = readRect("WYSE_OUTPUT_RECT", requestedOutput);
+         const auto target = resolveOutput();
+-        if (!validX || !validY || !validWidth || !validHeight ||
+-                requestedOutput.w <= 0 || requestedOutput.h <= 0 || target < 0 ||
+-                !m_IsFullScreen || qstrcmp(SDL_GetCurrentVideoDriver(), "x11") != 0) {
++        SDL_Rect intersection {};
++        const bool validRegion = !regionPinned || (readRect("WYSE_REGION_RECT", requestedRegion) &&
++                SDL_IntersectRect(&requestedOutput, &requestedRegion, &intersection) && SDL_RectEquals(&intersection, &requestedRegion));
++        if (!validOutput || !validRegion || target < 0 || !m_IsFullScreen || qstrcmp(SDL_GetCurrentVideoDriver(), "x11") != 0) {
+             rejectOutput();
+             return;
+         }
+-        x = y = SDL_WINDOWPOS_CENTERED_DISPLAY(target);
+-        width = requestedOutput.w;
+-        height = requestedOutput.h;
++        x = regionPinned ? requestedRegion.x : SDL_WINDOWPOS_CENTERED_DISPLAY(target);
++        y = regionPinned ? requestedRegion.y : SDL_WINDOWPOS_CENTERED_DISPLAY(target);
++        width = regionPinned ? requestedRegion.w : requestedOutput.w;
++        height = regionPinned ? requestedRegion.h : requestedOutput.h;
+         // Both independent receivers must stay visible when focus changes.
+         SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
+     }
+@@ -1872,6 +1882,10 @@ void Session::exec()
+     if (outputPinned) {
+         defaultWindowFlags |= SDL_WINDOW_HIDDEN;
+     }
++    if (regionPinned) {
++        defaultWindowFlags &= ~SDL_WINDOW_RESIZABLE;
++        defaultWindowFlags |= SDL_WINDOW_BORDERLESS;
++    }
+ 
+     // If we're starting in windowed mode and the Moonlight GUI is maximized or
+     // minimized, match that with the streaming window.
+@@ -1939,19 +1953,22 @@ void Session::exec()
+         SDL_GetWindowPosition(m_Window, &actual.x, &actual.y);
+         SDL_GetWindowSize(m_Window, &actual.w, &actual.h);
+         return target >= 0 && SDL_GetWindowDisplayIndex(m_Window) == target &&
+-                SDL_RectEquals(&actual, &requestedOutput);
++                SDL_RectEquals(&actual, regionPinned ? &requestedRegion : &requestedOutput);
+     };
+     if (outputPinned) {
+-        if (!staysOnPinnedOutput() || SDL_SetWindowFullscreen(m_Window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0) {
++        if (!staysOnPinnedOutput() || (!regionPinned && SDL_SetWindowFullscreen(m_Window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)) {
+             rejectOutput();
+             return;
+         }
++        if (regionPinned) {
++            SDL_SetWindowAlwaysOnTop(m_Window, SDL_TRUE);
++        }
+         SDL_ShowWindow(m_Window);
+         if (!staysOnPinnedOutput()) {
+             rejectOutput();
+             return;
+         }
+-        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "Wyse pinned output ready");
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, regionPinned ? "ScreenBridge pinned region ready" : "Wyse pinned output ready");
+     }
+     m_InputHandler->setWindow(m_Window);
+ 

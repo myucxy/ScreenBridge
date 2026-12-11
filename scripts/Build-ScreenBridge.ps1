@@ -4,11 +4,13 @@ param(
     [string]$Target = 'Verify',
     [ValidatePattern('^$|^\d+\.\d+\.\d+(-[A-Za-z0-9.-]+)?$')]
     [string]$WindowsVersion = '',
-    [string]$WindowsReceiverPlayerZip
+    [string]$WindowsReceiverPlayerZip,
+    [string]$DebianOutputPlayer
 )
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
+if ($DebianOutputPlayer) { $DebianOutputPlayer = (Resolve-Path -LiteralPath $DebianOutputPlayer).Path }
 if ([string]::IsNullOrWhiteSpace($WindowsVersion)) {
     $WindowsVersion = (Get-Content -LiteralPath (Join-Path $project 'VERSION') -Raw).Trim()
 }
@@ -109,7 +111,7 @@ function Test-Receiver {
             Invoke-Tool $python @('--version')
             $staging = Join-Path $build 'receiver'
             New-Item -ItemType Directory -Path $staging | Out-Null
-            $player = Join-Path $project 'assets\receiver\moonlight-output-final'
+            $player = if ($DebianOutputPlayer) { $DebianOutputPlayer } else { Join-Path $project 'assets\receiver\moonlight-output-final' }
             $version = (Select-String -LiteralPath (Join-Path $receiver 'control') -Pattern '^Version: (\S+)$').Matches[0].Groups[1].Value
             $platform = @{ GOOS = 'linux'; GOARCH = 'amd64'; GOAMD64 = 'v1'; CGO_ENABLED = '0' }
             $previous = @{}
@@ -122,7 +124,7 @@ function Test-Receiver {
                 foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $previous[$variable], 'Process') }
             }
             $package = Join-Path $staging "screenbridge-receiver_${version}_amd64.deb"
-            Invoke-Tool $python @((Join-Path $receiver 'build.py'), $package, $player, '--agent', (Join-Path $staging 'screenbridge-receiver-agent'), '--apply-update', (Join-Path $staging 'apply-update'))
+            Invoke-Tool $python @((Join-Path $receiver 'build.py'), $package, $player, '--agent', (Join-Path $staging 'screenbridge-receiver-agent'), '--apply-update', (Join-Path $staging 'apply-update'), '--require-region-player')
             Get-Sha256Info $package
         }
     } finally {

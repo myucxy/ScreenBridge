@@ -431,6 +431,8 @@ func (a *Agent) readLocalCommands(ctx context.Context, source io.Reader) {
 			touchFrame
 			Download        string `json:"download_release"`
 			PowerMenuAction string `json:"power_menu_action"`
+			Placement       string `json:"playback_placement"`
+			Placed          bool   `json:"placed"`
 		}
 		if json.Unmarshal(scanner.Bytes(), &command) == nil {
 			if command.Download != "" {
@@ -439,6 +441,8 @@ func (a *Agent) readLocalCommands(ctx context.Context, source io.Reader) {
 				if a.powerKey != nil {
 					a.powerKey.HandleLocalAction(command.PowerMenuAction, 0, 0)
 				}
+			} else if a.platformPlayer != "" && len(command.Placement) == 32 {
+				a.updateLocalPlacement(command.Placement, command.Placed)
 			} else {
 				a.acceptTouchFrame(command.touchFrame, time.Now())
 			}

@@ -144,7 +144,10 @@ func (a *Agent) statusForLocked(owner string) Status {
 
 func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 	s := a.snapshotLocked()
-	s.SplitPlayback = a.androidPlayback != nil && a.androidPlayback.secondary != nil
+	s.SplitPlayback = a.supportsSplitPlayback()
+	if s.SplitPlayback {
+		s.SplitMaxWidth, s.SplitMaxHeight, s.SplitBudgetKbps, _ = a.splitLimits()
+	}
 	if a.splitOwner == owner && owner != "" {
 		s.SplitDisplays = a.logicalSplitDisplays(a.status.Displays)
 	}
@@ -198,12 +201,13 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 				ownHasOutput = true
 			}
 		} else if session.cancel != nil || session.covered {
-			outputs = append(outputs, outputStatus{
-				Connector: conn,
-				State:     "in_use",
-				Occupied:  true,
-			})
-			seenConn[conn] = true
+			if session.display.Parent != "" {
+				conn = session.display.Parent
+			}
+			if !seenConn[conn] {
+				outputs = append(outputs, outputStatus{Connector: conn, State: "in_use", Occupied: true})
+				seenConn[conn] = true
+			}
 			occupiedByOther[conn] = true
 			if session.cancel != nil {
 				otherActiveStreams++
@@ -214,6 +218,9 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 		if sleep == nil || sleep.Owner == owner {
 			continue
 		}
+		if sleep.Display.Parent != "" {
+			conn = sleep.Display.Parent
+		}
 		occupiedByOther[conn] = true
 		if !seenConn[conn] {
 			outputs = append(outputs, outputStatus{
@@ -222,6 +229,13 @@ func (a *Agent) statusForRequestLocked(owner string, sharedClient bool) Status {
 				Occupied:  true,
 			})
 			seenConn[conn] = true
+		}
+	}
+	if a.splitPlan != nil && a.splitOwner != owner {
+		connector := a.splitPlan.Connector
+		occupiedByOther[connector] = true
+		if !seenConn[connector] {
+			outputs = append(outputs, outputStatus{Connector: connector, State: "in_use", Occupied: true})
 		}
 	}
 	slices.SortFunc(outputs, func(l, r outputStatus) int { return strings.Compare(l.Connector, r.Connector) })

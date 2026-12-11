@@ -59,6 +59,14 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
     [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)] static extern bool GetPointerInfo(uint pointerId,out PointerInfo info);
     [DllImport("user32.dll")] [return:MarshalAs(UnmanagedType.Bool)]
     static extern bool SetWindowPos(nint window,nint after,int x,int y,int w,int h,uint flags);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")]
+    static extern nint GetWindowStyle(nint window, int index);
+    [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")]
+    static extern nint SetWindowStyle(nint window, int index, nint style);
+    [DllImport("user32.dll")]
+    static extern nint GetParent(nint window);
+    [DllImport("user32.dll")]
+    static extern nint SetParent(nint window, nint parent);
 
     internal void SetTarget(JsonElement details)
     {
@@ -173,6 +181,42 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
         SetWindowPos(playback, 0, x, y, width, height, NoActivate | SwpShowWindow);
         return IsWindowOnMonitor(playback, new Rectangle(x, y, width, height), requireCoverage: true);
     }
+
+    internal static bool IsPlaybackInRegion(nint playback, nint surface, Rectangle target)
+    {
+        NativePoint clientOrigin = default;
+        return playback != 0 && surface != 0 && GetParent(playback) == surface &&
+            GetClientRect(playback, out var client) && ClientToScreen(playback, ref clientOrigin) &&
+            GetWindowRect(playback, out var outer) &&
+            new Rectangle(clientOrigin.X, clientOrigin.Y, client.Right, client.Bottom) == target &&
+            Rectangle.FromLTRB(outer.X, outer.Y, outer.Right, outer.Bottom) == target;
+    }
+
+    internal static bool AttachPlaybackRegion(nint playback, nint surface, Rectangle target)
+    {
+        if (playback == 0 || surface == 0) return false;
+        const int Style = -16;
+        const long WindowDecorations = 0x00CF0000, Popup = 0x80000000, Child = 0x40000000;
+        const uint FrameChanged = 0x0020, NoZOrder = 0x0004, HideWindow = 0x0080, KeepSizeAndPosition = 0x0003;
+        // Native parent clipping keeps even a misbehaving SDL window inside its own region.
+        if (!SetWindowPos(playback, 0, 0, 0, 0, 0, NoActivate | NoZOrder | KeepSizeAndPosition | HideWindow)) return false;
+        var style = GetWindowStyle(playback, Style).ToInt64();
+        SetWindowStyle(playback, Style, new nint((style & ~(WindowDecorations | Popup)) | Child));
+        SetParent(playback, surface);
+        return SetWindowPos(playback, 0, 0, 0, target.Width, target.Height, NoActivate | NoZOrder | FrameChanged) &&
+            IsPlaybackInRegion(playback, surface, target);
+    }
+
+    internal static bool RevealPlaybackRegion(nint playback, nint surface, Rectangle target)
+    {
+        const uint KeepSizeAndPosition = 0x0003, NoZOrder = 0x0004, ShowWindow = 0x0040;
+        return IsPlaybackInRegion(playback, surface, target) &&
+            SetWindowPos(playback, 0, 0, 0, 0, 0, NoActivate | KeepSizeAndPosition | NoZOrder | ShowWindow) &&
+            IsWindowVisible(playback) && IsPlaybackInRegion(playback, surface, target);
+    }
+
+    internal static bool IsPlaybackVisibleInRegion(nint playback, nint surface, Rectangle target) =>
+        IsWindowVisible(playback) && !IsIconic(playback) && IsPlaybackInRegion(playback, surface, target);
 
     internal static bool RevealPlayback(nint standby,nint playback,bool keepCover)
     {

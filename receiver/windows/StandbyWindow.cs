@@ -59,6 +59,7 @@ sealed class StandbyWindow : Form
     readonly Dictionary<(string Family, float Size, FontStyle Weight), Font> fonts = [];
     readonly Dictionary<string, SecondaryStandbyWindow> secondaryWindows = new(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<int, (nint Hwnd, Rectangle Bounds)> placedPlayers = [];
+    readonly Dictionary<string, (nint Player, RegionWindow Surface, bool Revealed)> regionPlayers = new(StringComparer.Ordinal);
     readonly HashSet<string> verifiedPlacedConnectors = new(StringComparer.OrdinalIgnoreCase);
     Font? languageFont;
     string[] addresses = [];
@@ -70,6 +71,7 @@ sealed class StandbyWindow : Form
     long nextNetworkCheck;
     int primaryDisplay;
     string? primaryConnector;
+    string? splitParent;
     string? sessionState;
     bool available, busy, paired, playable;
     bool fullscreen;
@@ -83,7 +85,7 @@ sealed class StandbyWindow : Form
     PowerMenuOverlayForm? floatingPowerOsd;
 
     internal sealed record DisplayRow(int Number, string Port, int Width, int Height, double Refresh, bool Primary, int X, int Y);
-    sealed record ActivePlayerRow(string Connector, int Pid, int X, int Y, int Width, int Height, string State);
+    sealed record ActivePlayerRow(string Connector, int Pid, int X, int Y, int Width, int Height, string State, string? Parent, string? Placement);
     static readonly string[] PowerMenuOptions = ["reboot", "poweroff", "exit", "cancel"];
 
     internal StandbyWindow(ReceiverAgent agent, string root, bool lan, bool windowed, string? playerError, string[]? forwardArgs = null)
@@ -145,6 +147,7 @@ sealed class StandbyWindow : Form
     string T(string zh, string en) => chinese ? zh : en;
 
     bool IsPrimarySleeping => primaryConnector is not null && sleepingConnectors.Contains(primaryConnector);
+    bool IsPrimarySplit => splitParent is not null && splitParent == primaryConnector;
 
     void OnUpdateLinkClicked()
     {
@@ -372,7 +375,7 @@ sealed class StandbyWindow : Form
             _ => T($"新版本 {releaseTag} · 点击下载升级", $"New {releaseTag} · Click to upgrade")
         };
         updateLink.Enabled = releaseDownloadState is not ("downloading" or "busy");
-        updateLink.Visible = releaseTag is not null && !busy && activePlayers.Length == 0 && !IsPrimarySleeping;
+        updateLink.Visible = releaseTag is not null && !busy && activePlayers.Length == 0 && !IsPrimarySleeping && !IsPrimarySplit;
     }
 
     void ReadStatus()
@@ -453,6 +456,7 @@ sealed class StandbyWindow : Form
             paired = details.TryGetProperty("paired", out var pairing) && pairing.GetBoolean();
             sessionState = details.TryGetProperty("state", out var session) ? session.GetString() : null;
             playerPID = details.TryGetProperty("player_pid", out var process) && process.TryGetInt32(out var pid) ? pid : 0;
+            splitParent = details.TryGetProperty("split_parent", out var split) ? split.GetString() : null;
 
             var nextPlayers = new List<ActivePlayerRow>();
             if (details.TryGetProperty("active_players", out var playersProp) && playersProp.ValueKind == JsonValueKind.Array)
@@ -466,7 +470,9 @@ sealed class StandbyWindow : Form
                     var pw = p.TryGetProperty("width", out var wp) && wp.TryGetInt32(out var wv) ? wv : 0;
                     var ph = p.TryGetProperty("height", out var hp) && hp.TryGetInt32(out var hv) ? hv : 0;
                     var pState = p.TryGetProperty("state", out var sp) ? sp.GetString() ?? "" : "";
-                    if (pPid > 0) nextPlayers.Add(new ActivePlayerRow(conn, pPid, px, py, pw, ph, pState));
+                    var parent = p.TryGetProperty("parent", out var parentProperty) ? parentProperty.GetString() : null;
+                    var placement = p.TryGetProperty("placement", out var placementProperty) ? placementProperty.GetString() : null;
+                    if (pPid > 0) nextPlayers.Add(new ActivePlayerRow(conn, pPid, px, py, pw, ph, pState, parent, placement));
                 }
             }
             activePlayers = [.. nextPlayers];
@@ -506,13 +512,13 @@ sealed class StandbyWindow : Form
                 if (Bounds != targetBounds) Bounds = targetBounds;
             }
 
-            var primarySleeping = IsPrimarySleeping;
-            pin.Visible = !primarySleeping;
-            language.Visible = !primarySleeping;
+            var primaryCovered = IsPrimarySleeping || IsPrimarySplit;
+            pin.Visible = !primaryCovered;
+            language.Visible = !primaryCovered;
             RefreshReleaseLink();
 
-            UpdatePlaybackVisibility();
             SyncSecondaryWindows();
+            UpdatePlaybackVisibility();
             SyncPointerTimer();
             lastStatus = content;
             Invalidate();
@@ -542,12 +548,18 @@ sealed class StandbyWindow : Form
 
     void UpdatePlaybackVisibility()
     {
+        if (IsPrimarySplit) RestoreStandby();
         // Position every active Moonlight window onto its exact target monitor coordinates BEFORE revealing it.
         var livePids = new HashSet<int>();
         var nextVerified = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         ActivePlayerRow? primaryActive = null;
         foreach (var player in activePlayers)
         {
+            if (player.Parent is not null)
+            {
+                UpdateSplitPlayer(player);
+                continue;
+            }
             if (player.State is not ("starting" or "rendering_unverified" or "streaming")) continue;
             livePids.Add(player.Pid);
             var hwnd = TouchOverlay.FindPlaybackWindow(player.Pid);
@@ -582,6 +594,11 @@ sealed class StandbyWindow : Form
         }
         foreach (var stalePid in placedPlayers.Keys.Where(k => !livePids.Contains(k)).ToArray())
             placedPlayers.Remove(stalePid);
+        foreach (var stale in regionPlayers.Keys.Where(id => !activePlayers.Any(player => player.Placement == id)).ToArray())
+        {
+            regionPlayers[stale].Surface.Dispose();
+            regionPlayers.Remove(stale);
+        }
 
         if (!verifiedPlacedConnectors.SetEquals(nextVerified))
         {
@@ -591,7 +608,8 @@ sealed class StandbyWindow : Form
         }
 
         // Determine if the primary monitor itself should reveal a verified-placed player window.
-        var primaryPid = primaryActive?.Pid ?? (activePlayers.Length == 0 && sessionState is ("rendering_unverified" or "streaming") ? playerPID : 0);
+        var primaryPid = IsPrimarySplit ? 0 : primaryActive?.Pid ??
+            (activePlayers.Length == 0 && sessionState is ("rendering_unverified" or "streaming") ? playerPID : 0);
         if (primaryPid <= 0)
         {
             RestoreStandby();
@@ -605,6 +623,61 @@ sealed class StandbyWindow : Form
         visiblePlayerPID = primaryPid;
         if (!fullscreen) Hide();
         SyncPowerMenuOverlay();
+    }
+
+    void UpdateSplitPlayer(ActivePlayerRow player)
+    {
+        if (player.Placement is not { Length: 32 } id) return;
+        var target = new Rectangle(player.X, player.Y, player.Width, player.Height);
+        var parent = outputs.FirstOrDefault(output => output.Port == player.Parent);
+        bool validTarget = fullscreen && parent is not null && player.Parent == splitParent &&
+            target.Width > 0 && target.Height > 0 && new Rectangle(parent.X, parent.Y, parent.Width, parent.Height).Contains(target);
+        if (regionPlayers.TryGetValue(id, out var prepared))
+        {
+            if (validTarget && prepared.Revealed && prepared.Surface.Visible &&
+                TouchOverlay.IsPlaybackVisibleInRegion(prepared.Player, prepared.Surface.Handle, target))
+            {
+                if (player.State == "placing") ReportPlacement(id, true);
+                return;
+            }
+            prepared.Surface.Hide();
+            ReportPlacement(id, false);
+            return;
+        }
+        if (player.State != "placing") return;
+        var hwnd = TouchOverlay.FindPlaybackWindow(player.Pid);
+        if (hwnd == 0) return;
+        if (!validTarget)
+        {
+            ReportPlacement(id, false);
+            return;
+        }
+        var surface = new RegionWindow(target);
+        bool placed = TouchOverlay.AttachPlaybackRegion(hwnd, surface.Handle, target);
+        if (placed) surface.Show();
+        bool revealed = placed && TouchOverlay.RevealPlaybackRegion(hwnd, surface.Handle, target);
+        if (!revealed) surface.Hide();
+        regionPlayers[id] = (hwnd, surface, revealed);
+        ReportPlacement(id, revealed);
+    }
+
+    void ReportPlacement(string id, bool placed) => agent.QueueCommand(
+        JsonSerializer.Serialize(new { playback_placement = id, placed }));
+
+    sealed class RegionWindow : Form
+    {
+        internal RegionWindow(Rectangle bounds)
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            AutoScaleMode = AutoScaleMode.None;
+            StartPosition = FormStartPosition.Manual;
+            ShowInTaskbar = false;
+            TopMost = true;
+            BackColor = Color.Black;
+            Bounds = bounds;
+        }
+
+        protected override bool ShowWithoutActivation => true;
     }
 
     void SyncSecondaryWindows()
@@ -632,7 +705,7 @@ sealed class StandbyWindow : Form
                 sec = new SecondaryStandbyWindow();
                 secondaryWindows[connector] = sec;
             }
-            var sleeping = sleepingConnectors.Contains(connector);
+            var sleeping = sleepingConnectors.Contains(connector) || connector == splitParent;
             sec.UpdateContent(row, pin.Text, addresses, chinese, currentVersion, sleeping);
             if (!sec.Visible) sec.Show();
         }
@@ -703,7 +776,7 @@ sealed class StandbyWindow : Form
         base.OnPaint(args);
         if (ClientSize.Width == 0 || ClientSize.Height == 0) return;
         var surface = args.Graphics;
-        if (IsPrimarySleeping)
+        if (IsPrimarySleeping || IsPrimarySplit)
         {
             using var black = new SolidBrush(Color.Black);
             surface.FillRectangle(black, ClientRectangle);
@@ -965,6 +1038,8 @@ sealed class StandbyWindow : Form
             floatingPowerOsd?.Dispose();
             touchOverlay.Suspend();
             touchOverlay.Dispose();
+            foreach (var region in regionPlayers.Values) region.Surface.Dispose();
+            regionPlayers.Clear();
             languageFont?.Dispose();
             foreach (var font in fonts.Values) font.Dispose();
         }

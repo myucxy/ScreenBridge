@@ -136,6 +136,7 @@ sealed class ReceiverAgent : IDisposable
         start.Environment["WYSE_CONTROL_LISTEN"] = lan ? "0.0.0.0:47995" : "127.0.0.1:47995";
         start.Environment["SCREENBRIDGE_RECEIVER_PLAYER"] = player ?? "";
         start.Environment["SCREENBRIDGE_RECEIVER_WINDOW_MODE"] = windowed ? "windowed" : "fullscreen";
+        start.Environment["SCREENBRIDGE_RECEIVER_REGION_PROTOCOL"] = "1";
         start.Environment["SCREENBRIDGE_RECEIVER_DOWNLOAD_DIR"] = DownloadDirectory;
         process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the receiver control agent.");
         touchWriter = WriteTouch();

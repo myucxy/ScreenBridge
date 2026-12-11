@@ -18,14 +18,16 @@ sealed partial class MainWindow
         if(displays.Length==0)return Task.CompletedTask;
         var info=_receiverInfo.GetValueOrDefault(address);
         var remotePreview=info?.SplitDisplayPreview==true&&!_offlineReceivers.Contains(address);
-        var budget=info?.Hardware?.MaxBitrateKbps??(info?.Platform=="android"?20000:info?.Platform=="windows"?0:32000);
+        var budget=status.SplitBudgetKbps>0?status.SplitBudgetKbps:
+            info?.Hardware?.MaxBitrateKbps??(info?.Platform=="android"?20000:info?.Platform=="windows"?0:32000);
         var previous=_preferences.Read(client);
         using var dialog=new DisplaySplitDialog(address,displays,previous.SplitPlans??[],budget,remotePreview,async plan=>
         {
             if(!remotePreview)return null;
             using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(4));
             return await client.PreviewSplit(status.DisplayGeneration,plan,timeout.Token);
-        },_baseFont??Font,BrandIcon,canApply:status.SplitPlayback&&!_offlineReceivers.Contains(address));
+        },_baseFont??Font,BrandIcon,canApply:status.SplitPlayback&&!_offlineReceivers.Contains(address),
+            splitWidth:status.SplitWidthLimit,splitHeight:status.SplitHeightLimit);
         if(dialog.ShowDialog(this)!=DialogResult.OK)return Task.CompletedTask;
         if(!_pairedReceivers.TryGetValue(address,out var actual)||actual.Fingerprint!=client.Fingerprint)return Task.CompletedTask;
         var updated=_preferences.Read(client) with {SplitPlans=dialog.Plans};

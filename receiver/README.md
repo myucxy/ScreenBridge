@@ -4,6 +4,8 @@
 
 日常选屏连接、断开、熄屏唤醒、重连与免 SSH 在线升级均由 Windows 控制端「屏桥 ScreenBridge」发起。软件包内置带多输出坐标固定补丁的 Moonlight 播放器，支持独立逐屏串流。
 
+支持分区的播放器可在 Xorg 下把同一物理屏用作最多两块独立的 Windows 扩展屏。发行流程在 Debian 13 中运行 `scripts/build-debian-moonlight.sh`，从固定上游源码构建播放器。本地打包时可用 `Build-ScreenBridge.ps1 -Target Receiver -DebianOutputPlayer <播放器路径>` 指定构建产物。旧播放器保留原有逐屏播放能力。
+
 ## 安装和升级
 
 ```bash

@@ -13,6 +13,7 @@ sealed class DisplaySplitDialog : Form
     readonly Func<DisplaySplitPlan,Task<SplitPreview?>> _verify;
     readonly int _budgetKbps;
     readonly bool _canApply;
+    readonly int _splitWidth,_splitHeight;
     readonly DarkComboBox _parent=new(){Name="SplitParent",Dock=DockStyle.Top,AutoSize=true};
     readonly DarkComboBox _preset=new(){Name="SplitPreset",Dock=DockStyle.Top,AutoSize=true};
     readonly DarkComboBox _fps=new(){Name="SplitPlaybackRate",Dock=DockStyle.Top,AutoSize=true};
@@ -40,12 +41,14 @@ sealed class DisplaySplitDialog : Form
     internal DisplaySplitPlan? AppliedPlan{get;private set;}
 
     internal DisplaySplitDialog(string address,DisplayInfo[] displays,DisplaySplitPlan[] saved,int budgetKbps,bool remotePreview,
-        Func<DisplaySplitPlan,Task<SplitPreview?>> verify,Font font,Icon icon,bool canApply=false)
+        Func<DisplaySplitPlan,Task<SplitPreview?>> verify,Font font,Icon icon,bool canApply=false,int splitWidth=1920,int splitHeight=1920)
     {
         _displays=displays;
         _verify=verify;
         _budgetKbps=budgetKbps;
         _canApply=canApply;
+        _splitWidth=splitWidth;
+        _splitHeight=splitHeight;
         foreach(var plan in saved.Where(plan=>plan is {Connector.Length:>0}))_plans.TryAdd(plan.Connector,plan);
         Name="DisplaySplitDialog";
         Text=UiLanguage.Text("显示拆分","Display split");
@@ -467,7 +470,7 @@ sealed class DisplaySplitDialog : Form
         }
     }
 
-    bool RegionSupported(SplitRegion region)=>region.ModeSupported&&(!_canApply||region.Width<=1920&&region.Height<=1920);
+    bool RegionSupported(SplitRegion region)=>region.ModeSupported&&(!_canApply||region.Width<=_splitWidth&&region.Height<=_splitHeight);
 
     static int? RecommendedScale(DisplayInfo parent,SplitRegion region)
     {
@@ -550,9 +553,15 @@ sealed class DisplaySplitDialog : Form
                 var display=_displays.Single(item.Matches);
                 var local=item.Calculate(display.Current);
                 var remote=await _verify(item);
-                if(remote is not null&&(remote.ParentWidth!=display.Current.Width||remote.ParentHeight!=display.Current.Height||
-                    Math.Abs(remote.RefreshRate-display.Current.Rate)>.01||!remote.Regions.SequenceEqual(local)))
+                if(remote is null)continue;
+                if(remote.ParentWidth!=display.Current.Width||remote.ParentHeight!=display.Current.Height||
+                    Math.Abs(remote.RefreshRate-display.Current.Rate)>.01||
+                    !remote.Regions.Select(region=>region with {ModeSupported=true}).SequenceEqual(local.Select(region=>region with {ModeSupported=true})))
                     throw new InvalidOperationException(T("接收端显示模式已变化，请刷新后重试。","Receiver display changed. Refresh and retry."));
+                if(apply&&item==plan&&(item.ColumnWeights.Length>1||item.RowWeights.Length>1)&&
+                    (!remote.BudgetFits||remote.Regions.Any(region=>region.Selected&&!region.ModeSupported)))
+                    throw new InvalidOperationException(T("所选分区超出接收端的解码预算或支持的模式。可降低帧率或调整分区。",
+                        "The selected regions exceed the receiver's decoding budget or supported modes. Lower the frame rate or adjust the regions."));
             }
             AppliedPlan=apply?plan:null;
             DialogResult=DialogResult.OK;

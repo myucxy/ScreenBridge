@@ -31,6 +31,7 @@ func configurePlatform(a *Agent) error {
 		if info, err := os.Stat(player); err == nil && info.Mode().IsRegular() {
 			a.platformPlayer = player
 			a.platformWindowMode = os.Getenv("SCREENBRIDGE_RECEIVER_WINDOW_MODE")
+			a.platformRegionPlacement = os.Getenv("SCREENBRIDGE_RECEIVER_REGION_PROTOCOL") == "1"
 		}
 	}
 	return nil

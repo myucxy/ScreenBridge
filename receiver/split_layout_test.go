@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -188,5 +189,111 @@ func TestAndroidSplitLeaseWorkersAndTouchIsolation(t *testing.T) {
 	a.releaseLeaseLocked()
 	if a.splitPlan != nil || len(a.outputs) != 0 || primary.secondary.request.ID != "" || len(a.splitTouchGrants) != 0 {
 		t.Fatal("release did not reclaim region playback and touch leases")
+	}
+}
+
+func TestDesktopSplitAdmissionAndPlacement(t *testing.T) {
+	const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	owner := digest(token)
+	player := filepath.Join(t.TempDir(), "Moonlight.exe")
+	if err := os.WriteFile(player, []byte("player fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	parent := Display{Connector: "left", EDIDHash: "panel", Active: true, Primary: true, X: -2560, Y: -144, Current: Mode{2560, 1440, 60}}
+	adjacent := Display{Connector: "right", Active: true, Current: Mode{1280, 720, 60}}
+	a := Agent{controlOnly: true, platformPlayer: player, platformRegionPlacement: true, stateDir: t.TempDir(),
+		saved:  Saved{Paired: map[string]bool{owner: true, digest(other): true}},
+		leases: map[string]*controlcore.Lease{owner: {Owner: owner, Peer: "192.0.2.1", ID: "lease", Explicit: true, Expires: time.Now().Add(time.Minute)}},
+		status: Status{Generation: 7, Displays: []Display{parent, adjacent}}}
+	plan := splitPlan{Connector: parent.Connector, EDID: parent.EDIDHash, ColumnWeights: []int{1}, RowWeights: []int{1, 1}, PlaybackFPS: 45, Slots: []splitSlot{
+		{ID: 1, Columns: 1, Rows: 1, Selected: true}, {ID: 2, Row: 1, Columns: 1, Rows: 1, Selected: true},
+	}}
+	call := func(generation uint64, layout *splitPlan) *httptest.ResponseRecorder {
+		return leaseCall(&a, http.MethodPut, "/v4/display/split", token, "lease", map[string]any{"display_generation": generation, "plan": layout})
+	}
+	a.platformRegionPlacement = false
+	if got := call(7, &plan); got.Code != 501 {
+		t.Fatalf("legacy shell accepted region playback: %d %s", got.Code, got.Body)
+	}
+	a.platformRegionPlacement = true
+	a.platformWindowMode = "windowed"
+	if got := call(7, &plan); got.Code != 501 {
+		t.Fatalf("windowed shell accepted region playback: %d %s", got.Code, got.Body)
+	}
+	a.platformWindowMode = "fullscreen"
+	a.externalCast = &CastStatus{Connector: parent.Connector}
+	if got := call(7, &plan); got.Code != 409 {
+		t.Fatalf("layout displaced an active cast: %d %s", got.Code, got.Body)
+	}
+	a.externalCast = nil
+	otherOwner := digest(other)
+	a.leases[otherOwner] = &controlcore.Lease{Owner: otherOwner, Peer: "192.0.2.2", ID: "other-lease", Explicit: true, Expires: time.Now().Add(time.Minute)}
+	foreignProfile := Profile{Width: 1280, Height: 720, FPS: 60, Bitrate: 8000}
+	a.outputs = map[string]*outputSession{adjacent.Connector: {outputStatus: outputStatus{Profile: &foreignProfile}, owner: otherOwner, cancel: func() {}}}
+	if got := call(7, &plan); got.Code != 409 || a.outputs[adjacent.Connector] == nil {
+		t.Fatalf("split overbooked the device or discarded another host's output: %d %s", got.Code, got.Body)
+	}
+	delete(a.outputs, adjacent.Connector)
+	if got := call(7, &plan); got.Code != 200 {
+		t.Fatalf("desktop split apply failed: %d %s", got.Code, got.Body)
+	}
+	status := a.statusForRequestLocked(owner, true)
+	if !status.SplitPlayback || status.SplitMaxWidth != 3840 || status.SplitBudgetKbps != desktopSplitBitrate || len(status.SplitDisplays) != 2 {
+		t.Fatalf("incorrect desktop capability or logical displays: %+v", status)
+	}
+	top, bottom := status.SplitDisplays[0], status.SplitDisplays[1]
+	if bottom.X != 0 || bottom.Y != 720 || bottom.Current != (Mode{2560, 720, 45}) {
+		t.Fatalf("absolute desktop offset leaked onto the protocol: %+v", bottom)
+	}
+	if physical, absolute, ok := splitDesktopPlacement(a.status.Displays, bottom); !ok || physical.Connector != "left" || absolute.X != -2560 || absolute.Y != 576 {
+		t.Fatalf("incorrect physical placement: %+v %+v %v", physical, absolute, ok)
+	}
+	outside := bottom
+	outside.X = 1
+	if _, _, ok := splitDesktopPlacement(a.status.Displays, outside); ok {
+		t.Fatal("accepted a region that overlaps the next physical monitor")
+	}
+	if !a.busyStreamConnectorsLocked()[parent.Connector] || a.tryBeginExternalCast(&CastStatus{Connector: parent.Connector}) {
+		t.Fatal("split parent was not reserved against external casting")
+	}
+	if remote := a.statusForRequestLocked(digest(other), true); len(remote.SplitDisplays) != 0 ||
+		!slices.ContainsFunc(remote.Outputs, func(output outputStatus) bool { return output.Connector == parent.Connector && output.Occupied }) {
+		t.Fatal("another host must see the physical output occupied without seeing the split regions")
+	}
+	requested := Profile{Width: 2560, Height: 720, FPS: 45, Bitrate: desktopSplitBitrate}
+	if fitted, ok := a.fitOutputBitrateLocked(top.Connector, requested); !ok || fitted.Bitrate != desktopSplitBitrate-8000 {
+		t.Fatal("the first stream failed to reserve its sibling's minimum bitrate")
+	}
+	if _, ok := a.fitOutputBitrateLocked(adjacent.Connector, Profile{Width: 1280, Height: 720, FPS: 60, Bitrate: 8000}); ok {
+		t.Fatal("a third stream took a reserved split decoder")
+	}
+	channel := make(chan struct{})
+	close(channel)
+	a.outputs = map[string]*outputSession{
+		top.Connector:    {outputStatus: outputStatus{Connector: top.Connector, State: "placing", Profile: &requested}, display: top, parent: parent, owner: owner, placementID: "current", cancel: func() {}, done: channel},
+		bottom.Connector: {outputStatus: outputStatus{Connector: bottom.Connector, State: "placing", Profile: &requested}, display: bottom, parent: parent, owner: owner, placementID: "sibling", cancel: func() {}, done: channel},
+	}
+	if remote := a.statusForRequestLocked(digest(other), true); remote.Usage != "owned" || len(remote.Outputs) != 1 ||
+		remote.Outputs[0].Connector != parent.Connector || !remote.Outputs[0].Occupied {
+		t.Fatalf("active split routes leaked through shared status: %+v", remote.Outputs)
+	}
+	a.updateLocalPlacement("retired", true)
+	if a.outputs[top.Connector].State != "placing" {
+		t.Fatal("late acknowledgment exposed a new session")
+	}
+	a.updateLocalPlacement("current", true)
+	a.updateLocalPlacement("sibling", false)
+	if a.outputs[top.Connector].State != "rendering_unverified" || a.outputs[bottom.Connector].LastError != "DISPLAY_CHANGED" {
+		t.Fatal("region placement failure stopped a healthy sibling or advanced the wrong player")
+	}
+	shifted := parent
+	shifted.X -= 20
+	a.checkOutputsLocked([]Display{shifted, adjacent})
+	if a.outputs[top.Connector].LastError != "DISPLAY_CHANGED" {
+		t.Fatal("movement of the physical parent left a visible stream in the old rectangle")
+	}
+	if got := call(8, nil); got.Code != 200 || a.busyStreamConnectorsLocked()[parent.Connector] || a.leases[otherOwner] == nil {
+		t.Fatalf("return to full-screen left the physical parent reserved: %d %s", got.Code, got.Body)
 	}
 }

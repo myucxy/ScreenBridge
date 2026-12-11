@@ -71,6 +71,9 @@ type Display struct {
 type Status struct {
 	SplitPlayback           bool              `json:"split_playback,omitempty"`
 	SplitDisplays           []Display         `json:"split_displays,omitempty"`
+	SplitMaxWidth           int               `json:"split_max_width,omitempty"`
+	SplitMaxHeight          int               `json:"split_max_height,omitempty"`
+	SplitBudgetKbps         int               `json:"split_budget_kbps,omitempty"`
 	DeviceID                string            `json:"device_id"`
 	Generation              uint64            `json:"display_generation"`
 	State                   string            `json:"state"`
@@ -129,6 +132,8 @@ func videoAddress(host string, port int) (string, bool) {
 type Agent struct {
 	splitOwner                     string
 	splitPlan                      *splitPlan
+	desktopSplitPlayer             string
+	platformRegionPlacement        bool
 	mu                             sync.Mutex
 	displayIOMu                    sync.Mutex // strictly outer to mu: held only during xrandr/xset/sleep, never acquired while mu is held
 	displayCommitSeq               uint64     // incremented under mu on every topology commit to prevent stale probes from overwriting newer commits
@@ -445,6 +450,9 @@ func (a *Agent) snapshotLocked() Status {
 
 func (a *Agent) busyStreamConnectorsLocked() map[string]bool {
 	busy := make(map[string]bool)
+	if a.splitPlan != nil {
+		busy[a.splitPlan.Connector] = true
+	}
 	for connector, session := range a.outputs {
 		if session != nil && (session.cancel != nil || session.covered) {
 			busy[connector] = true
@@ -605,6 +613,8 @@ func (a *Agent) wakeDisplayLocked() error {
 
 type localPlayerInfo struct {
 	Connector string `json:"connector"`
+	Parent    string `json:"parent,omitempty"`
+	Placement string `json:"placement,omitempty"`
 	PID       int    `json:"pid"`
 	X         int    `json:"x"`
 	Y         int    `json:"y"`
@@ -629,16 +639,27 @@ func (a *Agent) publishLocked() {
 			if playerPID == 0 {
 				playerPID = output.playerPID
 			}
+			placement := output.display
+			if placement.Parent != "" {
+				placement.X += output.parent.X
+				placement.Y += output.parent.Y
+			}
 			activePlayers = append(activePlayers, localPlayerInfo{
 				Connector: output.Connector,
+				Parent:    placement.Parent,
+				Placement: output.placementID,
 				PID:       output.playerPID,
-				X:         output.display.X,
-				Y:         output.display.Y,
+				X:         placement.X,
+				Y:         placement.Y,
 				Width:     output.display.Current.Width,
 				Height:    output.display.Current.Height,
 				State:     output.State,
 			})
 		}
+	}
+	splitParent := ""
+	if a.splitPlan != nil && a.androidPlayback == nil && len(a.logicalSplitDisplays(a.status.Displays)) > 0 {
+		splitParent = a.splitPlan.Connector
 	}
 	slices.SortFunc(activePlayers, func(l, r localPlayerInfo) int { return strings.Compare(l.Connector, r.Connector) })
 	platformName := runtime.GOOS
@@ -665,6 +686,7 @@ func (a *Agent) publishLocked() {
 		SplitTouch         []touchTarget     `json:"split_touch_targets,omitempty"`
 		PlayerPID          int               `json:"player_pid,omitempty"`
 		ActivePlayers      []localPlayerInfo `json:"active_players,omitempty"`
+		SplitParent        string            `json:"split_parent,omitempty"`
 		SleepingConnectors []string          `json:"sleeping_connectors,omitempty"`
 		PowerMenu          *PowerMenuState   `json:"power_menu,omitempty"`
 	}{
@@ -682,6 +704,7 @@ func (a *Agent) publishLocked() {
 		SplitTouch:         a.localSplitTouchLocked(time.Now()),
 		PlayerPID:          playerPID,
 		ActivePlayers:      activePlayers,
+		SplitParent:        splitParent,
 		SleepingConnectors: a.sleepingConnectorsLocked(),
 		PowerMenu:          a.powerMenu,
 	}
@@ -1410,7 +1433,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, "INVALID_VIDEO_PORT")
 			return
 		}
-		if a.proc != nil || a.hasOutputPlayersLocked() {
+		if a.proc != nil || a.hasOutputPlayersLocked() || a.splitPlan != nil {
 			fail(w, 409, "PLAYER_BUSY")
 			return
 		}
@@ -1464,7 +1487,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if a.rejectSleepingStreamLocked(w, a.lease.Owner) {
 			return
 		}
-		if len(a.leases) > 0 || a.hasOutputPlayersLocked() {
+		if len(a.leases) > 0 || a.hasOutputPlayersLocked() || a.splitPlan != nil {
 			fail(w, 409, "RECEIVER_IN_USE")
 			return
 		}
@@ -1707,6 +1730,9 @@ func main() {
 		a.power.run = xset
 		a.power.initialize()
 		a.manageStandbyOutputs = true
+		if player := a.outputPlayer(); a.supportsOutputSessions() && supportsX11Regions(player) {
+			a.desktopSplitPlayer = player
+		}
 	}
 	a.cast = newCastManager(a)
 	ctx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

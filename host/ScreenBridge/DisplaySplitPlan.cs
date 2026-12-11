@@ -65,7 +65,7 @@ sealed record DisplaySplitPlan(string Connector, string? Edid, int[] ColumnWeigh
                     occupied[row,col]=true;
                 }
             var bounds=Rectangle.FromLTRB(x[slot.Column],y[slot.Row],x[slot.Column+slot.Columns],y[slot.Row+slot.Rows]);
-            var valid=IsSupportedMode(bounds.Width,bounds.Height,mode.Rate);
+            var valid=IsSupportedMode(bounds.Width,bounds.Height,RegionRate(mode.Rate));
             regions.Add(new(slot.Id,bounds.X,bounds.Y,bounds.Width,bounds.Height,slot.Selected,valid));
         }
         if(occupied.Cast<bool>().Any(cell=>!cell))throw new ArgumentException("Split slots must cover the grid.");

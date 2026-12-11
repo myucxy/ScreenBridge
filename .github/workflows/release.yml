@@ -89,6 +89,19 @@ jobs:
           go-version-file: receiver/go.mod
           cache-dependency-path: receiver/go.sum
 
+      - name: Build the region-capable Moonlight player on Debian 13
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/player
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive \
+            -v "$GITHUB_WORKSPACE:/screenbridge:ro" -v "$GITHUB_WORKSPACE/dist/player:/out" \
+            debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+            sh -ec 'apt-get update && apt-get install -y --no-install-recommends ca-certificates git build-essential pkg-config nasm \
+              qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-l10n-tools libsdl2-dev libsdl2-ttf-dev libssl-dev libopus-dev \
+              libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libva-dev libvdpau-dev libdrm-dev libegl-dev libx11-dev libwayland-dev \
+              && sh /screenbridge/scripts/build-debian-moonlight.sh /out/moonlight-output'
+
       - name: Test & build receiver .deb
         working-directory: receiver
         run: |
@@ -103,11 +116,7 @@ jobs:
             go build -buildvcs=false -trimpath -ldflags="-s -w" -o ../dist/receiver/apply-update ./cmd/screenbridge-apply-update
           sudo visudo -cf packaging/screenbridge-updater.sudoers
           DEB_PATH="../dist/receiver/screenbridge-receiver_${DEB_VERSION}_amd64.deb"
-          if [[ -f ../assets/receiver/moonlight-output-final ]]; then
-            python3 build.py "${DEB_PATH}" ../assets/receiver/moonlight-output-final --agent ../dist/receiver/screenbridge-receiver-agent --apply-update ../dist/receiver/apply-update
-          else
-            python3 build.py "${DEB_PATH}" --agent ../dist/receiver/screenbridge-receiver-agent --apply-update ../dist/receiver/apply-update
-          fi
+          python3 build.py "${DEB_PATH}" ../dist/player/moonlight-output --agent ../dist/receiver/screenbridge-receiver-agent --apply-update ../dist/receiver/apply-update --require-region-player
           dpkg-deb --info "${DEB_PATH}"
           # GitHub normalizes tildes in asset names. Hash the name users will download.
           if [[ "${DEB_PATH}" == *'~'* ]]; then

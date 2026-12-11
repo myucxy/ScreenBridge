@@ -81,23 +81,32 @@ def ar_member(name, data):
     return header + data + (b"\n" if len(data) % 2 else b"")
 
 
-def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-agent", apply_update=None):
+def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-agent", apply_update=None,
+          require_region_player=False):
     payload = {target: (agent.read_bytes() if source == "screenbridge-receiver-agent" else text_file(source), mode)
                for target, (source, mode) in FILES.items()}
     if apply_update and Path(apply_update).is_file():
         payload["usr/lib/screenbridge/apply-update"] = (Path(apply_update).read_bytes(), 0o755)
     control = text_file("control")
-    if output_player:
-        payload["usr/lib/screenbridge/moonlight-output"] = (output_player.read_bytes(), 0o755)
-        patch = ROOT.parent / "moonlight-patch" / "0001-x11-pin-stream-window-to-output.patch"
-        payload["usr/share/doc/screenbridge-receiver/moonlight-output.patch"] = (patch.read_bytes(), 0o644)
+    player = output_player.read_bytes() if output_player else None
+    region_player = player is not None and b"screenbridge-x11-region 1\x00" in player
+    if require_region_player and not region_player:
+        raise ValueError("Build the region-capable Debian player with scripts/build-debian-moonlight.sh first.")
+    if player is not None:
+        payload["usr/lib/screenbridge/moonlight-output"] = (player, 0o755)
+        patches = ROOT.parent / "moonlight-patch"
+        payload["usr/share/doc/screenbridge-receiver/moonlight-output.patch"] = (
+            (patches / "0001-x11-pin-stream-window-to-output.patch").read_bytes(), 0o644)
+        if region_player:
+            payload["usr/share/doc/screenbridge-receiver/moonlight-region.patch"] = (
+                (patches / "0002-x11-pin-stream-window-to-region.patch").read_bytes(), 0o644)
         copyright_path = "usr/share/doc/screenbridge-receiver/copyright"
         own_license = payload[copyright_path][0].split(b"\nComment:", 1)[0]
         payload[copyright_path] = (own_license + b"\n\nFiles: usr/lib/screenbridge/moonlight-output\n"
             b"Copyright: Moonlight Game Streaming Project contributors\nLicense: GPL-3+\n"
             b" See /usr/share/common-licenses/GPL-3 for the license text.\n"
             b"Comment: Source https://github.com/moonlight-stream/moonlight-qt/tree/de2467e433821664cdd2224aad8c89a625be1ad9\n"
-            b" Apply the accompanying moonlight-output.patch with the upstream submodules checked out.\n", 0o644)
+            b" Apply moonlight-output.patch and, if present, moonlight-region.patch in that order with the upstream submodules checked out.\n", 0o644)
         render_runtime = (
             b"libavcodec61, libavformat61, libavutil59, libswscale8, libdrm2, libegl1, libopus0, "
             b"libsdl2-2.0-0, libsdl2-ttf-2.0-0, libssl3t64, libvdpau1, libwayland-client0, "
@@ -132,5 +141,6 @@ if __name__ == "__main__":
     parser.add_argument("output_player", type=Path, nargs="?")
     parser.add_argument("--agent", type=Path, default=ROOT / "screenbridge-receiver-agent")
     parser.add_argument("--apply-update", type=Path, default=None)
+    parser.add_argument("--require-region-player", action="store_true")
     options = parser.parse_args()
-    build(options.destination, options.output_player, options.agent, options.apply_update)
+    build(options.destination, options.output_player, options.agent, options.apply_update, options.require_region_player)
