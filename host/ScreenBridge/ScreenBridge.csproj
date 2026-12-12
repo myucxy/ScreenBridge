@@ -11,10 +11,11 @@
     <ApplicationIcon>ScreenBridge.ico</ApplicationIcon>
     <Product>ScreenBridge</Product>
     <Description>ScreenBridge LAN Display</Description>
-    <Version>0.2.16</Version>
+    <Version>0.5.0</Version>
     <CetCompat>false</CetCompat>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../ScreenBridge.Core/ScreenBridge.Core.csproj" />
     <InternalsVisibleTo Include="ScreenBridge.Tests" />
     <EmbeddedResource Include="ScreenBridge.ico" LogicalName="ScreenBridge.Icon" />
   </ItemGroup>

@@ -200,7 +200,7 @@ sealed partial class MainWindow
         _resetLayoutButton.Margin = Padding.Empty;
         _resetLayoutButton.Click += (_, _) => ResetCanvasToDefaultRight();
         _identifyDisplaysButton.Click += (_, _) => IdentifyConnectedDisplays();
-        _applyLayoutButton.Click += async (_, _) => await Act(ApplyLayoutFromCanvas, userAction: true);
+        _applyLayoutButton.Click += async (_, _) => await Act(() => ApplyLayoutFromCanvas(), userAction: true);
 
         footerActions.Controls.AddRange([_resetLayoutButton, _identifyDisplaysButton, _applyLayoutButton]);
         footerCard.Controls.Add(footerActions, 1, 0);
@@ -557,7 +557,7 @@ sealed partial class MainWindow
         return entries;
     }
 
-    async Task ApplyLayoutFromCanvas()
+    async Task ApplyLayoutFromCanvas(CancellationToken cancellation = default)
     {
         var snapshot = CollectUnifiedDisplaySnapshot();
         if (snapshot is null || snapshot.Extended.Count == 0)
@@ -567,7 +567,7 @@ sealed partial class MainWindow
             return;
         }
         var draft = _layoutCanvas.ReadExtendedRects();
-        if (!await ApplyUnifiedTopologyAsync(null, [], CancellationToken.None, explicitDraft: draft))
+        if (!await ApplyUnifiedTopologyAsync(null, [], cancellation, explicitDraft: draft))
             return;
 
         // Read back post-apply positions and save into active profile (creating default profile if needed).

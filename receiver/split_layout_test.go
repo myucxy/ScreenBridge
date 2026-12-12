@@ -47,6 +47,39 @@ func TestSplitLayoutPreviewGeometryAndBudget(t *testing.T) {
 	}
 }
 
+func TestCustomGridGeometryAndPublication(t *testing.T) {
+	agent, plan := sharedFixture(t)
+	if configRead(t, agent, "a").Config.MaxGridAxis != 8 {
+		t.Fatal("missing grid capability")
+	}
+	plan.ColumnWeights = []int{1, 2, 1, 2, 1, 2, 1, 2}
+	plan.RowWeights = []int{1, 1, 1, 1, 1, 1, 1, 1}
+	plan.Slots = nil
+	for i := 0; i < 64; i++ {
+		plan.Slots = append(plan.Slots, splitSlot{i + 1, i % 8, i / 8, 1, 1, false})
+	}
+	preview, err := calculateSplit(plan, Mode{3841, 2161, 60}, 2, 32000)
+	if err != nil || len(preview.Regions) != 64 || preview.Regions[63].X != 3200 || preview.Regions[63].Y != 1890 || preview.Regions[63].Height != 270 {
+		t.Fatalf("incorrect large grid: %+v %v", preview, err)
+	}
+	if _, err := splitEdges(1920, append(slices.Clone(plan.ColumnWeights), 1)); err == nil {
+		t.Fatal("accepted more than 8 columns")
+	}
+	plan.Slots[63].ID = 65
+	if _, err := calculateSplit(plan, Mode{1920, 1080, 60}, 1, 32000); err == nil {
+		t.Fatal("out-of-range slot accepted")
+	}
+	plan.Slots = []splitSlot{{1, 0, 0, 8, 4, true}, {33, 0, 4, 8, 4, true}}
+	status := publishFixture(t, agent, plan)
+	if status.Published[1].Connector != "primary~33" || status.Published[1].Current.Width != 1080 || status.Published[1].Current.Height != 960 {
+		t.Fatalf("unexpected published grid: %+v", status.Published)
+	}
+	rotated, err := calculateSplit(rotatePlan(plan, 90), Mode{1920, 1080, 60}, 1, 32000)
+	if err != nil || rotated.Regions[1].ID != 33 || rotated.Regions[1].Width != 960 || rotated.Regions[1].Height != 1080 {
+		t.Fatal("rotating merged regions changed identity or dimensions")
+	}
+}
+
 func TestSplitLayoutPreviewIsReadOnlyAndVerifiesParent(t *testing.T) {
 	token := strings.Repeat("a", 64)
 	parent := Display{Connector: "DP1", EDIDHash: "edid", Active: true, Current: Mode{1920, 1080, 60}}
@@ -170,6 +203,21 @@ func TestAndroidSplitLeaseWorkersAndTouchIsolation(t *testing.T) {
 	left, right := a.outputs[selected[0].Connector], a.outputs[selected[1].Connector]
 	if left.State != "starting" || right.State != "streaming" {
 		t.Fatal("report from a different worker revealed the wrong region")
+	}
+	previousRequest := primary.request.ID
+	siblingRequest := primary.secondary.request.ID
+	writeReport(primary, previousRequest, "pair_required")
+	a.refreshAndroidPlaybackLocked(time.Now())
+	if left.LastError != "VIDEO_PAIR_REQUIRED" || primary.request.ID != "" || right.State != "streaming" || primary.secondary.request.ID != siblingRequest {
+		t.Fatal("video certificate repair must be isolated to the mismatched region")
+	}
+	if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, left.request, selected[0], ""); err != nil {
+		t.Fatal(err)
+	}
+	left = a.outputs[selected[0].Connector]
+	a.refreshAndroidPlaybackLocked(time.Now())
+	if primary.request.ID == previousRequest || left.State != "starting" || right.State != "streaming" {
+		t.Fatal("the previous mismatch report affected a restarted region")
 	}
 	writeReport(primary, primary.request.ID, "first_frame")
 	a.refreshAndroidPlaybackLocked(time.Now())

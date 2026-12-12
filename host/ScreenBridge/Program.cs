@@ -8,7 +8,7 @@ using static ScreenBridge.UiLanguage;
 
 namespace ScreenBridge;
 
-static class Program
+static partial class Program
 {
     [STAThread]
     static int Main(string[] args)
@@ -39,7 +39,7 @@ static class Program
         }
         if(args.Length==2&&args[0] is DriverSetup.InstallSwitch or DriverSetup.NetworkSwitch)
             return DriverSetup.InstallElevated(args[1],args[0]==DriverSetup.InstallSwitch);
-        if(args.Length>=2&&args[0]==VirtualDisplaySetup.Switch)
+        if(args.Length>=2&&args[0] is VirtualDisplaySetup.Switch or VirtualDisplaySetup.EnableSwitch)
         {
             if(!int.TryParse(args[1],out var count)||args.Length>34)return 87;
             var modes=new List<Mode>();
@@ -48,7 +48,7 @@ static class Program
                 if(!VirtualDisplaySetup.TryParseMode(argument,out var mode))return 87;
                 modes.Add(mode);
             }
-            return VirtualDisplaySetup.Configure(count,modes);
+            return VirtualDisplaySetup.Configure(count,modes,enable:args[0]==VirtualDisplaySetup.EnableSwitch);
         }
         if(args.Length>1&&args[0]==DriverSetup.OutputNetworkSwitch)
         {
@@ -59,7 +59,11 @@ static class Program
             }
             return 0;
         }
+        if (args.Length > 0 && args[0] == "--desktop-session")
+            return RunDesktopSession(args.Skip(1).ToArray());
         ApplicationConfiguration.Initialize();
+        if(args.SequenceEqual(["--restore-physical-primary"]))
+            return RestorePhysicalPrimary();
         using var activate=new EventWaitHandle(false,EventResetMode.AutoReset,@"Local\ScreenBridge-Activate");
         EventWaitHandle? exitUpdateGate=null;
         using(var instance=new Mutex(true,@"Local\ScreenBridge",out var firstInstance))
@@ -85,6 +89,36 @@ static class Program
 
     internal static string DefaultDataFolder() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"ScreenBridge");
+
+    static int RestorePhysicalPrimary()
+    {
+        if(System.Diagnostics.Process.GetCurrentProcess().SessionId==0)return 5;
+        static void Report(string status)
+        {
+            try
+            {
+                Directory.CreateDirectory(DefaultDataFolder());
+                File.WriteAllText(Path.Combine(DefaultDataFolder(),"primary-recovery.log"),$"{DateTimeOffset.Now:O} {status}\n");
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+        }
+        try
+        {
+            var restored=WindowsDisplay.EnsurePhysicalPrimary().GetAwaiter().GetResult();
+            var main=WindowsDisplay.FindPhysicalDisplays(false).FirstOrDefault(p=>p.Primary)??throw WindowsDisplay.PrimaryUnavailable();
+            Report($"restored={restored} physical={main.Bounds.Width}x{main.Bounds.Height} secondary={WindowsDisplay.FindVirtualDisplays(false).Count}");
+            MessageBox.Show(restored
+                ? Text("已恢复实体主屏。请在控制端重新连接所选分区。", "Physical primary display restored. Reconnect the selected region in the controller.")
+                : Text("实体屏已经是主屏。", "The physical display is already primary."), "ScreenBridge", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return 0;
+        }
+        catch(InvalidOperationException error)
+        {
+            Report("unverified");
+            MessageBox.Show(error.Message,"ScreenBridge",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            return 1;
+        }
+    }
 
     internal static void MigrateLegacySettings(string targetFolder)
     {
@@ -201,13 +235,14 @@ sealed partial class MainWindow : Form
     readonly string _languagePath;
     public MainWindow():this(Program.DefaultDataFolder()){}
 
-    internal MainWindow(string settingsFolder,bool signInLaunch=false,EventWaitHandle? activateSignal=null)
+    internal MainWindow(string settingsFolder,bool signInLaunch=false,EventWaitHandle? activateSignal=null,bool desktopSession=false,string? languageOverride=null)
     {
         _settingsFolder=settingsFolder;
         _updates=new UpdateService(settingsFolder);
         _preferences=new ReceiverPreferenceStore(settingsFolder);
         _layoutStore=new DisplayLayoutStore(settingsFolder);
         _launchHidden=signInLaunch;
+        _desktopSession=desktopSession;
         Icon=BrandIcon;
         _capture=new ManagedCapture(settingsFolder);
         _setup=new SetupPayload(settingsFolder);
@@ -216,7 +251,9 @@ sealed partial class MainWindow : Form
         _languagePath=Path.Combine(settingsFolder,"language.txt");
         try { var saved=File.ReadAllText(_languagePath).Trim(); if(saved is "zh-CN" or "en") Current=saved; }
         catch(IOException){}catch(UnauthorizedAccessException){}
+        if(languageOverride is not null)Current=languageOverride;
         BuildDashboard();
+        if(desktopSession)_tray.Visible=false;
         if(_launchHidden){Opacity=0;ShowInTaskbar=false;}
         void Open(){if(IsDisposed)return;Opacity=1;ShowInTaskbar=true;Show();WindowState=FormWindowState.Normal;Activate();}
         if(activateSignal is not null)
@@ -255,7 +292,7 @@ sealed partial class MainWindow : Form
             if(_pairedReceivers.Count>0)await RefreshAllReceiversAsync();
             ScheduleStartupUpdateCheck();
         });
-        _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&(_pairedReceivers.Count>0||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
+        _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&!_desktopActionWaiting&&(_pairedReceivers.Count>0||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
         if(!SystemInformation.HighContrast)
         {
             _actionStatus.ForeColor=ScreenBridgeTheme.Warning;
@@ -311,6 +348,7 @@ sealed partial class MainWindow : Form
     {
         if(_cleanedUp)return;
         _cleanedUp=true;
+        _configurationLifetime.Cancel();
         _connectCancellation?.Cancel();
         _activateRegistration?.Unregister(null);_activateRegistration=null;
         _timer.Stop();_timer.Dispose();
@@ -410,10 +448,10 @@ sealed partial class MainWindow : Form
 
     void ScheduleWakePoll()
     {
-        if(!_wakePollPending||_windowsPower.Locked||_windowsPower.Asleep||_busy||_waitingForAction||
+        if(!_wakePollPending||_windowsPower.Locked||_windowsPower.Asleep||_busy||_waitingForAction||_desktopActionWaiting||
             _cleanedUp||!IsHandleCreated||IsDisposed)return;
         BeginInvoke(new Action(async()=>{
-            if(!_wakePollPending||_windowsPower.Locked||_windowsPower.Asleep||_busy||_waitingForAction||_cleanedUp||IsDisposed)return;
+            if(!_wakePollPending||_windowsPower.Locked||_windowsPower.Asleep||_busy||_waitingForAction||_desktopActionWaiting||_cleanedUp||IsDisposed)return;
             _wakePollPending=false;
             await Act(PollConnected);
         }));
@@ -461,10 +499,12 @@ sealed partial class MainWindow : Form
 
     void SyncStartup()
     {
-        if(!DesktopIntegration.IsProductionFolder(_settingsFolder)||Environment.ProcessPath is not { } executable)return;
+        if(!DesktopIntegration.IsProductionFolder(_settingsFolder))return;
+        var executable = _desktopSession ? DesktopFrontendExecutable : Environment.ProcessPath;
+        if (executable is null) return;
         var alwaysStart=DesktopIntegration.ReadStartupAlways(_settingsFolder);
         var enabled=alwaysStart||_pairedReceivers.Values.Any(client=>_preferences.Read(client).Resume);
-        LaunchAtSignIn.Configure(enabled,executable);
+        LaunchAtSignIn.Configure(enabled,executable,_desktopSession ? DesktopFrontendDll : null);
     }
 
     void UpdateOutputList()
@@ -570,7 +610,7 @@ sealed partial class MainWindow : Form
             }
         }
         finally{_renderingOutputs=false;}
-        _outputList.FitRows();
+        if(!_desktopSession)_outputList.FitRows();
         UpdateDashboard(allRows,prefCache);
     }
 
@@ -586,6 +626,11 @@ sealed partial class MainWindow : Form
         if(virtualCount>0)
         {
             _hostStatus.Text=Text($"{virtualCount} 块独立虚拟屏已就绪。", $"{virtualCount} independent virtual displays are ready.");
+            return;
+        }
+        if(DriverSetup.DriverNotice(WindowsDisplay.DriverStatus()) is {} notice)
+        {
+            _hostStatus.Text=notice;
             return;
         }
         if(SetupPayload.Bundled&&_readiness is { } status)
@@ -872,6 +917,7 @@ sealed partial class MainWindow : Form
             var cached=info is not null;
             info??=await client.Info(cancellation);
             var status=await client.Status(cancellation);
+            if(OlderConfiguration(status,_inventories.GetValueOrDefault(address)))status=_inventories[address];
             if(!status.Paired||!StringComparer.Ordinal.Equals(status.DeviceId,info.DeviceId))throw new BoxRequestException("AUTH_EXPIRED");
             if(info.Platform is "windows" or "android")
             {
@@ -899,6 +945,7 @@ sealed partial class MainWindow : Form
             }
             _receiverInfo[address]=info;
             _inventories[address]=status;
+            if(status.Config is not null)TrackReceiverConfiguration(client,status);
             if(info.DeviceId is {Length:32} deviceId&&_receiverDeviceIds.GetValueOrDefault(address)!=deviceId)
             {
                 _receiverDeviceIds[address]=deviceId;
@@ -959,7 +1006,7 @@ sealed partial class MainWindow : Form
             (_multi.Requested?Text("扩展桌面 · 各屏独立连接", "Extended desktop · independent displays"):
                 box.Display.Connector==""&&box.Displays?.Count(display=>display.Active)>1?Error("MULTI_DISPLAY_NEEDS_MAPPING"):
                 SelectedLayout=="mirror"?UiLanguage.Text("复制 Windows 主屏。","Mirror the Windows primary display."):
-                screen==null?UiLanguage.Text("Windows 尚未检测到活动的虚拟副屏。","Windows has no active virtual secondary display."):UiLanguage.Text($"Windows 副屏：{screen.Name}",$"Windows secondary display: {screen.Name}"))+
+                screen==null?_hostStatus.Text:UiLanguage.Text($"Windows 副屏：{screen.Name}",$"Windows secondary display: {screen.Name}"))+
             (box.LastError is {Length:>0} code ? "\n"+Error(code):""));
     }
 
@@ -985,8 +1032,9 @@ sealed partial class MainWindow : Form
     }
     async Task Poll()
     {
+        ApplyPendingDesktopFocus();
         await PollConnected();
-        if(!_wakePollPending&&!_windowsPower.Locked&&!_windowsPower.Asleep)await PollIdleReceivers();
+        if(!_desktopActionWaiting&&!_wakePollPending&&!_windowsPower.Locked&&!_windowsPower.Asleep)await PollIdleReceivers();
     }
 
     async Task PollConnected()
@@ -1179,7 +1227,11 @@ sealed partial class MainWindow : Form
                 _unverifiedPlans.Remove(address);
                 var preferences=_preferences.Read(client);
                 if(!_resumePending.Contains(address)||!preferences.ResumeRequested){_resumePending.Remove(address);continue;}
-                if(preferences.Eligible(status).Length==0)continue;
+                if(_releasedRegions.TryGetValue(address,out var released) && preferences.Selected is {} selection)
+                    preferences=preferences with {Selected=selection.Where(item=>item.RegionId is null||!released.Contains(item.RegionId)).ToArray()};
+                var eligible=preferences.Eligible(status);
+                if(eligible.Length==0){if(status.UsesPublishedLayout)_resumePending.Remove(address);continue;}
+                if(status.UsesPublishedLayout)preferences=preferences with {Selected=eligible.Select(OutputSelection.From).ToArray(),UseSplit=false,ActiveSplitPlan=null};
                 var capability=_receiverInfo[address];
                 if(status.PlaybackSupported==false||!capability.OutputStreaming){_resumePending.Remove(address);continue;}
                 using var connectDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(18));
@@ -1274,7 +1326,7 @@ sealed partial class MainWindow : Form
         if(initial.Usage=="busy")throw new BoxRequestException("RECEIVER_IN_USE");
         if(initial.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(initial));
         var info=_receiverInfo[client.Address.ToString()];
-        var useShared=SelectedLayout=="extend"&&VideoPort!=0&&info.AlternateStreaming&&info.OutputStreaming&&info.PerOutputSharing;
+        var useShared=SelectedLayout=="extend"&&VideoPort!=0&&info.AlternateStreaming&&info.OutputStreaming&&(info.PerOutputSharing||initial.UsesPublishedLayout);
         await WithReceiverLease(client,info,cancellation,()=>ConnectPrepared(client,initial,info,cancellation,useDraft),shared:useShared);
     }
 
@@ -1287,10 +1339,11 @@ sealed partial class MainWindow : Form
         if(!info.ExclusiveSession){await action();return;}
         var acquired=false;
         var hadLease=client.HasLease;
+        var originalClaims=client.CurrentClaims();
         var success=false;
         try
         {
-            var useShared = shared ?? (SelectedLayout == "extend" && VideoPort != 0 && info.OutputStreaming && info.PerOutputSharing);
+            var useShared = shared ?? (SelectedLayout == "extend" && VideoPort != 0 && info.OutputStreaming && (info.PerOutputSharing || _inventories.GetValueOrDefault(client.Address.ToString())?.UsesPublishedLayout==true));
             await client.AcquireLease(cancellation, shared: useShared);
             acquired=true;
             cancellation.ThrowIfCancellationRequested();
@@ -1300,6 +1353,12 @@ sealed partial class MainWindow : Form
         finally
         {
             var active=_outputControllers.GetValueOrDefault(client.Address.ToString())?.Requested==true||client==_client&&_desiredConnection;
+            if(acquired&&hadLease&&!success&&active)
+            {
+                using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try{await client.ReleaseUnusedRegions(originalClaims,cleanup.Token);}
+                catch(Exception error) when(error is HttpRequestException or OperationCanceledException or IOException or InvalidOperationException){}
+            }
             if(acquired&&(!retain||!hadLease&&!success||!active))await ReleaseReceiverLease(client);
         }
     }
@@ -1410,7 +1469,8 @@ sealed partial class MainWindow : Form
 
     async Task ConnectOutputs(BoxClient client,BoxStatus initial,ReceiverPreferences preferences,bool exact,bool allowElevation,CancellationToken cancellation=default,bool skipTrim=false)
     {
-        var local=preferences.Eligible(initial).Length;
+        var selected=preferences.Eligible(initial);
+        var local=selected.Length;
         if(local==0)throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
         var controller=_outputControllers[client.Address.ToString()];
         var needed=_reservations.Required(initial.DeviceId,local);
@@ -1419,11 +1479,15 @@ sealed partial class MainWindow : Form
         try
         {
             cancellation.ThrowIfCancellationRequested();
+            if(!allowElevation && existing.Count<needed)DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),false);
+            await client.ClaimRegions(initial,selected,cancellation);
             if(SetupPayload.Bundled)await _setup.EnsureCapture();
             cancellation.ThrowIfCancellationRequested();
             await _virtualDisplaySetupLock.WaitAsync(cancellation);
             try
             {
+                if(allowElevation)await WindowsDisplay.EnsurePhysicalPrimary();
+                else if(WindowsDisplay.VirtualPrimary())throw WindowsDisplay.PrimaryUnavailable();
                 if(WindowsDisplay.FindVirtualDisplays().Count<needed)
                 {
                     if(!allowElevation)
@@ -1438,7 +1502,7 @@ sealed partial class MainWindow : Form
                         SetStatus(()=>Text($"正在分配 {needed} 块虚拟屏。", $"Allocating {needed} virtual displays."));
                         if(!WindowsDisplay.HasInstalledDriver())await _setup.Prepare(extend:false,installDriver:true);
                         cancellation.ThrowIfCancellationRequested();
-                        await ConfigureVirtualDisplays(needed,cancellation,preferredPaths);
+                        await ConfigureVirtualDisplays(needed,cancellation,preferredPaths,ExactVirtualModes(selected));
                     }
                 }
                 _reservations.TrackEnabled(existing);
@@ -1452,9 +1516,11 @@ sealed partial class MainWindow : Form
             await client.Presence("online",cancellation);
             if(initial.PowerState=="standby"||initial.HostDisplay=="off")await client.WakeDisplay(cancellation);
             var ready=await client.Status(cancellation);
+            VerifySelectedRegions(initial,ready,preferences);
             var split=preferences.RequestedSplit(initial);
             if(split is not null && preferences.RequestedSplit(ready) is null)throw new BoxRequestException("DISPLAY_CHANGED");
-            exact|=split is not null;
+            var requiresRegionMode=split is not null || preferences.Eligible(ready).Any(item=>item.RegionId!=null);
+            exact|=requiresRegionMode;
             if(exact)
             {
                 await _virtualDisplaySetupLock.WaitAsync(cancellation);
@@ -1462,8 +1528,7 @@ sealed partial class MainWindow : Form
                 try
                 {
                     var current=preferences.Eligible(ready);
-                    var desired=current.Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>()
-                        .Select(profile=>new Mode(profile.Width,profile.Height,profile.Fps)).ToArray();
+                    var desired=ExactVirtualModes(current);
                     var modeSets=WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
                     var missing=desired.Distinct().Where(mode=>!modeSets.Any(modes=>
                         modes.Any(candidate=>Profiles.Supports(candidate,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0))))).ToArray();
@@ -1482,14 +1547,18 @@ sealed partial class MainWindow : Form
                         MultiDisplay.InvalidateTopologyCache();
                         reconfigured=true;
                     }
-                    else if(missing.Length>0&&split is not null)
+                    else if(missing.Length>0&&requiresRegionMode)
                         throw new InvalidOperationException(Text("需要在屏桥中连接一次，为分区添加准确的虚拟屏分辨率。", "Connect once in ScreenBridge to prepare the exact virtual display modes for these regions."));
                 }
                 finally { _virtualDisplaySetupLock.Release(); }
-                if(reconfigured)ready=await client.Status(cancellation);
+                if(reconfigured)
+                {
+                    ready=await client.Status(cancellation);
+                    VerifySelectedRegions(initial,ready,preferences);
+                }
             }
             if(split is not null && preferences.RequestedSplit(ready) is null)throw new BoxRequestException("DISPLAY_CHANGED");
-            if(split is not null)
+            if(requiresRegionMode)
             {
                 var outputs=preferences.Eligible(ready);
                 var exactProfiles=outputs.Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>().ToArray();
@@ -1501,7 +1570,7 @@ sealed partial class MainWindow : Form
                     candidates.SelectMany(matches=>matches).Distinct().Count()<outputs.Length)
                     throw new InvalidOperationException(Text("Windows 虚拟屏尚未提供所选分区的准确分辨率和刷新率。", "The Windows virtual displays do not yet offer the exact size and refresh rate of the selected regions."));
             }
-            if(ready.SplitPlayback&&(split is not null||ready.SplitDisplays is {Length:>0}))
+            if(!ready.UsesPublishedLayout&&ready.SplitPlayback&&(split is not null||ready.SplitDisplays is {Length:>0}))
             {
                 ready=await client.ApplySplit(ready.DisplayGeneration,split,cancellation);
                 if(!preferences.MatchesAppliedSplit(ready))throw new BoxRequestException("DISPLAY_CHANGED");
@@ -1513,6 +1582,12 @@ sealed partial class MainWindow : Form
         finally { _reservations.TrackEnabled(existing); if(!skipTrim)_reservations.Trim(); }
     }
 
+    static void VerifySelectedRegions(BoxStatus initial,BoxStatus ready,ReceiverPreferences preferences)
+    {
+        if(initial.UsesPublishedLayout && !preferences.Eligible(initial).Select(item=>item.RegionId)
+            .SequenceEqual(preferences.Eligible(ready).Select(item=>item.RegionId)))throw new BoxRequestException("DISPLAY_CHANGED");
+    }
+
     void VerifyLayout(string layout,int port)
     {
         if(port!=0){_capture.VerifyDisplay(layout);return;}
@@ -1521,9 +1596,22 @@ sealed partial class MainWindow : Form
     }
     Task ConfigureVirtualDisplays(int needed)=>ConfigureVirtualDisplays(needed,CancellationToken.None,PreferredMonitorPathsFor(_box?.DeviceId));
 
-    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation,IReadOnlyList<string>? preferredMonitorPaths=null)
+    internal static Mode[] ExactVirtualModes(IEnumerable<DisplayInfo> displays) => displays
+        .Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>()
+        .Select(profile=>new Mode(profile.Width,profile.Height,profile.Fps)).Distinct().ToArray();
+
+    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation,IReadOnlyList<string>? preferredMonitorPaths=null, Mode[]? connectionModes=null)
     {
+        cancellation.ThrowIfCancellationRequested();
+        if(DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),interactive:connectionModes is not null))
+        {
+            SetStatus(()=>Text("正在启用虚拟显示适配器并准备所选分辨率…", "Enabling the virtual display adapter and preparing the selected modes…"));
+            await DriverSetup.RequestVirtualDisplays(needed,connectionModes,enable:true);
+            cancellation.ThrowIfCancellationRequested();
+            UpdateHostStatus();
+        }
         if(WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths)){MultiDisplay.InvalidateTopologyCache();return;}
+        await WindowsDisplay.EnsurePhysicalPrimary();
         for(var attempt=0;attempt<5;attempt++)
         {
             await Task.Delay(500,cancellation);
@@ -1615,9 +1703,10 @@ sealed partial class MainWindow : Form
                     (!string.IsNullOrWhiteSpace(output.MonitorPath)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,output.MonitorPath))||
                     StringComparer.OrdinalIgnoreCase.Equals(v.Name,output.DeviceName));
                 if(liveTarget is null||!usedDeviceNames.Add(liveTarget.Name))continue;
-                var displayInfo=inv?.Displays?.FirstOrDefault(d=>d.Connector==output.Connector);
+                var displayInfo=inv?.SelectableDisplays.FirstOrDefault(d=>d.Connector==output.Connector)??inv?.SplitDisplays?.FirstOrDefault(d=>d.Connector==output.Connector);
                 var displayNumber=displayInfo?.Number??0;
                 var label=displayNumber>0?$"{address} · {output.Connector} (#{displayNumber})":$"{address} · {output.Connector}";
+                if(displayInfo!=null)label=$"{(inv?.Config?.Name is {Length:>0} name?name:address)} · {DisplayLabelFor(displayInfo,inv)}";
                 var sublabel=$"{output.Profile.Width} × {output.Profile.Height} @ {output.Profile.Fps} Hz";
                 extended.Add(new UnifiedExtendedDisplay(
                     TileId:$"{address}|{output.Connector}",
@@ -1643,9 +1732,10 @@ sealed partial class MainWindow : Form
                     (!string.IsNullOrWhiteSpace(item.Target.MonitorId)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,item.Target.MonitorId))||
                     StringComparer.OrdinalIgnoreCase.Equals(v.Name,item.Target.Name))??item.Target;
                 if(!usedDeviceNames.Add(liveTarget.Name))continue;
-                var displayInfo=inv?.Displays?.FirstOrDefault(d=>d.Connector==item.Connector);
+                var displayInfo=inv?.SelectableDisplays.FirstOrDefault(d=>d.Connector==item.Connector)??inv?.SplitDisplays?.FirstOrDefault(d=>d.Connector==item.Connector);
                 var displayNumber=displayInfo?.Number??0;
                 var label=displayNumber>0?$"{triggerAddress} · {item.Connector} (#{displayNumber})":$"{triggerAddress} · {item.Connector}";
+                if(displayInfo!=null)label=$"{(inv?.Config?.Name is {Length:>0} name?name:triggerAddress)} · {DisplayLabelFor(displayInfo,inv)}";
                 var sublabel=$"{item.Profile.Width} × {item.Profile.Height} @ {item.Profile.Fps} Hz";
                 extended.Add(new UnifiedExtendedDisplay(
                     TileId:$"{triggerAddress}|{item.Connector}",
@@ -1690,6 +1780,22 @@ sealed partial class MainWindow : Form
         }
 
         return new UnifiedDisplaySnapshot(contextKey,physicals,primary,extended);
+    }
+
+    HashSet<string>? _batchVirtualPaths;
+
+    internal static void IncludePendingVirtualDisplays(List<WindowsDisplay.DisplayPlacement> placements,
+        IEnumerable<WindowsDisplay.Target> live,IReadOnlySet<string> batchPaths,IEnumerable<DisplayRect> occupied)
+    {
+        var placed=placements.Select(item=>item.DeviceName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var edge=occupied.MaxBy(rect=>rect.Right);
+        foreach(var target in live)
+        {
+            if(target.MonitorId is not {} path || !batchPaths.Contains(path) || !placed.Add(target.Name))continue;
+            // Keep unassigned paths contiguous and out of the way of the saved layout.
+            placements.Add(new(target.Name,edge.Right,edge.Y));
+            edge=new DisplayRect(edge.Right,edge.Y,target.Bounds.Width,target.Bounds.Height);
+        }
     }
 
     async Task<bool> ApplyUnifiedTopologyAsync(
@@ -1782,14 +1888,20 @@ sealed partial class MainWindow : Form
                 placements.Add(new WindowsDisplay.DisplayPlacement(item.Target.Name,rect.X,rect.Y,item.DesiredProfile));
             }
 
-            if(!WindowsDisplay.ApplyModesAndPositions(placements,out var error))
+            if(_batchVirtualPaths is { Count:>0 } batchPaths)
+                IncludePendingVirtualDisplays(placements,WindowsDisplay.FindVirtualDisplays(),batchPaths,
+                    fixedAnchors.Concat(byId.Values));
+            if(!WindowsDisplay.ApplyModesAndPositions(placements,out var error,_batchVirtualPaths,snapshot.Primary))
             {
                 if(pendingForTrigger.Count>0||explicitDraft is not null||overrideProfileId is not null)
                     throw new InvalidOperationException(error??Text("无法应用显示器布局或模式。","Could not apply display layout or mode."));
                 return false;
             }
 
-            var refreshedVirtuals=WindowsDisplay.FindVirtualDisplays();
+            // A mode commit reloads Windows' saved topology. Recheck even if the driver
+            // startup guard already restored the internal panel a moment ago.
+            await WindowsDisplay.VerifyPhysicalAnchor(snapshot.Primary.MonitorId);
+            var refreshedVirtuals=WindowsDisplay.FindVirtualDisplays(false);
             foreach(var ctrl in _outputControllers.Values)
                 ctrl.RefreshRunningTargetBounds(refreshedVirtuals);
             _screen=WindowsDisplay.Find();

@@ -20,9 +20,24 @@ static class DriverSetup
     public static async Task RequestInstall(string capture, bool installDriver)
         => await Request(installDriver?InstallSwitch:NetworkSwitch, capture);
 
-    internal static async Task RequestVirtualDisplays(int count, IEnumerable<Mode>? modes=null)
-        => await Request(VirtualDisplaySetup.Switch,[count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+    internal static async Task RequestVirtualDisplays(int count, IEnumerable<Mode>? modes=null, bool enable=false)
+        => await Request(enable?VirtualDisplaySetup.EnableSwitch:VirtualDisplaySetup.Switch,[count.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ..(modes??[]).Select(mode=>FormattableString.Invariant($"{mode.Width}x{mode.Height}@{mode.Rate:0}"))]);
+
+    internal static string? DriverNotice(WindowsDisplay.DriverState state) => state switch
+    {
+        WindowsDisplay.DriverState.Disabled => Text("虚拟显示适配器已禁用。点击「连接」后会请求 Windows 授权并自动启用。", "Virtual display adapter disabled. Select Connect to authorize and enable it."),
+        WindowsDisplay.DriverState.Fault => Text("虚拟显示适配器未正常启动。请在设备管理器中检查设备状态。", "The virtual display adapter did not start. Check its status in Device Manager."),
+        WindowsDisplay.DriverState.Ambiguous => Text("检测到多个虚拟显示驱动实例，无法确定要启用的设备。", "Multiple virtual display driver instances were found. The adapter cannot be identified safely."),
+        _ => null
+    };
+
+    internal static bool NeedsEnable(WindowsDisplay.DriverState state,bool interactive)
+    {
+        if(state==WindowsDisplay.DriverState.Disabled && interactive)return true;
+        if(DriverNotice(state) is {} notice)throw new InvalidOperationException(notice);
+        return false;
+    }
 
     internal static async Task RequestOutputNetwork(string[] captures)
         => await Request(OutputNetworkSwitch, captures);
@@ -30,6 +45,8 @@ static class DriverSetup
     static async Task Request(string command, params string[] values)
     {
         if(!SetupPayload.Bundled)throw new InvalidOperationException(Text("请使用 Windows 一体安装包。", "Use the all-in-one Windows setup package."));
+        var changingDisplays=command is InstallSwitch or VirtualDisplaySetup.Switch or VirtualDisplaySetup.EnableSwitch;
+        var prior=changingDisplays ? WindowsDisplay.FindPhysicalDisplays(false).FirstOrDefault(p=>p.Primary)?.MonitorId : null;
         var executable=Environment.ProcessPath??throw new InvalidOperationException();
         var start=new ProcessStartInfo(executable){UseShellExecute=true,Verb="runas",WindowStyle=ProcessWindowStyle.Normal};
         start.ArgumentList.Add(command);
@@ -38,6 +55,16 @@ static class DriverSetup
         {
             using var child=Process.Start(start)??throw new InvalidOperationException();
             await child.WaitForExitAsync();
+            if(child.ExitCode==VirtualDisplaySetup.RestoreFailed)throw new InvalidOperationException(Text("无法恢复虚拟适配器的停用状态。请检查 Windows 设备管理器。", "Could not return the virtual adapter to its disabled state. Check Windows Device Manager."));
+            if(child.ExitCode==VirtualDisplaySetup.ActivationFailed)throw new InvalidOperationException(Text("未能安全启用虚拟副屏，已保持适配器停用。请检查实体主屏与显卡驱动。", "Could not safely activate a virtual secondary display. The adapter remains disabled. Check the physical primary and graphics driver."));
+            if(child.ExitCode==VirtualDisplaySetup.DeviceChanged)throw new InvalidOperationException(Text("虚拟显示适配器状态已变化。请刷新后重试。", "The virtual adapter state changed. Refresh and retry."));
+            // A driver restart can change the primary even if the subsequent firewall step failed.
+            if(changingDisplays)
+            {
+                MultiDisplay.InvalidateTopologyCache();
+                if(prior is not null && System.Diagnostics.Process.GetCurrentProcess().SessionId!=0)
+                    await WindowsDisplay.EnsurePhysicalPrimary(prior,afterDriverChange:true);
+            }
             if(child.ExitCode==3010)throw new InvalidOperationException(Text("驱动已安装。请重启 Windows 后再连接。", "The driver is installed. Restart Windows, then connect again."));
             if(child.ExitCode==1260)throw new InvalidOperationException(Text("Windows 防火墙策略阻止添加局域网规则。请在高级设置检查网络。", "Windows Firewall policy blocked the local network rules. Check the network under Advanced."));
             if(child.ExitCode==5)throw new InvalidOperationException(Text("需要管理员权限才能完成此操作。", "Administrator permission is required for this operation."));

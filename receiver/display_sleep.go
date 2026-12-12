@@ -39,7 +39,6 @@ func (a *Agent) rejectSleepingStreamLocked(w http.ResponseWriter, owner string) 
 
 func (a *Agent) handleHostPowerLocked(w http.ResponseWriter, r *http.Request, state string) {
 	owner, _ := a.authenticateLocked(r)
-	shared := a.isSharedRequest(r)
 	now := time.Now()
 	lease := a.leaseForOwnerLocked(owner)
 	mode := r.Header.Get(powerModeHeader)
@@ -66,7 +65,7 @@ func (a *Agent) handleHostPowerLocked(w http.ResponseWriter, r *http.Request, st
 		return
 	}
 	if lease != nil && lease.PowerSequence != 0 && sequence <= lease.PowerSequence {
-		reply(w, 200, a.statusForRequestLocked(owner, shared))
+		reply(w, 200, a.clientSnapshotLocked(owner, r))
 		return
 	}
 	canDPMS := a.power.run != nil && a.power.state != "unsupported"
@@ -126,7 +125,7 @@ func (a *Agent) handleHostPowerLocked(w http.ResponseWriter, r *http.Request, st
 	}
 	a.updatePowerLocked()
 	a.publishLocked()
-	reply(w, 200, a.statusForRequestLocked(owner, shared))
+	reply(w, 200, a.clientSnapshotLocked(owner, r))
 }
 
 // sleepingOutput tracks a single display that was put to sleep independently

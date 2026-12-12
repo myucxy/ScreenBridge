@@ -6,6 +6,9 @@ sealed class DisplayReservations
     readonly List<Assignment> _assigned = [];
     readonly HashSet<string> _owned = new(StringComparer.OrdinalIgnoreCase);
 
+    internal DisplayLayoutPlan.Binding[] Snapshot(string receiver) => _assigned
+        .Where(item => item.Receiver == receiver).Select(item => item.Binding).ToArray();
+
     internal int Required(string receiver, int localDemand) =>
         localDemand + _assigned.Count(assignment => assignment.Receiver != receiver);
 
@@ -57,10 +60,10 @@ sealed class DisplayReservations
         Trim();
     }
 
-    internal void Retain(string receiver,IReadOnlySet<string> connectors)
+    internal void Retain(string receiver,IReadOnlySet<string> connectors,bool deferTrim=false)
     {
         _assigned.RemoveAll(assignment=>assignment.Receiver==receiver&&!connectors.Contains(assignment.Binding.Connector));
-        Trim();
+        if(!deferTrim)Trim();
     }
 
     internal void TrackEnabled(IReadOnlySet<string?> previous)

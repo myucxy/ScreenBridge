@@ -1,13 +1,14 @@
-; ScreenBridge Windows Setup Script (Inno Setup 6)
+﻿; ScreenBridge Windows Setup Script (Inno Setup 6)
 ; Per-user installer aligned with ScreenBridge's user-scoped DPAPI credentials, Run registry key, and in-app shortcuts.
-; Compiles via:
-;   ISCC.exe /DAppVersion=0.2.16 /DSourceExe=path\to\ScreenBridge.exe /DOutputDir=path\to\out ScreenBridge.iss
-
+; The root apphost keeps the 0.4.x updater and shortcut path, but loads ScreenBridge.Desktop.dll.
 #ifndef AppVersion
-  #define AppVersion "0.2.16"
+  #error AppVersion is required
 #endif
-#ifndef SourceExe
-  #error SourceExe must be defined (path to published ScreenBridge.exe)
+#ifndef AppDir
+  #error AppDir must point to a self-contained desktop publish directory
+#endif
+#if !FileExists(AppDir + "\ScreenBridge.Desktop.exe") || !FileExists(AppDir + "\ScreenBridge.Desktop.dll") || !FileExists(AppDir + "\WindowsHost\ScreenBridge.exe")
+  #error Incomplete ScreenBridge desktop publish directory
 #endif
 #ifndef OutputDir
   #define OutputDir "..\..\work\installer"
@@ -42,7 +43,7 @@ Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-CloseApplicationsFilter=ScreenBridge.exe
+CloseApplicationsFilter=ScreenBridge.exe,ScreenBridge.Desktop.exe,ScreenBridge.Desktop.dll
 RestartApplications=no
 
 [Languages]
@@ -73,23 +74,16 @@ chinesesimplified.RemoveUserData=是否同时删除本机保存的接收端配�
 Name: "desktopicon"; Description: "{cm:TaskDesktop}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "startmenuicon"; Description: "{cm:TaskStartMenu}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "{cm:TaskAutoStart}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-#ifdef SetupAssetsDir
 Name: "prepareenv"; Description: "{cm:TaskPrepareEnv}"; GroupDescription: "{cm:AdditionalIcons}"
-#endif
 
 [Files]
-Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "ScreenBridge.exe"; Flags: ignoreversion
-#ifdef SetupAssetsDir
-#if !FileExists(SetupAssetsDir + "\capture.zip")
-  #error SetupAssetsDir is missing capture.zip
-#endif
-#if !FileExists(SetupAssetsDir + "\driver.zip")
-  #error SetupAssetsDir is missing driver.zip
-#endif
-Source: "{#SetupAssetsDir}\capture.zip"; DestDir: "{app}\deps"; Flags: ignoreversion
-Source: "{#SetupAssetsDir}\driver.zip"; DestDir: "{app}\deps"; Flags: ignoreversion
-Source: "{#SetupAssetsDir}\VDD-LICENSE.txt"; DestDir: "{app}\deps"; Flags: ignoreversion skipifsourcedoesntexist
-#endif
+Source: "{#AppDir}\ScreenBridge.Desktop.exe"; DestDir: "{app}"; DestName: "ScreenBridge.exe"; Flags: ignoreversion
+Source: "{#AppDir}\*"; Excludes: "ScreenBridge.Desktop.exe,*.pdb"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\..\assets\windows-setup\VDD-LICENSE.txt"; DestDir: "{app}\deps"; Flags: ignoreversion
+
+[InstallDelete]
+Type: files; Name: "{app}\deps\capture.zip"
+Type: files; Name: "{app}\deps\driver.zip"
 
 [Icons]
 Name: "{userdesktop}\屏桥 ScreenBridge"; Filename: "{app}\ScreenBridge.exe"; WorkingDir: "{app}"; Comment: "ScreenBridge LAN Display · 屏桥局域网扩展屏"; Tasks: desktopicon
@@ -109,9 +103,7 @@ Root: HKCU; Subkey: "Software\ScreenBridge"; ValueType: string; ValueName: "Inst
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "ScreenBridge"; ValueData: """{app}\ScreenBridge.exe"" --sign-in"; Tasks: autostart
 
 [Run]
-#ifdef SetupAssetsDir
-Filename: "{app}\ScreenBridge.exe"; Parameters: "--setup-environment"; StatusMsg: "{cm:StatusPrepareEnv}"; Flags: waituntilterminated skipifsilent; Tasks: prepareenv
-#endif
+Filename: "{app}\WindowsHost\ScreenBridge.exe"; Parameters: "--setup-environment"; StatusMsg: "{cm:StatusPrepareEnv}"; Flags: waituntilterminated skipifsilent; Tasks: prepareenv
 Filename: "{app}\ScreenBridge.exe"; Description: "{cm:LaunchAfter}"; Flags: nowait postinstall skipifsilent
 Filename: "{app}\ScreenBridge.exe"; Flags: nowait skipifnotsilent; Check: HasRelaunchParam
 
@@ -238,19 +230,6 @@ begin
   SaveStringToFile(JsonPath, Content, False);
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-var
-  ResultCode: Integer;
-begin
-  Result := '';
-  // Gently close any running tray instance of ScreenBridge first, then force-close if minimized/hidden
-  // so its Job-Object-bound sunshine.exe processes also exit cleanly before overwriting files.
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM ScreenBridge.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(500);
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM ScreenBridge.exe /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-  Sleep(300);
-end;
-
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   RunVal: String;
@@ -280,7 +259,7 @@ begin
   if (CurUninstallStep = usUninstall) and (not UninstallSilent) and
      RegKeyExists(HKLM, 'SYSTEM\CurrentControlSet\Services\ScreenBridgeCapture') then
   begin
-    InstalledExe := ExpandConstant('{app}\ScreenBridge.exe');
+    InstalledExe := ExpandConstant('{app}\WindowsHost\ScreenBridge.exe');
     if FileExists(InstalledExe) then
       ShellExec('runas', InstalledExe, '--uninstall-capture-service', '', SW_HIDE, ewWaitUntilTerminated, ErrorCode);
   end;

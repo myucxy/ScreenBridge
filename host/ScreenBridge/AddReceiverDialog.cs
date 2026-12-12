@@ -8,10 +8,8 @@ namespace ScreenBridge;
 sealed class AddReceiverDialog : Form
 {
     enum Page { Manual, Results, Code }
-    enum Operation { Open, Pair }
     readonly Func<IPAddress,string,ReceiverDiscovery.Candidate?,CancellationToken,Task<string>> pair;
     readonly Func<ReceiverDiscovery.Candidate,bool> isSaved;
-    readonly Func<ReceiverDiscovery.Candidate,CancellationToken,Task<string>> open;
     readonly Func<CancellationToken,IProgress<ReceiverDiscovery.Candidate>,Task<ReceiverDiscovery.Candidate[]>> discover;
     readonly RoundedCard manual=new() { Name="ManualReceiverPage" };
     readonly RoundedCard results=new() { Name="ReceiverScanPage" };
@@ -43,12 +41,10 @@ sealed class AddReceiverDialog : Form
     internal AddReceiverDialog(string? initialAddress,Font font,Icon icon,
         Func<IPAddress,string,ReceiverDiscovery.Candidate?,CancellationToken,Task<string>> pair,
         Func<ReceiverDiscovery.Candidate,bool> isSaved,
-        Func<ReceiverDiscovery.Candidate,CancellationToken,Task<string>> open,
         Func<CancellationToken,IProgress<ReceiverDiscovery.Candidate>,Task<ReceiverDiscovery.Candidate[]>>? discover=null)
     {
         this.pair=pair;
         this.isSaved=isSaved;
-        this.open=open;
         this.discover=discover??((token,progress)=>ReceiverDiscovery.Find(token,progress));
         Name="PairReceiver";
         Text=initialAddress is null?T("添加接收端","Add receiver"):T("重新配对接收端","Re-pair receiver");
@@ -91,7 +87,7 @@ sealed class AddReceiverDialog : Form
             ShowPage(codeOrigin);
             if(codeOrigin==Page.Manual)ip.Focus();else if(previousMatch?.Focus()!=true)rescan.Focus();
         };
-        complete.Click+=async (_,_)=>await Submit(Operation.Pair);
+        complete.Click+=async (_,_)=>await Submit();
         ip.TextChanged+=(_,_)=>UpdateActions();
         pin.CodeChanged+=(_,_)=>UpdateActions();
         ip.Text=initialAddress??"";
@@ -233,7 +229,7 @@ sealed class AddReceiverDialog : Form
             var key=(candidate.DeviceId,candidate.Fingerprint);
             if(!entries.TryGetValue(key,out var row))
             {
-                row=new ReceiverRow(candidate,isSaved,ActivateRow,LogicalToDeviceUnits(155));
+                row=new ReceiverRow(candidate,isSaved(candidate),ActivateRow,LogicalToDeviceUnits(155));
                 entries.Add(key,row);
                 ScreenBridgeTheme.Apply(row,complete);
                 rows.Controls.Add(row,0,rows.RowCount++);
@@ -283,39 +279,27 @@ sealed class AddReceiverDialog : Form
         previousMatch=null;
     }
 
-    async void ActivateRow(ReceiverDiscovery.Candidate candidate,Control action)
+    void ActivateRow(ReceiverDiscovery.Candidate candidate,Control action)
     {
-        if(Submitting)return;
+        if(Submitting||!candidate.CanPair||isSaved(candidate))return;
         previousMatch=action;
-        if(isSaved(candidate))
-        {
-            StopScan();
-            selected=candidate;
-            target=candidate.Address;
-            await Submit(Operation.Open);
-        }
-        else if(candidate.CanPair)ShowCode(candidate.Address,candidate,Page.Results);
+        ShowCode(candidate.Address,candidate,Page.Results);
     }
 
-    async Task Submit(Operation operation)
+    async Task Submit()
     {
-        if(Submitting||target is not { } address||operation==Operation.Pair&&pin.Code.Length!=6)return;
+        if(Submitting||target is not { } address||pin.Code.Length!=6)return;
         using var stop=new CancellationTokenSource();
         operationRun=stop;
-        var status=operation==Operation.Open?scanStatus:codeStatus;
-        SetMessage(status,operation==Operation.Open?T("正在核对接收端…","Verifying the receiver…"):T("正在配对…","Pairing…"));
+        var status=codeStatus;
+        SetMessage(status,T("正在配对…","Pairing…"));
         UpdateActions();
         try
         {
             using var deadline=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
             deadline.CancelAfter(TimeSpan.FromSeconds(21));
-            RegisteredAddress=operation==Operation.Open?await open(selected!,deadline.Token):await pair(address,pin.Code,selected,deadline.Token);
+            RegisteredAddress=await pair(address,pin.Code,selected,deadline.Token);
             DialogResult=DialogResult.OK;
-        }
-        catch(BoxRequestException error) when(operation==Operation.Open&&error.Code=="AUTH_EXPIRED"&&selected?.CanPair==true)
-        {
-            ShowCode(address,selected,Page.Results);
-            SetMessage(codeStatus,UiLanguage.Error(error.Code),true);
         }
         catch(BoxRequestException error) when(error.Code=="PAIR_TARGET_CHANGED"&&selected is { } changed)
         {
@@ -329,7 +313,7 @@ sealed class AddReceiverDialog : Form
         catch(BoxRequestException error)
         {
             if(error.Code is "PAIR_CODE_INVALID" or "PAIR_CODE_EXPIRED" or "PAIR_RATE_LIMITED")pin.Clear();
-            if(operation==Operation.Pair)pin.Error=true;
+            pin.Error=true;
             SetMessage(status,UiLanguage.Error(error.Code),true);
         }
         catch(HttpRequestException)
@@ -422,14 +406,12 @@ sealed class AddReceiverDialog : Form
     sealed class ReceiverRow : TableLayoutPanel
     {
         readonly List<ReceiverDiscovery.Candidate> endpoints=[];
-        readonly Func<ReceiverDiscovery.Candidate,bool> isSaved;
         readonly Label address=Label("DiscoveredReceiverAddress");
         readonly DarkComboBox addresses=new() { Name="DiscoveredReceiverAddresses",DropDownStyle=ComboBoxStyle.DropDownList,Visible=false };
-        readonly RoundedButton match=Button("MatchDiscoveredReceiver",T("匹配","Match"));
+        readonly RoundedButton? match;
 
-        internal ReceiverRow(ReceiverDiscovery.Candidate first,Func<ReceiverDiscovery.Candidate,bool> isSaved,Action<ReceiverDiscovery.Candidate,Control> activate,int addressWidth)
+        internal ReceiverRow(ReceiverDiscovery.Candidate first,bool saved,Action<ReceiverDiscovery.Candidate,Control> activate,int addressWidth)
         {
-            this.isSaved=isSaved;
             AutoSize=true;
             Dock=DockStyle.Top;
             ColumnCount=2;
@@ -447,10 +429,19 @@ sealed class AddReceiverDialog : Form
             addresses.Width=addressWidth;
             details.Controls.Add(addresses,0,2);
             addresses.AccessibleName=T("接收端地址","Receiver address");
+            Controls.Add(details,0,0);
+            if(saved)
+            {
+                var status=Label("PairedDiscoveredReceiver",T("已匹配","Paired"));
+                status.Anchor=AnchorStyles.Right;
+                status.Margin=new Padding(8,0,0,4);
+                Controls.Add(status,1,0);
+                return;
+            }
+            match=Button("MatchDiscoveredReceiver",T("匹配","Match"));
             addresses.SelectedIndexChanged+=(_,_)=>UpdateButton();
             match.Anchor=AnchorStyles.Right;
             match.Click+=(_,_)=>{if(Current is { } candidate)activate(candidate,match);};
-            Controls.Add(details,0,0);
             Controls.Add(match,1,0);
         }
 
@@ -473,10 +464,9 @@ sealed class AddReceiverDialog : Form
 
         void UpdateButton()
         {
-            if(Current is not { } candidate)return;
-            bool saved=isSaved(candidate);
-            match.Enabled=saved||candidate.CanPair;
-            match.Text=saved?T("打开","Open"):candidate.CanPair?T("匹配","Match"):T("需升级","Update required");
+            if(match is null||Current is not { } candidate)return;
+            match.Enabled=candidate.CanPair;
+            match.Text=candidate.CanPair?T("匹配","Match"):T("需升级","Update required");
             match.AccessibleName=$"{match.Text} · {candidate.Address}";
         }
     }

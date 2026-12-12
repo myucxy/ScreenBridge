@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// Validated aggregate decode ceiling for legacy X11 and software decoding.
+const legacyDecodePixelLimit int64 = 124416000
+
 // HardwareProfile describes the auto-probed video decode capabilities of a Debian/Linux receiver.
 type HardwareProfile struct {
 	Vendor          string   `json:"vendor"`

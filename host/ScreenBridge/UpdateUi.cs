@@ -114,7 +114,7 @@ sealed partial class MainWindow
         _checkUpdatesBtn = MakeBtn("CheckUpdatesButton", "检查更新", "Check for updates", () => CheckForUpdatesAsync(forceNetwork: true, silent: false));
         _downloadClientUpdateBtn = MakeBtn("DownloadClientUpdateButton", "下载更新", "Download update", DownloadClientUpdateAsync);
         _downloadClientUpdateBtn.Selected = true;
-        _restartClientUpdateBtn = MakeBtn("RestartClientUpdateButton", "立即重启并更新", "Restart and update", RestartToApplyClientUpdateAsync);
+        _restartClientUpdateBtn = MakeBtn("RestartClientUpdateButton", "立即重启并更新", "Restart and update", () => RestartToApplyClientUpdateAsync());
         _restartClientUpdateBtn.Selected = true;
         _applyOnExitClientBtn = MakeBtn("ApplyOnExitClientButton", "退出时自动更新", "Update on exit", ToggleApplyClientUpdateOnExitAsync);
         _releaseNotesBtn = MakeBtn("ReleaseNotesButton", "更新说明", "Release notes", ShowReleaseNotesAsync);
@@ -235,9 +235,9 @@ sealed partial class MainWindow
                 DesktopIntegration.RemoveShortcut(DesktopIntegration.DesktopShortcutPath());
                 _settingsStatus.Text = Text("已移除桌面快捷方式。", "Removed desktop shortcut.");
             }
-            else if (Environment.ProcessPath is { } exe)
+            else if ((_desktopSession ? DesktopFrontendExecutable : Environment.ProcessPath) is { } exe)
             {
-                DesktopIntegration.CreateShortcut(DesktopIntegration.DesktopShortcutPath(), exe, "ScreenBridge · 屏桥局域网扩展屏");
+                DesktopIntegration.CreateShortcut(DesktopIntegration.DesktopShortcutPath(), exe, "ScreenBridge · 屏桥局域网扩展屏", _desktopSession ? DesktopFrontendDll : null);
                 _settingsStatus.Text = Text("已创建桌面快捷方式。", "Created desktop shortcut.");
             }
         }
@@ -257,9 +257,9 @@ sealed partial class MainWindow
                 DesktopIntegration.RemoveAllStartMenuShortcuts();
                 _settingsStatus.Text = Text("已移除开始菜单快捷方式。", "Removed Start Menu shortcut.");
             }
-            else if (Environment.ProcessPath is { } exe)
+            else if ((_desktopSession ? DesktopFrontendExecutable : Environment.ProcessPath) is { } exe)
             {
-                DesktopIntegration.CreateShortcut(DesktopIntegration.StartMenuShortcutPath(), exe, "ScreenBridge · 屏桥局域网扩展屏");
+                DesktopIntegration.CreateShortcut(DesktopIntegration.StartMenuShortcutPath(), exe, "ScreenBridge · 屏桥局域网扩展屏", _desktopSession ? DesktopFrontendDll : null);
                 _settingsStatus.Text = Text("已创建开始菜单快捷方式。", "Created Start Menu shortcut.");
             }
         }
@@ -933,7 +933,7 @@ sealed partial class MainWindow
         return Task.CompletedTask;
     }
 
-    async Task RestartToApplyClientUpdateAsync()
+    async Task RestartToApplyClientUpdateAsync(bool confirmed = false)
     {
         if (_pendingClientUpdate is not { } pending) return;
         var activeAddress = _pairedReceivers.Keys.FirstOrDefault(addr =>
@@ -948,7 +948,7 @@ sealed partial class MainWindow
             msg += Text("\n\n提示：当前安装的是离线一体包，GitHub 公开版不含离线驱动载荷（本机已解压的采集组件会保留）。",
                         "\n\nNote: This installation is an offline all-in-one bundle; the public GitHub package omits offline driver assets (existing capture files stay intact).");
         }
-        if (MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this, msg, Text("立即重启并更新", "Restart and update"),
+        if (!confirmed && MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this, msg, Text("立即重启并更新", "Restart and update"),
                 MessageBoxButtons.OKCancel, MessageBoxIcon.Question) != DialogResult.OK)
             return;
 
@@ -959,6 +959,7 @@ sealed partial class MainWindow
             await Pause();
         }
         _exitUpdateGate = SelfUpdateManager.LaunchStagedUpdater(pending, relaunch: true);
+        if (_desktopSession) return;
         _allowExit = true;
         if (_settingsWindow.Visible) _settingsWindow.Close();
         _tray.Visible = false;
@@ -1026,13 +1027,13 @@ sealed partial class MainWindow
         return Task.CompletedTask;
     }
 
-    async Task StageReceiverFromReleaseAsync(BoxClient client, bool applyNow)
+    async Task StageReceiverFromReleaseAsync(BoxClient client, bool applyNow, bool confirmed = false)
     {
         if (_latestRelease is not { ReceiverAsset: { } asset, ReceiverDebVersion: { } debVer } rel) return;
         var versionLabel=UpdateVersion.ReceiverVersionLabel("linux",debVer);
         var address = client.Address.ToString();
         _receiverUpdateTargetAddress = address;
-        if (applyNow)
+        if (applyNow && !confirmed)
         {
             var confirm = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
                 Text($"将升级接收端 {address} 至 {versionLabel}。\n接收端会话通常需要约 5 秒重新上线，正在投屏的显示器随后会恢复。是否继续？",
@@ -1097,17 +1098,21 @@ sealed partial class MainWindow
         await ApplyReceiverUpdateAndRestoreAsync(client);
     }
 
-    async Task UploadLocalDebAsync(BoxClient client)
+    async Task UploadLocalDebAsync(BoxClient client, string? selectedPath = null)
     {
         var address = client.Address.ToString();
         _receiverUpdateTargetAddress = address;
-        using var open = new OpenFileDialog
+        if (selectedPath is null)
         {
-            Title = Text("选择已签名的接收端 .deb 安装包", "Select a signed receiver .deb package"),
-            Filter = "Debian package (screenbridge-receiver_*_amd64.deb;wyse-3040-receiver_*_amd64.deb)|screenbridge-receiver_*_amd64.deb;wyse-3040-receiver_*_amd64.deb|Debian package (*.deb)|*.deb"
-        };
-        if (open.ShowDialog(_settingsWindow.Visible ? _settingsWindow : this) != DialogResult.OK) return;
-        var debPath = open.FileName;
+            using var open = new OpenFileDialog
+            {
+                Title = Text("选择已签名的接收端 .deb 安装包", "Select a signed receiver .deb package"),
+                Filter = "Debian package (screenbridge-receiver_*_amd64.deb;wyse-3040-receiver_*_amd64.deb)|screenbridge-receiver_*_amd64.deb;wyse-3040-receiver_*_amd64.deb|Debian package (*.deb)|*.deb"
+            };
+            if (open.ShowDialog(_settingsWindow.Visible ? _settingsWindow : this) != DialogResult.OK) return;
+            selectedPath = open.FileName;
+        }
+        var debPath = selectedPath;
         var dir = Path.GetDirectoryName(debPath) ?? ".";
         var sumsPath = Path.Combine(dir, "SHA256SUMS.txt");
         var sigPath = Path.Combine(dir, "SHA256SUMS.txt.sig");
@@ -1129,6 +1134,12 @@ sealed partial class MainWindow
         _receiverInfo[address] = await client.Info();
         RefreshUpdateUi();
 
+        if (_desktopSession)
+        {
+            _settingsStatus.Text = Text($"已暂存 {versionLabel}，接收端下次重启将自动升级。", $"Staged {versionLabel} for next reboot.");
+            return;
+        }
+
         var choice = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
             Text($"已上传并校验 {versionLabel}。\n点击「是」立即升级并重启接收端会话，或点击「否」在下次重启时自动升级。",
                  $"Uploaded and verified {versionLabel}.\nClick Yes to install and reload the receiver now, or No to install automatically on next reboot."),
@@ -1140,10 +1151,10 @@ sealed partial class MainWindow
             _settingsStatus.Text = Text($"已暂存 {versionLabel}，接收端下次重启将自动升级。", $"Staged {versionLabel} for next reboot.");
     }
 
-    async Task ApplyExistingStagedReceiverAsync(BoxClient client)
+    async Task ApplyExistingStagedReceiverAsync(BoxClient client, bool confirmed = false)
     {
         _receiverUpdateTargetAddress = client.Address.ToString();
-        var confirm = MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
+        var confirm = confirmed ? DialogResult.OK : MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
             Text($"立即安装已暂存的接收端（{client.Address}）更新包？接收端会话将短暂重启约 5 秒；当前投屏将在升级后自动恢复。",
                  $"Install the staged update on {client.Address} now? The receiver session will reload (~5s); active displays will reconnect automatically."),
             Text("立即安装接收端更新", "Install staged receiver update"),

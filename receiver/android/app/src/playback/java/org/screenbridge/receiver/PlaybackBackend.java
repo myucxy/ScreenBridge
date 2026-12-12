@@ -36,14 +36,28 @@ final class PlaybackBackend {
 
     PlaybackBackend(Context context) { this.context = context; }
 
-    boolean available(ControlAgent.DisplayMode mode) {
-        if (mode == null || mode.width() > 1920 || mode.height() > 1920 || mode.width() * mode.height() > 1920 * 1080) return false;
+    private ControlAgent.DisplayMode measured, negotiated;
+    ControlAgent.DisplayMode negotiate(ControlAgent.DisplayMode mode) {
+        if (mode == null || !ControlAgent.isVideoSizeSupported(mode.width(), mode.height())) return mode;
+        if (mode.equals(measured)) return negotiated;
         try {
             Class.forName(MoonBridge.class.getName());
-            return H264SurfaceDecoder.findDecoder(mode.width(), mode.height(), mode.rate()) != null;
+            // Stream at the actual refresh rate up to the player's frame-rate limit.
+            // Slower decoders may still drive the native pixels at a lower rate.
+            double limit = Math.min(60.0, mode.rate());
+            for (double rate : new double[]{limit, 45, 30, 24}) {
+                if (rate > limit || rate < 24) continue;
+                var codec = H264SurfaceDecoder.findCapability(mode.width(), mode.height(), rate);
+                if (codec == null) continue;
+                measured = mode;
+                negotiated = new ControlAgent.DisplayMode(mode.width(), mode.height(), rate, mode.widthMm(),
+                    mode.heightMm(), mode.rotation(), codec.slots());
+                return negotiated;
+            }
         } catch (ClassNotFoundException | LinkageError | RuntimeException error) {
-            return false;
+            return mode;
         }
+        return mode;
     }
 
     void update(ControlAgent.Playback request, SurfaceView surface, Consumer<String> report) {
@@ -134,7 +148,14 @@ final class PlaybackBackend {
             // Resolve the real application ID before constructing NvConnection. The upstream
             // name-only fallback resolves a local variable but launch uses the config's ID.
             var http = new NvHTTP(host, request.port() - 5, uniqueId, certificate, crypto);
-            NvApp desktop = http.getAppByName("Desktop");
+            NvApp desktop;
+            try {
+                desktop = http.getAppByName("Desktop");
+            } catch (IOException error) {
+                if (!http.hadServerCertificateMismatch()) throw error;
+                session.publish("pair_required");
+                return;
+            }
             if (desktop == null || !desktop.isInitialized() || desktop.getAppId() <= 0) {
                 session.publish("desktop_unavailable");
                 return;

@@ -142,7 +142,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         }
     }
 
-    internal async Task Start(Guid output, string sha256, IPAddress? receiver, int videoPort, string root,CancellationToken cancellation=default)
+    internal async Task Start(Guid output, string sha256, IPAddress? receiver, int videoPort, string root,CancellationToken cancellation=default,Func<Task>? verifySecondary=null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var executable = Path.Combine(root, "sunshine.exe");
@@ -172,6 +172,8 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             if (videoPort != VideoPort) pairing.PersistIdentity();
             ObjectDisposedException.ThrowIf(_disposed,this);
             // Prefer LocalSystem CaptureService so Win+L (Winlogon secure desktop) never interrupts DXGI capture.
+            var launchedAt = DateTime.UtcNow;
+            if(verifySecondary is not null)await verifySecondary();
             var startedByService = await CaptureService.TryStartAsync(videoPort, config, output, name, cancellation, mode);
             Process? process = null;
             if (startedByService)
@@ -193,11 +195,19 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             do
             {
                 cancellation.ThrowIfCancellationRequested();
+                if(verifySecondary is not null && WindowsDisplay.VirtualPrimary())await verifySecondary();
                 if (await HostComponents.SunshineResponds(address, videoPort, name, cancellation) && (startedByService || !process!.HasExited))
+                {
+                    if(verifySecondary is not null)await verifySecondary();
                     return;
+                }
                 await Task.Delay(delayMs, cancellation);
                 delayMs = Math.Min(200, delayMs * 2);
             } while ((startedByService || !process!.HasExited) && timer.Elapsed < TimeSpan.FromSeconds(18));
+            var log = startedByService ? CaptureService.SlotLogPath(videoPort) : Path.Combine(config, "sunshine.log");
+            if (DxgiCaptureUnavailable(log, launchedAt))
+                throw new InvalidOperationException(Text("Windows DXGI 桌面采集资源已用尽。请减少同时连接的显示器或分区，再重试。",
+                    "Windows has run out of DXGI desktop capture slots. Reduce the number of simultaneous displays or regions and retry."));
             throw new InvalidOperationException(Text("串流组件未就绪，请查看 Sunshine 日志。", "The streaming component did not become ready. Check the Sunshine log."));
         }
         catch
@@ -205,6 +215,32 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             await StopAsync(throwOnTimeout: false, CancellationToken.None).ConfigureAwait(false);
             throw;
         }
+    }
+
+    static bool DxgiCaptureUnavailable(string path, DateTime launchedAt)
+    {
+        try
+        {
+            if (File.GetLastWriteTimeUtc(path) < launchedAt) return false;
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            file.Position = Math.Max(0, file.Length - 32 * 1024);
+            using var reader = new StreamReader(file);
+            var lastStart = false;
+            var unavailable = false;
+            while (reader.ReadLine() is { } line)
+            {
+                if (line.Contains("Compiling shaders", StringComparison.OrdinalIgnoreCase))
+                {
+                    lastStart = true;
+                    unavailable = false;
+                }
+                if (line.Contains("DuplicateOutput", StringComparison.OrdinalIgnoreCase) && line.Contains("0x887A0022", StringComparison.OrdinalIgnoreCase))
+                    unavailable = true;
+                else if (line.Contains("Configuration UI available", StringComparison.OrdinalIgnoreCase)) unavailable = false;
+            }
+            return lastStart && unavailable;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
     }
 
     public void Dispose()

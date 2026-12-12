@@ -27,7 +27,8 @@ sealed partial class MainWindow
             using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(4));
             return await client.PreviewSplit(status.DisplayGeneration,plan,timeout.Token);
         },_baseFont??Font,BrandIcon,canApply:status.SplitPlayback&&!_offlineReceivers.Contains(address),
-            splitWidth:status.SplitWidthLimit,splitHeight:status.SplitHeightLimit);
+            splitWidth:status.SplitWidthLimit,splitHeight:status.SplitHeightLimit,
+            maxGridAxis:status.Config?.MaxGridAxis??DisplaySplitPlan.LegacyAxis);
         if(dialog.ShowDialog(this)!=DialogResult.OK)return Task.CompletedTask;
         if(!_pairedReceivers.TryGetValue(address,out var actual)||actual.Fingerprint!=client.Fingerprint)return Task.CompletedTask;
         var updated=_preferences.Read(client) with {SplitPlans=dialog.Plans};

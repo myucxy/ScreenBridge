@@ -1235,8 +1235,8 @@ sealed partial class MainWindow
                 onlineChecked+=eligible.Length;
                 if(eligible.Length>0)onlineTargetReceivers++;
                 var names=string.Join(", ",eligible.Length>0?eligible.Select(d=>d.Connector):sel.Select(s=>s.Connector));
-                var tag=ctrl.Requested&&ctrl.HasSelection(sel)&&ctrl.Errors.Count==0&&(pref with {Selected=sel}).MatchesAppliedSplit(status!)
-                    ? UiLanguage.Text("已连接","connected")
+                var tag=ctrl.Requested&&ctrl.HasSelection(sel)&&(pref with {Selected=sel}).MatchesAppliedSplit(status!)
+                    ? DescribePlanPlayback(eligible,status!.Outputs,ctrl.Errors.Count!=0)
                     : UiLanguage.Text("待应用","pending");
                 summaryLines.Add($"{addr} · {names} ({tag})");
             }
@@ -1308,6 +1308,18 @@ sealed partial class MainWindow
             return;
         }
         await RunConnect(useDraft:true);
+    }
+
+    internal static string DescribePlanPlayback(DisplayInfo[] eligible, OutputStatus[]? outputs, bool hasError)
+    {
+        var selected = (outputs ?? []).Where(output => !output.Occupied && eligible.Any(display => display.Connector == output.Connector)).ToArray();
+        if (hasError || selected.Any(output => !string.IsNullOrEmpty(output.LastError))) return Text("连接异常", "connection issue");
+        if (eligible.Length > 0 && eligible.All(display => selected.Any(output => output.Connector == display.Connector && output.State == "streaming")))
+            return Text("已连接", "connected");
+        if (eligible.Length > 0 && eligible.All(display => selected.Any(output => output.Connector == display.Connector && output.State is "streaming" or "rendering_unverified")))
+            return Text("已解码，待确认画面", "decoding; picture unverified");
+        return selected.Any(output => output.State is "starting" or "video_pairing" or "placing")
+            ? Text("正在连接", "connecting") : Text("等待接收端画面", "waiting for receiver picture");
     }
 
     async Task RunConnect(bool useDraft)
@@ -1414,7 +1426,7 @@ sealed partial class MainWindow
     Task ShowAddReceiver(string? initialAddress)
     {
         using var dialog=new AddReceiverDialog(initialAddress,_baseFont??Font,BrandIcon,PairReceiver,
-            candidate=>FindSavedReceiver(candidate) is not null,OpenDiscoveredReceiver);
+            candidate=>FindSavedReceiver(candidate) is not null);
         if(dialog.ShowDialog(this)!=DialogResult.OK||dialog.RegisteredAddress is not { } address)return Task.CompletedTask;
         return OpenReceiver(address,toggleFilter:false);
     }
@@ -1423,8 +1435,7 @@ sealed partial class MainWindow
         ??_receiverInfo.GetValueOrDefault(address)?.DeviceId??_receiverDeviceIds.GetValueOrDefault(address);
 
     BoxClient? FindSavedReceiver(ReceiverDiscovery.Candidate candidate)=>_pairedReceivers.Values
-        .Where(client=>StringComparer.OrdinalIgnoreCase.Equals(client.Fingerprint,candidate.Fingerprint)&&
-            (KnownReceiverId(client.Address.ToString()) is not { } saved||StringComparer.OrdinalIgnoreCase.Equals(saved,candidate.DeviceId)))
+        .Where(client=>candidate.MatchesSavedIdentity(client.Fingerprint,KnownReceiverId(client.Address.ToString())))
         .OrderByDescending(client=>client.Address.Equals(candidate.Address)).FirstOrDefault();
 
     async Task<string> OpenDiscoveredReceiver(ReceiverDiscovery.Candidate candidate,CancellationToken cancellation)

@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [ValidateSet('Verify','Windows','Receiver','WindowsReceiver','All')]
     [string]$Target = 'Verify',
@@ -75,23 +75,8 @@ function Test-WindowsHost {
     if ($Target -in 'Windows','All') {
         $publish = Join-Path $build 'windows'
         New-Item -ItemType Directory -Path $publish -Force | Out-Null
-        $iscc = @(
-            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
-            'C:\Program Files\Inno Setup 6\ISCC.exe'
-        ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-        $iss = Join-Path $project 'host\installer\ScreenBridge.iss'
-        if ($iscc -and (Test-Path -LiteralPath $iss -PathType Leaf)) {
-            $setupStage = Join-Path $build 'windows-setup-stage'
-            Invoke-Tool $dotnet @('publish', $hostProject, '-c', $configuration, '-r', 'win-x64', '--self-contained', 'true',
-                '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true', '-p:IncludeNativeLibrariesForSelfExtract=true',
-                '-p:DebugType=None', "-p:ScreenBridgePairingHelper=$pairing", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj-setup", '-o', $setupStage)
-            $setupExe = Join-Path $setupStage 'ScreenBridge.exe'
-            Invoke-Tool $iscc @("/DAppVersion=$WindowsVersion", "/DSourceExe=$setupExe", "/DSetupAssetsDir=$assets", "/DOutputDir=$publish", $iss)
-            Get-Sha256Info (Join-Path $publish "ScreenBridge-$WindowsVersion-Setup-x64.exe")
-        } else {
-            throw 'ISCC.exe (Inno Setup 6) 未安装，无法构建 Setup 安装包。'
-        }
+        & (Join-Path $PSScriptRoot 'Build-DesktopController.ps1') -Version $WindowsVersion -InstallerOutput $publish
+        Get-Sha256Info (Join-Path $publish "ScreenBridge-$WindowsVersion-Setup-x64.exe")
     }
 }
 

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 
 const androidHeartbeat = 4 * time.Second
 const androidBitrateBudget = 20000
+const androidPlayerMaxFPS = 60
 
 type androidPlayback struct {
 	dir       string
@@ -69,10 +71,10 @@ func (p *androidPlayback) blockers(displays []Display, now time.Time) []string {
 		return []string{"PREVIEW_SINGLE_DISPLAY_REQUIRED"}
 	}
 	mode := displays[0].Current
-	if mode.Width < 640 || mode.Height < 480 || mode.Width > 1920 || mode.Height > 1920 || mode.Width*mode.Height > 1920*1080 || mode.Width%2 != 0 || mode.Height%2 != 0 {
+	if !androidVideoSize(mode.Width, mode.Height) {
 		return []string{"PREVIEW_ANDROID_MODE_UNSUPPORTED"}
 	}
-	if mode.Rate < 24 || mode.Rate > 60.5 {
+	if mode.Rate < 24 || mode.Rate > androidPlayerMaxFPS+.5 {
 		return []string{"PREVIEW_ANDROID_MODE_UNSUPPORTED"}
 	}
 	ready, err := os.Stat(p.path("ready"))
@@ -83,8 +85,13 @@ func (p *androidPlayback) blockers(displays []Display, now time.Time) []string {
 }
 
 func androidProfile(profile Profile) bool {
-	return profile.Width > 0 && profile.Height > 0 && profile.Width <= 1920 && profile.Height <= 1920 &&
-		profile.Width*profile.Height <= 1920*1080 && profile.FPS >= 24 && profile.FPS <= 60
+	return androidVideoSize(profile.Width, profile.Height) && profile.FPS >= 24 && profile.FPS <= androidPlayerMaxFPS
+}
+
+func androidVideoSize(width, height int) bool {
+	// Match the transport envelope in both orientations. Actual display modes
+	// must also pass the app's MediaCodec query and the output's exact mode check.
+	return width >= 640 && height >= 480 && max(width, height) <= 3840 && min(width, height) <= 2160 && width%2 == 0 && height%2 == 0
 }
 
 func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputRequest, display Display, pin string) error {
@@ -148,7 +155,63 @@ func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputReques
 		},
 	}
 	a.status.Layout, a.status.State = "outputs", "waiting_host"
+	if a.androidStarted != nil {
+		select {
+		case a.androidStarted <- struct{}{}:
+		default:
+		}
+	}
 	return nil
+}
+
+// Only during startup: look for a receipt without refreshing EDID, network,
+// updates or power. Report I/O runs outside the lock and is identity checked
+// again before applying a state transition.
+func (a *Agent) watchAndroidStartup(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-a.androidStarted:
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(75 * time.Millisecond):
+			}
+			if !a.pollAndroidStartup() {
+				break
+			}
+		}
+	}
+}
+
+func (a *Agent) pollAndroidStartup() bool {
+	a.mu.Lock()
+	var pending []*outputSession
+	for _, s := range a.outputs {
+		if s.androidPlayer != nil && s.cancel != nil && (s.State == "starting" || s.State == "video_pairing") {
+			pending = append(pending, s)
+		}
+	}
+	a.mu.Unlock()
+	for _, s := range pending {
+		var report androidPlaybackReport
+		if _, ok := s.androidPlayer.readReport(&report); !ok {
+			continue
+		}
+		a.mu.Lock()
+		if a.outputs[s.Connector] == s && s.cancel != nil && s.androidPlayer.request.ID == report.ID && (s.State == "starting" || s.State == "video_pairing") {
+			before := s.State
+			a.refreshAndroidPlaybackLocked(time.Now())
+			if s.State != before {
+				a.publishLocked()
+			}
+		}
+		a.mu.Unlock()
+	}
+	return len(pending) > 0
 }
 
 func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {

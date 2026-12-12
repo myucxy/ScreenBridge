@@ -788,6 +788,9 @@ static class SelfUpdateManager
         if (string.Equals(Path.GetFileName(currentExe), "ScreenBridge.exe", StringComparison.OrdinalIgnoreCase))
         {
             var dir = Path.GetDirectoryName(currentExe);
+            if (!string.IsNullOrEmpty(dir) && Path.GetFileName(dir).Equals("WindowsHost",StringComparison.OrdinalIgnoreCase) &&
+                Directory.GetParent(dir) is {} root && File.Exists(Path.Combine(root.FullName,"ScreenBridge.Desktop.dll")))
+                return root.FullName;
             if (!string.IsNullOrWhiteSpace(dir)) return dir;
         }
         // Portable executables (e.g. run from Downloads) migrate cleanly into the standard per-user Programs folder.

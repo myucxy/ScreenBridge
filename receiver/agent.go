@@ -50,25 +50,30 @@ type Profile struct {
 	QualityMode string `json:"quality_mode,omitempty"`
 }
 type Display struct {
-	Connector  string `json:"connector"`
-	WidthMM    int    `json:"width_mm"`
-	HeightMM   int    `json:"height_mm"`
-	Current    Mode   `json:"current"`
-	Modes      []Mode `json:"modes"`
-	Preferred  *Mode  `json:"preferred,omitempty"`
-	Native     *Mode  `json:"native,omitempty"`
-	Active     bool   `json:"active"`
-	Primary    bool   `json:"primary"`
-	X          int    `json:"x"`
-	Y          int    `json:"y"`
-	EDIDHash   string `json:"edid_sha256,omitempty"`
-	Number     int    `json:"number,omitempty"`
-	LinkBad    bool   `json:"link_bad,omitempty"`
-	SharedEDID bool   `json:"shared_edid,omitempty"`
-	Sleeping   bool   `json:"sleeping,omitempty"`
-	Parent     string `json:"parent,omitempty"`
+	Rotation     int    `json:"rotation,omitempty"`
+	RegionID     string `json:"region_id,omitempty"`
+	Connector    string `json:"connector"`
+	WidthMM      int    `json:"width_mm"`
+	HeightMM     int    `json:"height_mm"`
+	Current      Mode   `json:"current"`
+	Modes        []Mode `json:"modes"`
+	Preferred    *Mode  `json:"preferred,omitempty"`
+	Native       *Mode  `json:"native,omitempty"`
+	Active       bool   `json:"active"`
+	Primary      bool   `json:"primary"`
+	X            int    `json:"x"`
+	Y            int    `json:"y"`
+	EDIDHash     string `json:"edid_sha256,omitempty"`
+	Number       int    `json:"number,omitempty"`
+	LinkBad      bool   `json:"link_bad,omitempty"`
+	SharedEDID   bool   `json:"shared_edid,omitempty"`
+	Sleeping     bool   `json:"sleeping,omitempty"`
+	Parent       string `json:"parent,omitempty"`
+	DecoderSlots int    `json:"decoder_slots,omitempty"`
 }
 type Status struct {
+	Config                  *receiverConfig   `json:"config,omitempty"`
+	Published               []Display         `json:"published,omitempty"`
 	SplitPlayback           bool              `json:"split_playback,omitempty"`
 	SplitDisplays           []Display         `json:"split_displays,omitempty"`
 	SplitMaxWidth           int               `json:"split_max_width,omitempty"`
@@ -98,15 +103,18 @@ type Status struct {
 	Cast                    *CastCapabilities `json:"cast,omitempty"`
 }
 type Saved struct {
-	DeviceID      string          `json:"device_id"`
-	TokenHash     string          `json:"token_hash,omitempty"`
-	Paired        map[string]bool `json:"paired_hosts,omitempty"`
-	Host          string          `json:"host,omitempty"`
-	Paused        bool            `json:"paused"`
-	LastGood      *Profile        `json:"last_good,omitempty"`
-	IdleSeconds   *int            `json:"idle_seconds,omitempty"`
-	OutputNumbers map[string]int  `json:"output_numbers,omitempty"`
-	SharedEDIDs   map[string]bool `json:"shared_edids,omitempty"`
+	PrivateLayouts map[string]string `json:"private_layouts,omitempty"`
+	Config         receiverConfig    `json:"config,omitempty"`
+	Recovery       *rotationRecovery `json:"rotation_recovery,omitempty"`
+	DeviceID       string            `json:"device_id"`
+	TokenHash      string            `json:"token_hash,omitempty"`
+	Paired         map[string]bool   `json:"paired_hosts,omitempty"`
+	Host           string            `json:"host,omitempty"`
+	Paused         bool              `json:"paused"`
+	LastGood       *Profile          `json:"last_good,omitempty"`
+	IdleSeconds    *int              `json:"idle_seconds,omitempty"`
+	OutputNumbers  map[string]int    `json:"output_numbers,omitempty"`
+	SharedEDIDs    map[string]bool   `json:"shared_edids,omitempty"`
 }
 type Apply struct {
 	RequestID  string  `json:"request_id"`
@@ -130,6 +138,17 @@ func videoAddress(host string, port int) (string, bool) {
 }
 
 type Agent struct {
+	androidStarted                 chan struct{}
+	configChanged                  chan struct{}
+	claims                         map[string]regionClaim
+	layoutChanges                  map[string]*layoutChange
+	layoutSequence                 uint64
+	trial                          *rotationTrial
+	restoringDirections            bool
+	rotateScreen                   func(Display, int) error
+	configSequence                 uint64
+	configRuntime                  string
+	configLast                     string
 	splitOwner                     string
 	splitPlan                      *splitPlan
 	desktopSplitPlayer             string
@@ -214,6 +233,10 @@ func parseDisplayOutputs(text string) []Display {
 			if m := outputLine.FindStringSubmatch(line); m != nil {
 				d := Display{Connector: m[1], Primary: m[2] == "primary", Active: m[3] != ""}
 				if d.Active {
+					fields := strings.Fields(strings.TrimPrefix(line, m[0]))
+					if len(fields) > 0 {
+						d.Rotation = map[string]int{"right": 90, "inverted": 180, "left": 270}[fields[0]]
+					}
 					d.Current.Width, _ = strconv.Atoi(m[3])
 					d.Current.Height, _ = strconv.Atoi(m[4])
 					d.X, _ = strconv.Atoi(m[5])
@@ -241,6 +264,9 @@ func parseDisplayOutputs(text string) []Display {
 				if r := rateToken.FindStringSubmatch(field); r != nil {
 					rate, _ := strconv.ParseFloat(r[1], 64)
 					mode := Mode{w, h, rate}
+					if current.Rotation%180 != 0 {
+						mode.Width, mode.Height = h, w
+					}
 					current.Modes = append(current.Modes, mode)
 					if current.Active && strings.Contains(r[2], "*") {
 						current.Current = mode
@@ -308,6 +334,12 @@ func displaySnapshotChecked() ([]Display, bool) {
 			display.WidthMM, display.HeightMM = edidDimensions(raw)
 		}
 		display.Native = edidNativeMode(raw)
+		if display.Rotation%180 != 0 {
+			display.WidthMM, display.HeightMM = display.HeightMM, display.WidthMM
+			if display.Native != nil {
+				display.Native.Width, display.Native.Height = display.Native.Height, display.Native.Width
+			}
+		}
 	}
 	return displays, true
 }
@@ -450,6 +482,12 @@ func (a *Agent) snapshotLocked() Status {
 
 func (a *Agent) busyStreamConnectorsLocked() map[string]bool {
 	busy := make(map[string]bool)
+	for _, layout := range a.saved.Config.Layouts {
+		busy[layout.Plan.Connector] = true
+	}
+	if a.trial != nil {
+		busy[a.trial.Original.Connector] = true
+	}
 	if a.splitPlan != nil {
 		busy[a.splitPlan.Connector] = true
 	}
@@ -624,6 +662,7 @@ type localPlayerInfo struct {
 }
 
 func (a *Agent) publishLocked() {
+	a.notifyConfigLocked()
 	snapshot := a.snapshotLocked()
 	if a.lease.Owner != "" {
 		snapshot.Usage = "busy"
@@ -658,8 +697,18 @@ func (a *Agent) publishLocked() {
 		}
 	}
 	splitParent := ""
+	var splitParents []string
+	for _, layout := range a.saved.Config.Layouts {
+		if a.parentPlayingLocked(layout.Plan.Connector) {
+			splitParents = append(splitParents, layout.Plan.Connector)
+		}
+	}
 	if a.splitPlan != nil && a.androidPlayback == nil && len(a.logicalSplitDisplays(a.status.Displays)) > 0 {
 		splitParent = a.splitPlan.Connector
+		splitParents = append(splitParents, splitParent)
+	}
+	if len(splitParents) > 0 {
+		splitParent = splitParents[0]
 	}
 	slices.SortFunc(activePlayers, func(l, r localPlayerInfo) int { return strings.Compare(l.Connector, r.Connector) })
 	platformName := runtime.GOOS
@@ -687,6 +736,9 @@ func (a *Agent) publishLocked() {
 		PlayerPID          int               `json:"player_pid,omitempty"`
 		ActivePlayers      []localPlayerInfo `json:"active_players,omitempty"`
 		SplitParent        string            `json:"split_parent,omitempty"`
+		SplitParents       []string          `json:"split_parents,omitempty"`
+		ReceiverName       string            `json:"receiver_name,omitempty"`
+		Rotating           bool              `json:"rotating,omitempty"`
 		SleepingConnectors []string          `json:"sleeping_connectors,omitempty"`
 		PowerMenu          *PowerMenuState   `json:"power_menu,omitempty"`
 	}{
@@ -705,6 +757,9 @@ func (a *Agent) publishLocked() {
 		PlayerPID:          playerPID,
 		ActivePlayers:      activePlayers,
 		SplitParent:        splitParent,
+		SplitParents:       splitParents,
+		ReceiverName:       a.saved.Config.Name,
+		Rotating:           a.trial != nil,
 		SleepingConnectors: a.sleepingConnectorsLocked(),
 		PowerMenu:          a.powerMenu,
 	}
@@ -837,8 +892,13 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 		}
 		cmd.Env = append(cmd.Env, "XDG_CONFIG_HOME="+config)
 	}
+	var receipt firstFrameReceipt
 	if pinned {
 		d := a.status.Display
+		if profile := a.status.Profile; profile != nil {
+			receipt = newFirstFrameReceipt(profile.Width, profile.Height)
+			cmd.Env = append(cmd.Env, receipt.environment)
+		}
 		cmd.Env = append(cmd.Env, "SDL_VIDEODRIVER=x11", "WYSE_CONTROLLER=1",
 			fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", d.X, d.Y, d.Current.Width, d.Current.Height))
 	}
@@ -875,8 +935,13 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 		scanner.Buffer(make([]byte, 4096), 256*1024)
 		placed := !pinned
 		frames := false
+		presented := false
 		for scanner.Scan() {
 			line := scanner.Text()
+			if receipt.matches(line) {
+				presented = true
+				line = "ScreenBridge first video frame submitted to the display window"
+			}
 			a.appendPlayerLog("[legacy] " + line)
 			placed = placed || strings.Contains(line, "Wyse pinned output ready")
 			a.mu.Lock()
@@ -894,6 +959,12 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 					a.legacyTimer.Stop()
 					a.legacyTimer = nil
 				}
+				if presented {
+					a.status.State = "streaming"
+				}
+				a.publishLocked()
+			} else if !pair && presented && a.status.State == "rendering_unverified" && a.status.LastError == "" {
+				a.status.State = "streaming"
 				a.publishLocked()
 			}
 			if !pair && a.status.State == "starting" && (strings.Contains(line, "Please open Moonlight to pair") || strings.Contains(line, "未配对")) {
@@ -1076,6 +1147,7 @@ func (a *Agent) refresh() {
 	}
 	a.updatePowerLocked()
 	a.expireLeaseLocked(time.Now())
+	a.expireClaimsLocked(time.Now())
 	a.refreshAndroidPlaybackLocked(time.Now())
 	if a.pairing.Expired(time.Now()) {
 		a.rotatePINLocked()
@@ -1085,6 +1157,19 @@ func (a *Agent) refresh() {
 }
 
 func (a *Agent) updateDisplaysLocked(displays []Display) {
+	if a.trial == nil && a.saved.Recovery == nil && a.rotateScreen != nil && !a.restoringDirections {
+		for _, display := range displays {
+			previous, ok := outputTarget(a.status.Displays, display.Connector, display.EDIDHash)
+			if !ok || !display.Active || previous.Rotation == display.Rotation {
+				continue
+			}
+			old := a.saved.Config
+			a.recordRotationLocked(previous, display.Rotation)
+			if err := a.persistLocked(); err != nil {
+				a.saved.Config = old
+			}
+		}
+	}
 	a.displayCommitSeq++
 	if a.manageStandbyOutputs {
 		a.numberDisplaysLocked(displays)
@@ -1145,6 +1230,9 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()
 		info := map[string]any{
 			"protocol":              "1.3",
+			"config_sync":           true,
+			"shared_regions":        a.supportsSplitPlayback(),
+			"display_orientation":   a.rotateScreen != nil,
 			"version":               agentVersion,
 			"device_id":             a.saved.DeviceID,
 			"fingerprint":           a.fingerprint,
@@ -1215,7 +1303,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		a.handleLeaseLocked(w, r, route, in.ID)
 		return
 	}
-	if a.controlOnly && route != "GET /v1/status" && route != "POST /v1/unpair" &&
+	if a.controlOnly && !strings.HasPrefix(r.URL.Path, "/v5/") && route != "GET /v1/status" && route != "POST /v1/unpair" &&
 		!((a.platformPlayer != "" || a.androidPlayback != nil) &&
 			(route == "PUT /v1/host/presence" || route == "POST /v2/output/pair" || route == "PUT /v2/output/apply" || route == "POST /v2/output/stop" || route == "POST /v1/session/stop" || route == "POST /v3/touch/poll" || route == "POST /v3/touch/stream" || route == "PUT /v2/display/host-power")) {
 		a.mu.Lock()
@@ -1281,6 +1369,8 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch route {
+	case "GET /v5/config", "GET /v5/changes", "PATCH /v5/config", "POST /v5/layout/change", "POST /v5/regions/claim", "POST /v5/regions/release", "POST /v5/screens/trial", "POST /v5/screens/confirm", "POST /v5/screens/revert":
+		a.handleReceiverConfig(w, r, route)
 	case "POST /v3/touch/poll":
 		a.pollTouch(w, r)
 	case "POST /v3/touch/stream":
@@ -1298,7 +1388,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if owner == a.lease.Owner && requestPeer(r) == a.lease.Peer && legacy && !a.lease.Explicit && r.Header.Get(clientProtocolHeader) == "" {
 			a.lease.Touch(now)
 		}
-		snap := a.statusForRequestLocked(owner, a.isSharedRequest(r))
+		snap := a.clientSnapshotLocked(owner, r)
 		a.mu.Unlock()
 		reply(w, 200, snap)
 	case "PUT /v2/display/host-power":
@@ -1327,6 +1417,10 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		owner, _ := a.authenticateLocked(r)
+		if !a.canStopRegionLocked(owner, in.Connector, r.Header.Get("X-ScreenBridge-Claim")) {
+			fail(w, 409, "OUTPUT_IN_USE")
+			return
+		}
 		a.handleOutputStopLocked(w, owner, a.isSharedRequest(r), in.Connector, r.Header.Get(keepCoverHeader) == "1")
 	case "POST /v2/output/pair", "PUT /v2/output/apply":
 		var in outputRequest
@@ -1361,15 +1455,19 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		previous := a.saved.IdleSeconds
+		previousConfig := a.saved.Config
+		a.bumpConfigLocked()
 		a.saved.IdleSeconds = in.IdleSeconds
 		if err := a.persistLocked(); err != nil {
+			a.saved.Config = previousConfig
 			a.saved.IdleSeconds = previous
 			fail(w, 500, "SAVE_FAILED")
 			return
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForLocked(a.lease.Owner))
+		owner, _ := a.authenticateLocked(r)
+		reply(w, 200, a.clientSnapshotLocked(owner, r))
 	case "POST /v1/display/wake":
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -1381,7 +1479,6 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 409, "HOST_DISPLAY_ASLEEP")
 			return
 		}
-		shared := a.isSharedRequest(r)
 		if !a.hasAnyLeaseLocked() || a.lease.Owner == owner {
 			a.hostSleepUntil = time.Time{}
 		}
@@ -1393,7 +1490,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		a.updatePowerLocked()
 		a.publishLocked()
-		reply(w, 200, a.statusForRequestLocked(owner, shared))
+		reply(w, 200, a.clientSnapshotLocked(owner, r))
 	case "PUT /v1/host/presence":
 		var in struct {
 			State string `json:"state"`
@@ -1408,7 +1505,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		owner, _ := a.authenticateLocked(r)
 		a.publishLocked()
-		reply(w, 200, a.statusForRequestLocked(owner, a.isSharedRequest(r)))
+		reply(w, 200, a.clientSnapshotLocked(owner, r))
 	case "POST /v1/video/pair":
 		var in struct {
 			VideoPort int `json:"video_port"`
@@ -1433,7 +1530,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			fail(w, 422, "INVALID_VIDEO_PORT")
 			return
 		}
-		if a.proc != nil || a.hasOutputPlayersLocked() || a.splitPlan != nil {
+		if a.proc != nil || a.hasOutputPlayersLocked() || a.splitPlan != nil || len(a.saved.Config.Layouts) > 0 || a.trial != nil {
 			fail(w, 409, "PLAYER_BUSY")
 			return
 		}
@@ -1487,7 +1584,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		if a.rejectSleepingStreamLocked(w, a.lease.Owner) {
 			return
 		}
-		if len(a.leases) > 0 || a.hasOutputPlayersLocked() || a.splitPlan != nil {
+		if len(a.leases) > 0 || a.hasOutputPlayersLocked() || a.splitPlan != nil || len(a.saved.Config.Layouts) > 0 || a.trial != nil {
 			fail(w, 409, "RECEIVER_IN_USE")
 			return
 		}
@@ -1603,6 +1700,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 		owner, _ := a.authenticateLocked(r)
 		shared := a.isSharedRequest(r)
 		if a.leases[owner] != nil {
+			a.releaseClaimsLocked(owner)
 			delete(a.hostSleeps, owner)
 			a.wakeOwnerOutputsLocked(owner)
 			a.clearOwnerOutputsLocked(owner)
@@ -1704,6 +1802,12 @@ func main() {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		log.Fatal(err)
 	}
+	if a.saved.Config.Epoch == "" {
+		a.bumpConfigLocked()
+		if e = a.persistLocked(); e != nil {
+			log.Fatal(e)
+		}
+	}
 	if a.saved.DeviceID == "" {
 		a.saved.DeviceID = hex.EncodeToString(controlcore.RandomBytes(16))
 		if e = a.persistLocked(); e != nil {
@@ -1747,6 +1851,10 @@ func main() {
 			address = "127.0.0.1:47995"
 		}
 	}
+	if a.androidPlayback != nil {
+		a.androidStarted = make(chan struct{}, 1)
+		go a.watchAndroidStartup(ctx)
+	}
 	listener, listenErr := net.Listen("tcp", address)
 	if listenErr != nil {
 		log.Fatal(listenErr)
@@ -1759,6 +1867,7 @@ func main() {
 		}()
 	}
 	a.refresh()
+	a.restoreScreenDirections()
 	if !a.controlOnly {
 		a.powerKey = newPowerKeyManager(a)
 		a.powerKey.Start(ctx)

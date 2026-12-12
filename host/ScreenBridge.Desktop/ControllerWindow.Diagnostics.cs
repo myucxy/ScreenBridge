@@ -1,0 +1,468 @@
+using Avalonia.Controls;
+using Avalonia.LogicalTree;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace ScreenBridge.Desktop;
+
+sealed partial class ControllerWindow
+{
+    SplitUiMeasurements? measurements;
+
+    void PrepareMeasurement()
+    {
+        var probe = new SplitUiMeasurements(Program.Started);
+        measurements = probe;
+        canvas.FrameDrawn += probe.Drawn;
+    }
+
+    void StartDiagnostics()
+    {
+        if(DashboardLab){_ = RunDashboardSmokeAsync();return;}
+        var option = Array.FindIndex(arguments, arg => arg is "--smoke" or "--measure");
+        if (option < 0 || option + 1 >= arguments.Length) return;
+        var report = arguments[option + 1];
+        if (arguments[option] == "--smoke")
+        {
+            var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
+            timer.Tick += (_, _) =>
+            {
+                timer.Stop();
+                try { Smoke(report); }
+                catch (Exception error)
+                {
+                    File.WriteAllText(report, error.ToString());
+                    Environment.ExitCode = 1;
+                }
+                Close();
+            };
+            timer.Start();
+            return;
+        }
+        if (measurements is not { } probe) return;
+        var index = -30; // Allow both frameworks to settle before recording.
+        var schedule = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(17) };
+        schedule.Tick += (_, _) =>
+        {
+            if (index == SplitUiMeasurements.Samples)
+            {
+                schedule.Stop();
+                File.WriteAllText(report, probe.Report("Avalonia"));
+                Close();
+                return;
+            }
+            if (index >= 0)
+            {
+                if (index == 0) probe.CaptureIdle();
+                var weights = SplitUiMeasurements.SampleRatio(index);
+                probe.MeasureUpdate(() => ApplyRatio(true, weights, true));
+            }
+            index++;
+        };
+        schedule.Start();
+    }
+
+    void CheckDiscoveryRows(DesktopReceiver saved)
+    {
+        var known = new ReceiverDiscovery.Candidate(System.Net.IPAddress.Parse(saved.Address), saved.DeviceId!, saved.Fingerprint, saved.Platform, true);
+        var moved = known with { Address = System.Net.IPAddress.Parse("192.0.2.22"), Fingerprint = known.Fingerprint.ToUpperInvariant() };
+        foreach (var candidate in new[] { known, moved, known with { CanPair = false } })
+        {
+            var row = DiscoveryResultRow(candidate, _ => throw new InvalidOperationException("Saved receiver was selectable"));
+            if (row.Children.OfType<Button>().Any() || row.Children.Last() is not TextBlock { Focusable: false } status ||
+                status.Text != T("已匹配", "Paired"))
+                throw new InvalidOperationException("Saved receiver must have a static paired label");
+        }
+        foreach (var candidate in new[] { known with { Fingerprint = "new-key" }, known with { DeviceId = "new-device" } })
+        {
+            ReceiverDiscovery.Candidate? selected = null;
+            var row = DiscoveryResultRow(candidate, item => selected = item);
+            var button = row.Children.OfType<Button>().Single();
+            if (!button.IsEnabled || !Equals(button.Content, T("匹配", "Match")))
+                throw new InvalidOperationException("A new identity at a saved IP must be matchable");
+            button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            if (selected != candidate) throw new InvalidOperationException("Match did not select the new receiver");
+        }
+    }
+
+    async Task CheckPairingDialogAsync(DesktopReceiver saved)
+    {
+        var scans = 0;
+        var known = new ReceiverDiscovery.Candidate(System.Net.IPAddress.Parse(saved.Address), saved.DeviceId!, saved.Fingerprint, saved.Platform, true);
+        var other = new ReceiverDiscovery.Candidate(System.Net.IPAddress.Parse("192.0.2.19"), "other", "other-key", "windows", true);
+        var closed = ShowReceiverDialogAsync(null, (_, progress) =>
+        {
+            scans++;
+            progress.Report(known);
+            return Task.FromResult(new[] { known, other, known });
+        });
+        var dialog = OwnedWindows.Single();
+        IEnumerable<T> Visible<T>() where T : Control => dialog.GetVisualDescendants().OfType<T>().Where(c => c.IsEffectivelyVisible);
+        Button FindButton(string text) => Visible<Button>().Single(b => Equals(b.Content, text));
+        async Task Click(string text)
+        {
+            FindButton(text).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+        }
+        void Capture(string suffix)
+        {
+            var index = Array.IndexOf(arguments, "--snapshot");
+            if (index < 0 || index + 1 >= arguments.Length) return;
+            var path = arguments[index + 1];
+            using var image = new Avalonia.Media.Imaging.RenderTargetBitmap(Avalonia.PixelSize.FromSize(dialog.ClientSize, dialog.RenderScaling),
+                new Avalonia.Vector(96 * dialog.RenderScaling, 96 * dialog.RenderScaling));
+            image.Render(dialog);
+            image.Save(Path.Combine(Path.GetDirectoryName(path) ?? "", Path.GetFileNameWithoutExtension(path) + suffix + ".png"));
+        }
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            if (scans != 0) throw new InvalidOperationException("Opening the receiver dialog triggered discovery");
+            await Click(T("扫描局域网", "Scan local network"));
+            await Click(T("重新扫描", "Scan again"));
+            if (scans != 2 || Visible<TextBlock>().Count(t => t.Text == T("已匹配", "Paired")) != 1)
+                throw new InvalidOperationException("Repeat scan lost or duplicated the paired label");
+            Capture("-scan");
+            await Click(T("匹配", "Match"));
+            var boxes = Visible<TextBox>().ToArray();
+            if (boxes.Length != 6 || boxes.Any(b => b.PasswordChar != '\0') || pairingCode.PasswordChar != '\0')
+                throw new InvalidOperationException("Pairing digits should be visible");
+            const string sample = "072416";
+            boxes[0].Text = sample;
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            if (string.Concat(boxes.Select(b => b.Text)) != sample || !FindButton(T("完成配对", "Complete pairing")).IsEnabled)
+                throw new InvalidOperationException("Six-digit paste did not preserve leading zero or enable explicit confirmation");
+            Capture("-pairing");
+            await Click(T("返回", "Back"));
+            if (boxes.Any(b => !string.IsNullOrEmpty(b.Text)) || scans != 2)
+                throw new InvalidOperationException("Back must clear the code and retain scan results");
+        }
+        finally { dialog.Close(); await closed; }
+    }
+
+    async Task RunDashboardSmokeAsync()
+    {
+        var report=arguments[Array.IndexOf(arguments,"--dashboard-smoke")+1];
+        try
+        {
+            const string testAddress="192.0.2.18", testIdentity="dashboard-identity";
+            var remoteMode=new Mode(1080,1920,60);
+            var physical=new DisplayInfo("primary",64,114,remoteMode,[remoteMode],Active:true,Primary:true);
+            var split=DisplaySplitPlan.Create(physical,1,2);
+            var regions=split.Calculate(remoteMode).Select(region=>new DisplayInfo($"primary~{region.Id}",64,57,new Mode(region.Width,region.Height,60),[new Mode(region.Width,region.Height,60)],
+                Active:true,X:region.X,Y:region.Y,Number:region.Id,Parent:physical.Connector,RegionId:region.Id.ToString())).ToArray();
+            var layout=new PublishedLayout(split,regions.ToDictionary(region=>region.Number,region=>region.RegionId!),1);
+            var config=new ReceiverConfig("test",1,T("会议室副屏","Meeting room"),[layout],[],"test-1",CanRotate:true,CanShare:true);
+            var receiver=new DesktopReceiver(testAddress,testIdentity,"mock","android",true,true,[physical],[new DesktopOutput("primary~1","streaming",null,false),new DesktopOutput("primary~4","in_use",null,true)],null,Online:true,Config:config,Generation:1,Published:regions,SavedCount:1);
+            var rows=regions.Select((region,index)=>new DesktopDisplayRow(region.Connector,testAddress,testIdentity,config.Name,region,index==0?T("上区","Top"):T("下区","Bottom"),"1080 × 960\n60 Hz","1080 × 960",
+                index==0?T("已连接","Connected"):T("其他电脑使用中","In use by another PC"),index==0?"#76EAD4":"#ffce89",index==0?T("释放","Release"):T("详情","Details"),index==0?"region-release":"details",index==0,index==0,index==0,index==0,false)).ToArray();
+            var model=new DesktopDashboard(rows,false,true,false,true,null,false,"Disconnect all",true,true,false,[],0,T("上区 · 已连接","Top · Connected"),"",false,T("已选 1 路","1 selected"));
+            ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));
+            CheckDiscoveryRows(receiver);
+            if (OperatingSystem.IsWindows()) await CheckPairingDialogAsync(receiver);
+            var entry=devices.Single();
+            await FocusReceiverAsync(entry);
+            if(connectPlan.Content?.ToString()!=T("排列屏幕","Arrange displays")||!disconnectReceiver.IsVisible||!receiverOptions.IsVisible||displayedRows.Count!=2||displayedRows["primary~4"].Box.IsEnabled)
+                throw new InvalidOperationException("The shared region controls were inconsistent");
+            var firstGroup=groups.Single();detailKey=firstGroup.Id;RenderDashboard();
+            if(!groupsShown[firstGroup.Id].Detail.IsEffectivelyVisible || groupsShown[firstGroup.Id].Children.Count!=2 ||
+               !displayedRows[rows[0].Key].Box.IsEnabled || groups.Single().Live!=1 || groups.Single().Selected!=1)
+                throw new InvalidOperationException("Shared details, confirmed streams or available region controls were inconsistent");
+            detailKey=null;RenderDashboard();
+            if(arguments.Contains("--narrow")){Width=760;Height=570;}
+            var capture=Array.IndexOf(arguments,"--snapshot");
+            async Task Snapshot(string suffix)
+            {
+                await Task.Delay(190);
+                if(capture<0||capture+1>=arguments.Length)return;
+                using var image=new Avalonia.Media.Imaging.RenderTargetBitmap(Avalonia.PixelSize.FromSize(ClientSize,RenderScaling),new Avalonia.Vector(96*RenderScaling,96*RenderScaling));
+                image.Render(this);var path=arguments[capture+1];image.Save(Path.Combine(Path.GetDirectoryName(path)??"",Path.GetFileNameWithoutExtension(path)+suffix+".png"));
+            }
+            await Snapshot("-device");
+            if(narrow!=arguments.Contains("--narrow"))throw new InvalidOperationException("Unexpected responsive layout");
+            var freeRow=rows[1] with{Checkable=true,Available=true,Status="Ready",Action="region-connect"};
+            var freeReceiver=receiver with{Outputs=[receiver.Outputs[0]]};
+            ApplyDashboardReply(new DesktopReply([freeReceiver],Dashboard:model with{Rows=[rows[0],freeRow]}));
+            if(groupsShown[firstGroup.Id].Box.IsChecked!=null || !displayedRows[freeRow.Key].Box.IsEnabled)
+                throw new InvalidOperationException("Partially selected shared monitor must have a mixed checkbox");
+            ApplyDashboardReply(new DesktopReply([freeReceiver with{Online=false}],Dashboard:model with{Rows=[rows[0] with{Available=false},freeRow with{Available=false}]}));
+            if(displayedRows[freeRow.Key].Box.IsEnabled||!displayedRows[rows[0].Key].Box.IsEnabled)throw new InvalidOperationException("Offline rows may only be unchecked");
+            var tempRows=new[]{rows[0] with{SessionOverride="released",Running=false,Action="region-connect"},freeRow with{SessionOverride="temporary",Running=true,Action="region-release"}};
+            ApplyDashboardReply(new DesktopReply([freeReceiver with{Outputs=[new DesktopOutput(regions[1].Connector,"streaming",null,false)]}],Dashboard:model with{Rows=tempRows,MainActionDisconnect=false}));
+            if(mainAction!=PrimaryAction.Arrange||planChanges.IsVisible||groupsShown[firstGroup.Id].Children[1].Status.Text!=T("临时连接","Temporary"))
+                throw new InvalidOperationException("Temporary use must not prompt a plan reversal");
+            var waiting=receiver with {Outputs=[receiver.Outputs[0] with{State="rendering_unverified"},receiver.Outputs[1]]};
+            ApplyDashboardReply(new DesktopReply([waiting],Dashboard:model));
+            if(groups.Single().Live!=0||liveNumber.Text!="0"||retries.Length!=0)throw new InvalidOperationException("Unconfirmed decoding counted as playback");
+            var legacyRegions=regions.Select(item=>item with {RegionId=null}).ToArray();
+            var legacy=receiver with {Config=config with {Name=T("小米 6","Mi 6"),Layouts=[]},Published=null,SplitDisplays=legacyRegions,SavedSplit=split,SavedCount=2,
+                Outputs=legacyRegions.Select(item=>new DesktopOutput(item.Connector,"streaming",null,false,WindowsMode:item.Current,StreamMode:item.Current)).ToArray()};
+            DesktopReceiver Whole(string address,string platform,string name,Mode mode,string connector)
+            {
+                var panel=physical with{Connector=connector,Current=mode,Modes=[mode]};
+                return new DesktopReceiver(address,"test-"+address,"test-"+address,platform,true,true,[panel],
+                    [new DesktopOutput(connector,"streaming",null,false,WindowsMode:mode,StreamMode:mode)],null,Online:true,Config:config with{Layouts=[],Name=name},Generation:2,SavedCount:1);
+            }
+            var pc=Whole("192.0.2.19","linux",T("办公桌副屏","Office display"),new Mode(1920,1080,60),"DP-1");
+            var phone=Whole("192.0.2.20","android",T("红米手机","Redmi"),new Mode(1080,2160,60),"primary");
+            var devicesForTest=new[]{legacy,pc,phone};
+            var wholeRows=devicesForTest.Select(item=>rows[0] with{Key=item.Address+"|"+item.Displays[0].Connector,Address=item.Address,Fingerprint=item.Fingerprint,
+                Display=item.Displays[0],DisplayLabel=item.Displays[0].Connector,Action="details",Details=Metric(item.Displays[0].Current)}).ToArray();
+            var healthy=model with {Rows=wholeRows,RetainCount=4};
+            await ShowAllDisplaysAsync();ApplyDashboardReply(new DesktopReply(devicesForTest,Dashboard:healthy));
+            if(groups.Length!=3 || groups.Sum(item=>item.Live)!=4 || displayedRows.Count!=3 || groups[0].Selected!=2 ||
+                groupsShown[groups[0].Id].Children.Any(item=>item.Box.IsVisible) || mainAction!=PrimaryAction.Arrange)
+                throw new InvalidOperationException("Legacy split must have two routes with one physical checkbox");
+            await Snapshot("");
+            var failing=legacy with {Outputs=[legacy.Outputs[0],legacy.Outputs[1] with {State="error",Error=T("未收到首帧","First frame missing"),Retryable=true}]};
+            ApplyDashboardReply(new DesktopReply([failing,pc,phone],Dashboard:healthy with{MainActionDisconnect=false,RetainCount=3}));
+            if(retries.Length!=1 || retries[0].Connector!=legacyRegions[1].Connector || retries[0].Action!="retry-output" || mainAction!=PrimaryAction.Retry || groups[0].Live!=1)
+                throw new InvalidOperationException("Retry targeted a healthy output or an entire receiver");
+            await Snapshot("-retry");
+            var originalRetry=retries.Single();
+            ApplyDashboardReply(new DesktopReply([failing with{Generation=2},pc,phone],Dashboard:healthy with{MainActionDisconnect=false,RetainCount=3}));
+            if(LatestRetry(originalRetry)?.Generation!=2 || LatestRetry(originalRetry with{RowKey="different"})!=null || LatestRetry(originalRetry with{Edid="other"})!=null)
+                throw new InvalidOperationException("Retry did not revalidate the route against the latest generation");
+            pendingRetry=retries.Single();connectingPlan=true;RenderDashboard();
+            if(groupsShown[groups[0].Id].Children[1].Status.Text!=T("正在重试…","Retrying…") || connectPlan.Content?.ToString()!=T("取消连接","Cancel connection"))
+                throw new InvalidOperationException("Retry progress or cancellation is missing");
+            pendingRetry=null;connectingPlan=false;
+            ApplyDashboardReply(new DesktopReply([failing,pc,phone],Dashboard:healthy with{MainActionDisconnect=false,RetainCount=2,RemovedOutputs=[phone.Config!.Name]}));
+            if(!retryOnly.IsVisible||mainAction!=PrimaryAction.Apply||!planHint.Text!.Contains(phone.Config.Name)||!compactSummary.Text!.Contains(T("需处理","failed")))
+                throw new InvalidOperationException("A retry masked a pending disconnect or saved plan action");
+            displayFilter=DisplayFilter.Attention;RenderDashboard();
+            if(groupsShown.Count!=1||!selectionNote.IsVisible||displayedRows.Count!=1)throw new InvalidOperationException("Filtering changed plan scope");
+            displayFilter=DisplayFilter.All;
+            ApplyDashboardReply(new DesktopReply(devicesForTest,Dashboard:healthy with{Dirty=true,Rows=[wholeRows[0],wholeRows[1],wholeRows[2] with{Checked=false}],RemovedOutputs=[phone.Config!.Name],RetainCount=3}));
+            if(!savePlan.IsVisible||!undoSelection.IsVisible||mainAction!=PrimaryAction.Apply||!planHint.Text!.Contains(phone.Config!.Name))throw new InvalidOperationException("Draft impact not shown");
+            if(narrow){planExpanded=true;UpdateCompactPanel();}
+            await Snapshot("-draft");
+            if(narrow){planExpanded=false;UpdateCompactPanel();}
+            ApplyDashboardReply(new DesktopReply([],Dashboard:healthy with{Rows=[],Active=false,MainActionDisconnect=false}));
+            if(groupsShown.Count!=0||!emptyPanel.IsEffectivelyVisible||connectPlan.IsVisible)throw new InvalidOperationException("First-use view unavailable");
+            await Snapshot("-first");
+            ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));await FocusReceiverAsync(devices.Single());
+            desktopSettings=new DesktopSettings(chinese?"zh-CN":"en",false,true,true,"ScreenBridge",testAddress,testIdentity,false,"balanced",false,120,true,false,true,"","",true,false,"0.4.3-desktop.7","",false,null,false,null,[],null);
+            workspace.Content=BuildSettingsPage(()=>{});
+            foreach(var index in new[]{0,3,1,2})
+            {
+                await ChooseSettingsTab(index);
+                if(settingsPage?.Content is not Avalonia.Controls.StackPanel {Children.Count:>0}||settingsTabs.Count(tab=>Equals(tab.Background,SelectedBrush))!=1 || !Equals(settingsTabs[index].Background,SelectedBrush))
+                    throw new InvalidOperationException("Settings navigation lost selected section");
+                if(index is 0 or 3 && !narrow)await Snapshot("-settings-"+index);
+            }
+            workspace.Content=dashboardPage;
+            await VerifyReceiverWorkspaceAsync(Snapshot);
+            ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));await FocusReceiverAsync(devices.Single());
+            var other=physical with {Connector="DP-2",Current=new Mode(2560,1440,60),EdidSha256="other"};
+            var localDraft=DisplaySplitPlan.Create(physical,1,3);
+            ApplyDashboardReply(new DesktopReply([receiver with {Displays=[physical,other],SavedPlans=[localDraft]}],Dashboard:model));
+            await OpenReceiverSettingsAsync(devices.Single(),other);
+            if(activeDisplay?.Connector!="DP-2" || mode.Width!=2560)throw new InvalidOperationException("Receiver settings opened the wrong physical display");
+            if(loadSplitDraft.IsVisible)throw new InvalidOperationException("Draft for a different display was offered");
+            preset.SelectedIndex=SplitLayoutPresets.Sizes.Length;
+            columnRatio.Text="1:2:1";rowRatio.Text="1:1";
+            if(visibleRows.Count!=6 || columnPixels.Text!="640 / 1280 / 640 px" || rowPixels.Text!="720 / 720 px")
+                throw new InvalidOperationException("Live custom layout did not follow the selected physical display");
+            await Task.Delay(180);
+            var splitCapture=Array.IndexOf(arguments,"--split-snapshot");
+            if(splitCapture>=0 && splitCapture+1<arguments.Length)
+            {
+                using var image=new Avalonia.Media.Imaging.RenderTargetBitmap(Avalonia.PixelSize.FromSize(ClientSize,RenderScaling),new Avalonia.Vector(96*RenderScaling,96*RenderScaling));
+                image.Render(this);image.Save(arguments[splitCapture+1]);
+            }
+            columnCount.SelectedIndex=3;
+            if(plan?.Slots.Length!=8 || validForPlayback || !save.IsEnabled || !layoutStatus.Text!.Contains("3 × 3"))
+                throw new InvalidOperationException("Older receivers must allow a larger draft without applying it");
+            SwitchScreen(physical);
+            if(plan?.Slots.Length!=2||!scopeSelector.IsVisible||!validForPlayback)throw new InvalidOperationException("Published regions failed to load");
+            if(!loadSplitDraft.IsVisible)throw new InvalidOperationException("Missing local draft on a published screen");
+            LoadLocalSplitDraft();
+            if(visibleRows.Count!=3||receiver.Config?.Layouts?[0].Plan.Slots.Length!=2)throw new InvalidOperationException("Local draft modified the published layout");
+            ApplyDashboardReply(new DesktopReply([receiver with {Config=config with {Revision=2,Name="Remote edit"}}],Dashboard:model));
+            if(string.IsNullOrEmpty(sharedNotice.Text)||applySplitPlan.IsEnabled)throw new InvalidOperationException("Stale editor did not block publishing");
+            File.WriteAllText(report,"PASS: dashboard, paired scan labels and new receiver actions, visible pairing digits on Windows, retry isolation, filters, unified device editor, inline confirmation, rotation and timeout, two same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
+        }
+        catch(Exception error){File.WriteAllText(report,error.ToString());Environment.ExitCode=1;}
+        finally {Close();}
+    }
+
+    async Task VerifyReceiverWorkspaceAsync(Func<string,Task> snapshot)
+    {
+        var wide=new Mode(1920,1080,60);var small=new Mode(1366,768,60);
+        var first=new DisplayInfo("DP-1",500,280,wide,[wide],Active:true,EdidSha256:"same-panel",SharedEdid:true);
+        var second=first with{Connector="DP-2",Current=small,Modes=[small]};
+        var config=new ReceiverConfig("workspace",7,T("办公桌副屏","Office display"),[],[],"sync",CanRotate:true,CanShare:true,MaxGridAxis:8);
+        var device=new DesktopReceiver("192.0.2.18","mock-device","workspace","linux",false,true,[first,second],
+            [new DesktopOutput("DP-2","in_use",null,true)],null,Online:true,Config:config,Generation:3,IdleSeconds:300);
+        DesktopDisplayRow Row(DisplayInfo d)=>new(d.Connector,device.Address,device.Fingerprint,"Debian",d,d.Connector,Metric(d.Current),"",T("可用","Available"),"#76ead4",T("详情","Details"),"details",false,true,true,false,false);
+        var page=new DesktopDashboard([Row(first),Row(second)],false,false,false,true,null,false,"",false,false,false,[],0,"","",false);
+        DesktopReply State(DesktopReceiver r)=>new([r],Dashboard:page);
+        ApplyDashboardReply(State(device with{Outputs=[]}));await ShowAllDisplaysAsync();displayFilter=DisplayFilter.Available;RenderDashboard();
+        var source=groupsShown.Values.Single(g=>g.Model.Panel?.Connector=="DP-2");detailKey=source.Model.Id;RenderDashboard();
+        var originalContent=workspace.Content;
+        await OpenReceiverSettingsAsync(devices.Single(),source.Model.Panel,source.Details);
+        ApplyDashboardReply(State(device));
+        if(workspace.Content!=originalContent||displayPage.IsVisible||!settingsWorkspace.IsVisible||activeDisplay?.Connector!="DP-2"||OwnedWindows.Count!=0)
+            throw new InvalidOperationException("Device details did not open the exact parent inline");
+        columnRatio.Text="1:1";
+        if(columnPixels.Text!="682 / 684 px" || applySplitPlan.IsEnabled || !save.IsEnabled || !Occupied)throw new InvalidOperationException("Occupied display became writable");
+        var capable=config with{LayoutApproval=true,RegionCapacity=4};
+        ApplyDashboardReply(State(device with{Config=capable}));
+        if(!sharedLayout || !applySplitPlan.IsEnabled || MakeRequest(ChangeKind.Layout,EditorReceiver!)?.Action!="config-request" ||
+            !Equals(applySplitPlan.Content,T("请求更改","Request change")))throw new InvalidOperationException("Occupied display must require the current user's approval");
+        var pending=new LayoutChange("review","DP-2","pending",plan,false,false,true,false,1,["DP-2~1","DP-2~2"],["DP-2"],0,60,["DP-2~1","DP-2~2"]);
+        ApplyDashboardReply(State(device with{Config=capable with {Changes=[pending]},Outputs=[new("DP-2","streaming",null,false)]}));
+        if(!changeBar.IsVisible||applySplitPlan.IsEnabled||!changeBar.GetLogicalDescendants().OfType<Button>().Any(b=>Equals(b.Content,T("同意并重连","Allow & reconnect"))))throw new InvalidOperationException("Missing owner consent");
+        var restore=changeBar.GetLogicalDescendants().OfType<CheckBox>().ToArray();
+        if(restore.Length!=2)throw new InvalidOperationException("Missing reconnect choices");
+        restore[1].IsChecked=false;
+        if(!restoreChoices["review"].SetEquals(["DP-2~1"]))throw new InvalidOperationException("Could not leave a region free");
+        await snapshot("-approval");
+        ApplyDashboardReply(State(device));
+        if(changeBar.IsVisible||applySplitPlan.IsEnabled)throw new InvalidOperationException("Dismissed approval still active");
+        StoreLocalDraft();SwitchScreen(first);columnRatio.Text="1:2";
+        if(columnPixels.Text!="640 / 1280 px"||!applySplitPlan.IsEnabled||loadSplitDraft.IsVisible)throw new InvalidOperationException("Draft or occupancy leaked between duplicate EDIDs");
+        await snapshot("-receiver");
+        ApplyDashboardReply(State(device with{Config=capable}));
+        columnRatio.Text="1:1";rowRatio.Text="1:1";
+        if(plan?.Slots.Length!=4 || !validForPlayback || !sharedLayout || !applySplitPlan.IsEnabled)throw new InvalidOperationException("Independent grid incorrectly limited to two enabled regions");
+        await snapshot("-four");
+        columnRatio.Text="1:2";rowRatio.Text="1";ApplyDashboardReply(State(device));
+        await SetShare(true);await ReviewChange(ChangeKind.Layout);
+        if(!layoutNotice.IsVisible||layoutBar.IsVisible||pendingChange?.Command?.Action!="config-publish"||OwnedWindows.Count!=0)throw new InvalidOperationException("Missing inline publish preview");
+        await snapshot("-publish");
+        ApplyDashboardReply(State(device with{Outputs=[new("DP-1~1","in_use",null,true)]}));
+        if(layoutNotice.IsVisible||applySplitPlan.IsEnabled)throw new InvalidOperationException("New occupation did not invalidate confirmation");
+        ApplyDashboardReply(State(device));
+        receiverName.Text=T("桌面副屏","Desk monitor");standby.SelectedIndex=1;
+        await ReviewChange(ChangeKind.Device);
+        if(pendingChange?.Command is not {Action:"config-save",Plan:null,Number:120} ||!deviceNotice.IsVisible)throw new InvalidOperationException("Device info carried a layout");
+        CancelReview();
+        void Accept(DesktopReceiver next,ChangeKind kind,bool kept=false)
+        {writingEditor=true;try{AcceptEditorReply(State(next),kind,kept);}finally{writingEditor=false;}}
+        device=device with {Config=config with{Revision=8,Name=receiverName.Text!},IdleSeconds=120};
+        Accept(device,ChangeKind.Device);
+        if(DeviceDirty||!ScreenDirty||columnPixels.Text!="640 / 1280 px"||!sharedLayout||staleEditor)throw new InvalidOperationException("Saving device info lost a pending grid");
+        SwitchScreen(second);if(columnPixels.Text!="682 / 684 px"||staleEditor)throw new InvalidOperationException("Switching ports lost edits");
+        SwitchScreen(first);PreviewAngle(90);
+        if(mode.Width!=1080||rowPixels.Text!="640 / 1280 px"||!tryDirection.IsEnabled||applySplitPlan.IsEnabled)throw new InvalidOperationException("Rotation preview did not transform pixels");
+        await ReviewChange(ChangeKind.Direction);if(pendingChange?.Command?.Number!=90)throw new InvalidOperationException("Wrong trial angle");CancelReview();
+        var decision=WaitForDirectionAsync(2);
+        await snapshot("-trial");
+        if(!turnNotice.IsVisible||OwnedWindows.Count!=0 || splitFields.IsEnabled || await decision || turnNotice.IsVisible)throw new InvalidOperationException("Trial timeout was not inline");
+        Accept(device,ChangeKind.Direction);
+        if(mode!=wide||columnPixels.Text!="640 / 1280 px")throw new InvalidOperationException("Rollback lost screen draft");
+        PreviewAngle(90);var keep=WaitForDirectionAsync(10);trialDecision!.TrySetResult(true);if(!await keep)throw new InvalidOperationException("Keep direction failed");
+        var turned=first with{Current=new Mode(1080,1920,60),Rotation=90};
+        device=device with{Displays=[turned,second],Config=device.Config! with{Revision=9},Generation=4};
+        Accept(device,ChangeKind.Direction,true);
+        if(TurnPending||!ScreenDirty||mode!=turned.Current||rowPixels.Text!="640 / 1280 px")throw new InvalidOperationException("Orientation confirmation committed or lost the preview");
+        var layout=new PublishedLayout(plan!,new Dictionary<int,string>{{1,"a"},{2,"b"}},10);
+        device=device with {Config=device.Config! with{Revision=10,Layouts=[layout]},Generation=5};
+        Accept(device,ChangeKind.Layout);
+        if(ScreenDirty||!sharedLayout||!editingReceiver||!settingsWorkspace.IsVisible)throw new InvalidOperationException("Publish navigated away or lost its result");
+        preset.SelectedIndex=0;
+        if(MakeRequest(ChangeKind.Layout,device)?.Action!="config-clear")throw new InvalidOperationException("Restoring a published screen did not use the receiver clear command");
+        RestorePreviousGrid();
+        if(plan?.Slots.Length!=2 || !sharedLayout)throw new InvalidOperationException("Undo did not restore the two published regions");
+        rowRatio.Text="1:";SwitchScreen(second);if(activeDisplay?.Connector!="DP-1"||save.IsEnabled||applySplitPlan.IsEnabled)throw new InvalidOperationException("Invalid ratio was submitted or silently discarded");
+        rowRatio.Text="1:1";ApplyDashboardReply(State(device with{Online=false}));
+        if(!save.IsEnabled||applySplitPlan.IsEnabled)throw new InvalidOperationException("Offline editor actions inconsistent");
+        ApplyDashboardReply(State(device with{Displays=[second],Generation=6}));
+        if(!MissingScreen||!staleEditor||applySplitPlan.IsEnabled||!save.IsEnabled||activeDisplay?.Connector!="DP-1")throw new InvalidOperationException("Unplug reassigned an edit");
+        await snapshot("-unplugged");
+        ApplyDashboardReply(State(device with{Generation=7,Outputs=[]}));RebaseEditor();
+        if(staleEditor||!ScreenDirty||rowPixels.Text!="960 / 960 px")throw new InvalidOperationException("Review on latest failed");
+        await ReturnFromSettingsAsync();
+        if(editingReceiver||!displayPage.IsVisible||detailKey!=source.Model.Id||displayFilter!=DisplayFilter.Available||workspace.Content!=originalContent)throw new InvalidOperationException("Return lost filter, detail, or page");
+        await OpenReceiverSettingsAsync(devices.Single());
+        if(activeDisplay?.Connector!="DP-1" || rowPixels.Text!="960 / 960 px")throw new InvalidOperationException("The selected screen or draft was lost on return");
+        await ReturnFromSettingsAsync();
+    }
+
+    void Smoke(string report)
+    {
+        if (plan is null || canvas.Bounds.Width < 100 || visibleRows.Count != 2 || plan.Calculate(mode)[0].Width != 640)
+            throw new InvalidOperationException("Default receiver and rendered 1:2 layout did not load.");
+        var screenshot = Array.IndexOf(arguments, "--snapshot");
+        if (screenshot >= 0 && screenshot + 1 < arguments.Length)
+        {
+            using var image = new Avalonia.Media.Imaging.RenderTargetBitmap(Avalonia.PixelSize.FromSize(ClientSize, RenderScaling),
+                new Avalonia.Vector(96 * RenderScaling, 96 * RenderScaling));
+            image.Render(this);
+            image.Save(arguments[screenshot + 1]);
+        }
+        var oldRow = visibleRows[1];
+        columnRatio.Text = "0:2";
+        EditRatio(true);
+        if (save.IsEnabled || plan.Calculate(mode)[0].Width != 640)
+            throw new InvalidOperationException("Malformed ratio changed the last valid layout.");
+        columnRatio.Text = "2：4";
+        EditRatio(true);
+        if (!save.IsEnabled || preset.SelectedIndex != 2)
+            throw new InvalidOperationException("Equivalent ratio failed to restore the preset.");
+        ApplyRatio(true, [1, 1], true);
+        if (columnPixels.Text != "960 / 960 px" || !ReferenceEquals(oldRow, visibleRows[1]))
+            throw new InvalidOperationException("Moving the divider did not update dimensions in place.");
+        preset.SelectedIndex = 6;
+        if (visibleRows.Count != 9) throw new InvalidOperationException("Nine-grid did not load.");
+        SelectRegion(1, false);
+        SelectRegion(4, true);
+        EditRegions(true);
+        if (visibleRows.Count != 8) throw new InvalidOperationException("Selected regions did not merge.");
+        EditRegions(false);
+        if (visibleRows.Count != 9) throw new InvalidOperationException("Merged region did not separate.");
+        preset.SelectedIndex=0;
+        preset.SelectedIndex=SplitLayoutPresets.Sizes.Length;
+        if(!rowRatio.IsEnabled || !columnRatio.IsEnabled || preset.SelectedIndex!=7)throw new InvalidOperationException("Custom mode did not unlock both axes from full screen");
+        columnRatio.Text="1:";
+        if(save.IsEnabled || visibleRows.Count!=1)throw new InvalidOperationException("Incomplete input changed the grid");
+        rowRatio.Text="1：1";
+        if(save.IsEnabled || visibleRows.Count!=2 || rowPixels.Text!="540 / 540 px")throw new InvalidOperationException("Invalid column blocked a valid row edit");
+        columnRatio.Text="0.5 : 1 : 0.5";
+        if(!save.IsEnabled || visibleRows.Count!=6 || columnPixels.Text!="480 / 960 / 480 px" || (int?)columnCount.SelectedItem!=3 || (int?)rowCount.SelectedItem!=2)
+            throw new InvalidOperationException("Pasted ratios did not create a 3 by 2 grid");
+        rowRatio.Text="1";columnRatio.Text="1";
+        if(visibleRows.Count!=1 || preset.SelectedIndex!=7)throw new InvalidOperationException("Custom mode was lost during typing");
+        columnCount.SelectedIndex=7;rowCount.SelectedIndex=7;
+        if(visibleRows.Count!=64 || !visibleRows.ContainsKey(64) || columnRatio.Text!="1:1:1:1:1:1:1:1")throw new InvalidOperationException("8x8 count controls failed");
+        columnRatio.Text="1:1:1:1:1:1:1:1:1";
+        if(save.IsEnabled || visibleRows.Count!=64)throw new InvalidOperationException("Oversized grid was accepted");
+        preset.SelectedIndex=6;
+        columnRatio.Text = "1:";
+        EditRatio(true);
+        receivers.SelectedIndex = 1;
+        if (mode.Width != 1366 || mode.Height != 768 || visibleRows.Count != 2)
+            throw new InvalidOperationException("Selecting another receiver did not load its own preview.");
+        receivers.SelectedIndex = 0;
+        if (!save.IsEnabled || visibleRows.Count != 9)
+            throw new InvalidOperationException("Switching away during an invalid edit lost the last valid plan.");
+        SmokeDashboardUpdates();
+        File.WriteAllText(report, "PASS: Avalonia live custom ratios from full screen, 8x8, invalid input, merging, receiver switching and in-place dashboard updates.");
+    }
+
+    void SmokeDashboardUpdates()
+    {
+        const string address = "192.0.2.20", id = "dashboard-test";
+        var entry = new ReceiverEntry(id, address, "linux", false, 1920, 1080, "test-fingerprint", Paired: true);
+        devices.Add(entry);
+        inventory[id] = new DesktopReceiver(address, entry.Fingerprint!, id, entry.Platform, false, false, [], [], null, Online: true);
+        RenderReceiverNavigation();
+        var nav = receiverNavigation[id];
+
+        var row = new DesktopDisplayRow("test-row", address, entry.Fingerprint!, "Debian", null, "DP-1",
+            "1920 × 1080", "Decoder starting", "Starting", "#A4B9D3", "Details", "details",
+            false, true, true, false, false);
+        RenderRows([row]);
+        var view = displayedRows[row.Key];
+        var updatedRow = row with { OutputText = "1366 × 768", Details = "Decoder ready", Status = "Connected", StatusColor = "#76EAD4", Checked = true };
+        RenderRows([updatedRow]);
+        receiverFilter = address;
+        inventory[id] = inventory[id] with { Outputs = [new DesktopOutput("DP-1", "streaming", null, false)], Requested = true };
+        RenderReceiverNavigation();
+        if (!ReferenceEquals(view, displayedRows[row.Key]) || view.Box.IsChecked != true || view.Model != updatedRow ||
+            !ReferenceEquals(nav, receiverNavigation[id]) || nav.Disconnect?.IsEnabled != true || !Equals(nav.Button.Background, SelectedBrush))
+            throw new InvalidOperationException("A dashboard update replaced a stable control or failed to refresh its state.");
+    }
+}

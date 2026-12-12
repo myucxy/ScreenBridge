@@ -82,6 +82,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private String language;
     private boolean landscape;
     private boolean awaitingOrientation;
+    private String lastRotation = "";
     private float gestureX, gestureY;
     private boolean edgeGesture;
 
@@ -109,20 +110,29 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         foreground = true;
         int viewSession = session = ++nextSession;
         var display = settledDisplayMode();
-        playerReady = player.available(display);
-        WORKER.execute(() -> agent.start(viewSession, display));
+        playerReady = false;
+        WORKER.execute(() -> {
+            var negotiated = player.negotiate(display);
+            agent.start(viewSession, negotiated);
+            playerReady = negotiated != null && negotiated.decoders() > 0;
+        });
         if (awaitingOrientation) main.postDelayed(orientationTimeout, 1_500);
         polling = WORKER.scheduleWithFixedDelay(() -> {
             var next = agent.snapshot(viewSession);
+            var rotation = agent.rotation(viewSession);
             var playback = agent.playback(viewSession, playerReady);
             var secondary = agent.playback(viewSession, playerReady, true);
             runOnUiThread(() -> {
                 if (!foreground || session != viewSession) return;
                 if (!next.equals(snapshot)) {
-                    if (touchPlayback != null && (next.covered() || !touchEpoch.equals(next.epochFor(touchPlayback)))) cancelTouch();
+                    if (touchPlayback != null && (next.masked(touchPlayback) || !touchEpoch.equals(next.epochFor(touchPlayback)))) cancelTouch();
                     snapshot = next;
                     standby.update(snapshot);
                     if (snapshot.busy()) dismissOrientation();
+                }
+                if (rotation != null && !rotation.id().equals(lastRotation)) {
+                    lastRotation = rotation.id();
+                    applyRemoteOrientation(rotation.angle());
                 }
                 updatePlayback(playback, viewSession);
                 updateSecondary(secondary,viewSession);
@@ -186,9 +196,13 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
 
     private void reportDisplay() {
         var mode = settledDisplayMode();
-        playerReady = player.available(mode);
         int viewSession = session;
-        if (foreground && mode != null) WORKER.execute(() -> agent.setDisplay(viewSession, mode));
+        if (mode == null) { playerReady = false; return; }
+        if (foreground) WORKER.execute(() -> {
+            var negotiated = player.negotiate(mode);
+            agent.setDisplay(viewSession, negotiated);
+            playerReady = negotiated.decoders() > 0;
+        });
     }
 
     private ControlAgent.DisplayMode settledDisplayMode() {
@@ -213,7 +227,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         current.getRealMetrics(metrics);
         int widthMm = physicalSize(width, rotated ? metrics.ydpi : metrics.xdpi);
         int heightMm = physicalSize(height, rotated ? metrics.xdpi : metrics.ydpi);
-        return new ControlAgent.DisplayMode(width, height, mode.getRefreshRate(), widthMm, heightMm);
+        return new ControlAgent.DisplayMode(width, height, mode.getRefreshRate(), widthMm, heightMm, current.getRotation() * 90);
     }
 
     private static int physicalSize(int pixels, float dpi) {
@@ -306,6 +320,24 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         setRequestedOrientation(landscape ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         main.removeCallbacks(orientationTimeout);
         if (awaitingOrientation && foreground) main.postDelayed(orientationTimeout, 1_500);
+    }
+
+    @SuppressLint("SourceLockedOrientationActivity")
+    private void applyRemoteOrientation(int angle) {
+        var current = displayMode();
+        if (current == null) return;
+        boolean naturalLandscape = (current.width() >= current.height()) != (current.rotation() % 180 != 0);
+        landscape = naturalLandscape != (angle % 180 != 0);
+        int requested = landscape ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        if (angle >= 180) requested = landscape ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT;
+        dismissOrientation();
+        cancelTouch();
+        standby.setOrientationSelection(landscape);
+        awaitingOrientation = true;
+        playerReady = false;
+        setRequestedOrientation(requested);
+        main.removeCallbacks(orientationTimeout);
+        main.postDelayed(orientationTimeout, 1500);
     }
 
     private void chooseOrientation() {
@@ -421,11 +453,11 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     }
 
     private void updatePlaybackCover() {
-        boolean showStandby = !snapshot.covered() && (currentPlayback == null || currentPlayback.pairing()) &&
+        boolean showStandby = snapshot.sleeping().isEmpty() && (currentPlayback == null || currentPlayback.pairing()) &&
             (secondPlayback==null||secondPlayback.pairing());
         standby.setVisibility(showStandby ? View.VISIBLE : View.GONE);
-        if (connecting != null) connecting.setVisibility(snapshot.covered() ? View.GONE : View.VISIBLE);
-        if (secondConnecting!=null) secondConnecting.setVisibility(snapshot.covered()?View.GONE:View.VISIBLE);
+        if (connecting != null) connecting.setVisibility(snapshot.masked(currentPlayback) ? View.GONE : View.VISIBLE);
+        if (secondConnecting!=null) secondConnecting.setVisibility(snapshot.masked(secondPlayback)?View.GONE:View.VISIBLE);
     }
 
     private Context localized() {
@@ -494,6 +526,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 touchPlayback = secondPlayback;
             }
             if (touchPlayback == null) return true;
+            if (snapshot.masked(touchPlayback)) { cancelTouch(); return true; }
             touchEpoch = snapshot.epochFor(touchPlayback);
             if (touchEpoch.isEmpty()) { cancelTouch(); return true; }
             lastMoveSentMs = 0L;

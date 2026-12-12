@@ -10,7 +10,13 @@ namespace ScreenBridge;
 
 static class ReceiverDiscovery
 {
-    internal sealed record Candidate(IPAddress Address,string DeviceId,string Fingerprint,string? Platform,bool CanPair);
+    internal sealed record Candidate(IPAddress Address,string DeviceId,string Fingerprint,string? Platform,bool CanPair)
+    {
+        // Older local pairings may only have the pinned fingerprint. An IP is not a device identity.
+        internal bool MatchesSavedIdentity(string? fingerprint, string? deviceId) =>
+            !string.IsNullOrEmpty(fingerprint) && StringComparer.OrdinalIgnoreCase.Equals(Fingerprint, fingerprint) &&
+            (deviceId is null || StringComparer.OrdinalIgnoreCase.Equals(DeviceId, deviceId));
+    }
     static readonly HttpRequestOptionsKey<string> PeerFingerprint = new("ScreenBridge.Discovery.PeerFingerprint");
     static readonly HttpClient DiscoveryHttp = new(new HttpClientHandler
     {

@@ -4,7 +4,7 @@ using Microsoft.Win32;
 
 namespace ScreenBridge;
 
-static class WindowsDisplay
+static partial class WindowsDisplay
 {
     [StructLayout(LayoutKind.Sequential, Pack=4)]
     struct PathTarget { public long Adapter; public uint Id, Mode, Technology, Rotation, Scaling, RefreshNumerator, RefreshDenominator, ScanLine, Available, Status; }
@@ -53,6 +53,7 @@ static class WindowsDisplay
     [DllImport("user32.dll")]static extern int SetDisplayConfig(uint pathCount,[In] DisplayPath[] paths,uint modeCount,IntPtr modes,uint flags);
     [DllImport("user32.dll")]static extern int DisplayConfigGetDeviceInfo(ref TargetName target);
     [DllImport("cfgmgr32.dll",CharSet=CharSet.Unicode,ExactSpelling=true)]static extern uint CM_Locate_DevNodeW(out uint device,string deviceId,uint flags);
+    [DllImport("cfgmgr32.dll",ExactSpelling=true)]static extern uint CM_Get_DevNode_Status(out uint status,out uint problem,uint device,uint flags);
     [DllImport("user32.dll")]static extern bool EnumWindows(EnumWindow callback,IntPtr parameter);
     delegate bool EnumWindow(IntPtr hwnd,IntPtr parameter);
     [DllImport("user32.dll")]static extern bool IsWindowVisible(IntPtr hwnd);
@@ -86,6 +87,29 @@ static class WindowsDisplay
 
     public static bool HasInstalledDriver()
         => InstalledDriverDevices().Any();
+
+    internal enum DriverState { Missing, Ready, Disabled, Fault, Ambiguous }
+
+    internal static DriverState ClassifyDriver(int instances, uint? status, uint problem)
+    {
+        const uint started=0x8, hasProblem=0x400, disabled=22;
+        if(instances==0)return DriverState.Missing;
+        if(instances!=1)return DriverState.Ambiguous;
+        if(status is not {} flags)return DriverState.Fault;
+        if((flags & hasProblem)!=0)return problem==disabled ? DriverState.Disabled : DriverState.Fault;
+        return (flags & started)!=0 ? DriverState.Ready : DriverState.Fault;
+    }
+
+    internal static DriverState DriverStatus()
+    {
+        var devices=InstalledDriverDevices().Take(2).ToArray();
+        if(devices.Length!=1)return ClassifyDriver(devices.Length,null,0);
+        return DriverStatus(devices[0]);
+    }
+
+    internal static DriverState DriverStatus(string instance) =>
+        CM_Locate_DevNodeW(out var node,instance,0)==0 && CM_Get_DevNode_Status(out var flags,out var problem,node,0)==0
+            ? ClassifyDriver(1,flags,problem) : DriverState.Fault;
 
     internal static IEnumerable<string> InstalledDriverDevices()
     {
@@ -479,7 +503,8 @@ static class WindowsDisplay
         if(!applied||!Profiles.Supports(Current(target),profile))throw new InvalidOperationException(UiLanguage.Text("Windows 副屏模式读回不一致。", "The Windows virtual display did not report the requested mode."));
     }
 
-    internal static bool ApplyModesAndPositions(IReadOnlyList<DisplayPlacement> placements,out string? error)
+    internal static bool ApplyModesAndPositions(IReadOnlyList<DisplayPlacement> placements,out string? error,
+        IReadOnlySet<string>? batchPaths=null,PhysicalTarget? primary=null)
     {
         error=null;
         if(placements.Count==0)return true;
@@ -537,7 +562,10 @@ static class WindowsDisplay
                 target.Width=live.Width;
                 target.Height=live.Height;
                 target.Frequency=live.Frequency;
-                target.Fields=dmPosition;
+                // A position-only commit reloads disabled registry modes on newly
+                // activated paths. Stage their live sizes with the position as well.
+                target.Fields=batchPaths is {Count:>0} && MonitorId(item.DeviceName) is {} path && batchPaths.Contains(path)
+                    ? dmPosition|dmPelsWidth|dmPelsHeight|dmDisplayFrequency : dmPosition;
                 if(needsPos&&ChangeDisplaySettingsEx(item.DeviceName,ref target,IntPtr.Zero,cdsTest,IntPtr.Zero)!=0)
                 {
                     error=UiLanguage.Text("Windows 拒绝所选显示器坐标。", "Windows rejected the requested display position.");
@@ -549,6 +577,12 @@ static class WindowsDisplay
         }
 
         if(!anyChange)return true;
+
+        if(primary is not null && !StagePhysicalOrigin(primary))
+        {
+            error=PrimaryUnavailable().Message;
+            return false;
+        }
 
         for(var i=0;i<pending.Count;i++)
         {

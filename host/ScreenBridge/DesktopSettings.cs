@@ -1,0 +1,167 @@
+using static ScreenBridge.UiLanguage;
+
+namespace ScreenBridge;
+
+sealed partial class MainWindow
+{
+    async Task<DesktopReply> ExecuteDesktopSettingsCommand(DesktopCommand command, CancellationToken cancellation)
+    {
+        _settingsStatus.Text = "";
+        var address = command.Address;
+        var preferences = _updates.ReadPreferences();
+        BoxClient Receiver() => RequireDesktopReceiver(command);
+        switch (command.Action)
+        {
+            case "settings-read":
+                UpdateHostStatus();
+                HydrateCachedRelease();
+                if(address!=null)return ReadDesktopDashboard() with {Settings=ReadDesktopSettings(Receiver())};
+                break;
+            case "settings-language" when command.Name is "zh-CN" or "en":
+                ChangeLanguage(command.Name);
+                break;
+            case "settings-startup":
+                _startupAlwaysSwitch.Checked = command.Value == true;
+                break;
+            case "settings-desktop-shortcut":
+                ToggleDesktopShortcut();
+                break;
+            case "settings-start-menu-shortcut":
+                ToggleStartMenuShortcut();
+                break;
+            case "settings-mirror":
+                _layoutMode.SelectedIndex = command.Value == true ? 1 : 0;
+                break;
+            case "settings-performance" when command.Name is "balanced" or "low_latency" or "sharp_text":
+                StreamingPerformanceStore.Save(_settingsFolder, StreamingPerformanceStore.Parse(command.Name));
+                _settingsStatus.Text = Text("性能与画质档位已保存，将在下次连接时生效。", "Performance mode saved. Applies on the next connection.");
+                break;
+            case "settings-experimental":
+                var experimentalTarget=Receiver();
+                _preferences.Save(experimentalTarget,_preferences.Read(experimentalTarget) with {Experimental=command.Value==true});
+                if(_client==experimentalTarget)UpdateProfiles();
+                break;
+            case "settings-idle" when command.Number is { } seconds && IdleOptions.Contains(seconds):
+                await Receiver().SetIdleTimeout(seconds, cancellation);
+                await RefreshSingleReceiverAsync(address!, cancellation);
+                break;
+            case "settings-wake":
+                await Receiver().WakeDisplay(cancellation);
+                await RefreshSingleReceiverAsync(address!, cancellation);
+                break;
+            case "settings-display":
+                await OpenPage("ms-settings:display");
+                break;
+            case "settings-recall":
+                var recalled = WindowsDisplay.FindVirtualDisplays().Sum(WindowsDisplay.Recall);
+                _settingsStatus.Text = Text($"已召回 {recalled} 个窗口。", $"Windows brought back: {recalled}.");
+                break;
+            case "settings-prepare":
+                await PrepareWindows(SelectedLayout, installDriver: true);
+                break;
+            case "settings-pair-video":
+                SelectReceiver(Receiver().Address.ToString());
+                await PairVideo();
+                break;
+            case "settings-log":
+                var log = _multi.LatestLogPath() ?? (File.Exists(_capture.LogPath) ? _capture.LogPath : null);
+                await OpenPage(log ?? throw new InvalidOperationException(Text("尚无串流日志。", "No streaming log exists yet.")));
+                break;
+            case "settings-network":
+                await _setup.AllowNetwork(_multi.CapturePaths());
+                _settingsStatus.Text = Text("已允许专用局域网串流。", "Streaming is allowed on private local networks.");
+                break;
+            case "settings-touch":
+                var receiver = Receiver();
+                if (_touchRun is not null) _touchRun.Cancel();
+                else
+                {
+                    SelectReceiver(receiver.Address.ToString());
+                    if (receiver.TouchLeaseId is null || _multi.TouchOutputs().Length == 0 || _receiverInfo.GetValueOrDefault(address!)?.TouchReturn != true)
+                        throw new InvalidOperationException(Text("请先连接支持触控的扩展屏。", "First connect an extended display that supports touch."));
+                    _ = ToggleReceiverTouch(confirmed: true);
+                }
+                break;
+            case "settings-auto-update":
+                _updates.SavePreferences(preferences with { AutoCheckUpdates = command.Value == true });
+                break;
+            case "settings-prerelease":
+                _updates.SavePreferences(preferences with { IncludePrereleases = command.Value == true });
+                _updateCheckGeneration++;
+                _latestRelease = _updates.ReadCachedLatestRelease(command.Value == true);
+                await RunUpdateActionAsync(() => CheckForUpdatesAsync(forceNetwork: false, silent: true));
+                break;
+            case "settings-update-check":
+                await RunUpdateActionAsync(() => CheckForUpdatesAsync(forceNetwork: true, silent: false));
+                break;
+            case "settings-update-download":
+                await RunUpdateActionAsync(DownloadClientUpdateAsync);
+                break;
+            case "settings-update-on-exit":
+                await RunUpdateActionAsync(ToggleApplyClientUpdateOnExitAsync);
+                break;
+            case "settings-update-restart":
+                await RunUpdateActionAsync(() => RestartToApplyClientUpdateAsync(confirmed: true));
+                return new DesktopReply(Settings: ReadDesktopSettings(), Restarting: _exitUpdateGate is not null);
+            case "settings-receiver-stage":
+            case "settings-receiver-install":
+            case "settings-receiver-apply":
+            case "settings-receiver-cancel":
+            case "settings-receiver-upload":
+                await UpdateDesktopReceiverAsync(Receiver(), command);
+                break;
+            case "settings-release-page":
+                OpenLatestReleasePage();
+                break;
+            default:
+                return new DesktopReply(Error: Text("无法识别设置操作。", "Unknown settings operation."));
+        }
+        var settingsTarget=address!=null && _pairedReceivers.TryGetValue(address,out var target) && command.Fingerprint==target.Fingerprint?target:null;
+        return ReadDesktopDashboard() with { Settings = ReadDesktopSettings(settingsTarget) };
+    }
+
+    async Task UpdateDesktopReceiverAsync(BoxClient client, DesktopCommand command)
+    {
+        var info = _receiverInfo.GetValueOrDefault(client.Address.ToString());
+        if (info?.UpdateSupported != true || info.Platform is "windows" or "android" || _offlineReceivers.Contains(client.Address.ToString()))
+            throw new InvalidOperationException(Text("当前接收端不支持远程更新。", "Remote updates are unavailable for this receiver."));
+        await RunUpdateActionAsync(command.Action switch
+        {
+            "settings-receiver-stage" => () => StageReceiverFromReleaseAsync(client, applyNow: false),
+            "settings-receiver-install" => () => StageReceiverFromReleaseAsync(client, applyNow: true, confirmed: true),
+            "settings-receiver-apply" => () => ApplyExistingStagedReceiverAsync(client, confirmed: true),
+            "settings-receiver-cancel" => () => CancelStagedReceiverAsync(client),
+            "settings-receiver-upload" when command.Name is { } path && Path.IsPathFullyQualified(path) && Path.GetExtension(path).Equals(".deb", StringComparison.OrdinalIgnoreCase)
+                => () => UploadLocalDebAsync(client, path),
+            _ => throw new ArgumentException(Text("请选择已签名的 .deb 安装包。", "Select a signed .deb installer."))
+        });
+    }
+
+    DesktopSettings ReadDesktopSettings(BoxClient? target=null)
+    {
+        RefreshUpdateUi(reloadPending: true);
+        var updates = _updates.ReadPreferences();
+        target??=_client;
+        var address = target?.Address.ToString();
+        var box = address is null ? null : _inventories.GetValueOrDefault(address);
+        var info = address is null ? null : _receiverInfo.GetValueOrDefault(address);
+        var preferences = target is null ? new ReceiverPreferences() : SafeReadPreferences(target);
+        var receivers = _pairedReceivers.Values.Select(client =>
+        {
+            var endpoint = client.Address.ToString();
+            var device = _receiverInfo.GetValueOrDefault(endpoint);
+            var online = device is not null && !_offlineReceivers.Contains(endpoint) && !_repairReasons.ContainsKey(endpoint);
+            var version = device?.Version is { Length: > 0 } ver ? UpdateVersion.ReceiverVersionLabel(device.Platform, ver) : Text("未知版本", "Unknown version");
+            return new DesktopDeviceUpdate(endpoint, client.Fingerprint, PlatformTagFor(endpoint), version,
+                online && HasNewerReceiverRelease(device) ? TargetReleaseVersionForReceiver(device) : null,
+                device?.StagedUpdate is { } staged ? UpdateVersion.ReceiverVersionLabel("linux", staged.Version) : null,
+                online, device?.UpdateSupported == true && device.Platform is not ("windows" or "android"), device?.Updating == true);
+        }).OrderBy(receiver => receiver.Address, StringComparer.Ordinal).ToArray();
+        return new DesktopSettings(Current, DesktopIntegration.ReadStartupAlways(_settingsFolder), DesktopIntegration.HasDesktopShortcut(),
+            DesktopIntegration.HasStartMenuShortcut(), DesktopFrontendPath ?? AppContext.BaseDirectory, address, target?.Fingerprint, SelectedLayout == "mirror",
+            StreamingPerformanceStore.ToWireValue(StreamingPerformanceStore.Read(_settingsFolder)), preferences.Experimental, box?.IdleSeconds,
+            info?.HostDisplayPower == true, _touchRun is not null, info?.TouchReturn == true,
+            _hostStatus.Text, target==_client?_dpi.Text:"", updates.AutoCheckUpdates, updates.IncludePrereleases, _clientVersionBadge.Text, _clientUpdateStatus.Text,
+            HasNewerClientRelease(), _pendingClientUpdate?.Version, _pendingClientUpdate?.ApplyOnExit == true, _latestRelease?.Body, receivers, _settingsStatus.Text);
+    }
+}

@@ -31,7 +31,34 @@ func configurePlatform(a *Agent) error {
 		if info, err := os.Stat(player); err == nil && info.Mode().IsRegular() {
 			a.platformPlayer = player
 			a.platformWindowMode = os.Getenv("SCREENBRIDGE_RECEIVER_WINDOW_MODE")
+			if a.platformWindowMode != "windowed" {
+				a.rotateScreen = rotateWindowsScreen
+			}
 			a.platformRegionPlacement = os.Getenv("SCREENBRIDGE_RECEIVER_REGION_PROTOCOL") == "1"
+		}
+	}
+	return nil
+}
+
+func rotateWindowsScreen(display Display, angle int) error {
+	name, err := windows.UTF16PtrFromString(`\\.\` + display.Connector)
+	if err != nil {
+		return err
+	}
+	var mode windowsDisplayMode
+	mode.Size = uint16(unsafe.Sizeof(mode))
+	if result, _, _ := enumDisplaySettings.Call(uintptr(unsafe.Pointer(name)), 0xffffffff, uintptr(unsafe.Pointer(&mode))); result == 0 {
+		return errors.New("display unavailable")
+	}
+	if (display.Rotation-angle)%180 != 0 {
+		mode.Width, mode.Height = mode.Height, mode.Width
+	}
+	mode.Orientation = uint32((360 - angle) % 360 / 90)
+	mode.Fields = 0x80 | 0x80000 | 0x100000
+	change := user32.NewProc("ChangeDisplaySettingsExW")
+	for _, flags := range []uintptr{2, 0} {
+		if result, _, _ := change.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&mode)), 0, flags, 0); result != 0 {
+			return errors.New("rotation unsupported")
 		}
 	}
 	return nil
@@ -96,7 +123,7 @@ func windowsDisplays() []Display {
 		}
 		name := strings.TrimPrefix(windows.UTF16ToString(device.Name[:]), `\\.\`)
 		outputs = append(outputs, Display{
-			Connector: name, Current: output, Modes: []Mode{output}, Active: true,
+			Connector: name, Current: output, Modes: []Mode{output}, Active: true, Rotation: (360 - int(mode.Orientation)*90) % 360,
 			Primary: device.Flags&primary != 0, X: int(mode.X), Y: int(mode.Y), Number: int(index) + 1,
 		})
 	}

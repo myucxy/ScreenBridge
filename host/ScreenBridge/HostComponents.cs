@@ -90,8 +90,9 @@ static class HostComponents
 
     internal static IPAddress? LocalAddress(IPAddress? receiver)
     {
-        if (receiver is { AddressFamily: AddressFamily.InterNetwork } && !IPAddress.IsLoopback(receiver))
+        if (receiver is { AddressFamily: AddressFamily.InterNetwork })
         {
+            if (IPAddress.IsLoopback(receiver)) return IPAddress.Loopback;
             try
             {
                 using var route = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);

@@ -1,0 +1,347 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Threading.Channels;
+using static ScreenBridge.UiLanguage;
+
+namespace ScreenBridge;
+
+static partial class Program
+{
+    static int RunDesktopSession(string[] args)
+    {
+        if (args.Length > 3 || args.Any(arg => arg is not ("--zh" or "--en" or "--test-profile" or "--sign-in")) ||
+            !Console.IsInputRedirected || !Console.IsOutputRedirected) return 87;
+
+        using var instance = new Mutex(true, @"Local\ScreenBridge", out var firstInstance);
+        if (!firstInstance)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new DesktopReply(Error: args.Contains("--zh")
+                ? "请先从系统托盘退出正在运行的屏桥。" : "Exit the running ScreenBridge controller from its system tray menu first.")));
+            return 16;
+        }
+
+        ApplicationConfiguration.Initialize();
+        var settings = args.Contains("--test-profile") ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ScreenBridge.Desktop", "TestHost") : DefaultDataFolder();
+        var language = args.Contains("--zh") ? "zh-CN" : args.Contains("--en") ? "en" : null;
+        using var window = new MainWindow(settings, signInLaunch: args.Contains("--sign-in"), desktopSession: true, languageOverride: language);
+        using var loop = new ApplicationContext();
+        _ = window.Handle;
+        var exitCode = 0;
+        EventWaitHandle? updateGate = null;
+        window.BeginInvoke(async () =>
+        {
+            try
+            {
+                if (!args.Contains("--test-profile")) window.ScheduleDesktopUpdates();
+                await ServeDesktopSessionAsync(window, args.Contains("--test-profile"));
+            }
+            catch (Exception error) when (error is IOException or ObjectDisposedException) { }
+            catch (Exception) { exitCode = 1; }
+            finally
+            {
+                try { await window.FinishDesktopSessionAsync(); }
+                catch (Exception) { exitCode = 1; }
+                finally
+                {
+                    try
+                    {
+                        if (!args.Contains("--test-profile")) updateGate = window.TakeExitUpdateGate();
+                        window.Dispose();
+                    }
+                    catch (Exception) { exitCode = 1; }
+                    finally { loop.ExitThread(); }
+                }
+            }
+        });
+        Application.Run(loop);
+        if (updateGate is not null) { updateGate.Set(); updateGate.Dispose(); }
+        return exitCode;
+    }
+
+    static async Task ServeDesktopSessionAsync(MainWindow window, bool trace)
+    {
+        using var lifetime = new CancellationTokenSource();
+        CancellationTokenSource? pending = null;
+        var inbox = Channel.CreateBounded<(string Line, CancellationTokenSource Stop)>(new BoundedChannelOptions(4) { SingleReader = true, SingleWriter = true });
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                using var input = Console.OpenStandardInput();
+                var line = new byte[16384];
+                var buffer = new byte[4096];
+                var length = 0;
+                int read;
+                while ((read = await input.ReadAsync(buffer.AsMemory())) > 0)
+                {
+                    for (var i = 0; i < read; i++)
+                    {
+                        var character = buffer[i];
+                        if (character == (byte)'\n')
+                        {
+                            var text = Encoding.UTF8.GetString(line, 0, length).TrimEnd('\r');
+                            length = 0;
+                            if (text == "cancel")
+                            {
+                                try { Volatile.Read(ref pending)?.Cancel(); }
+                                catch (ObjectDisposedException) { }
+                                continue;
+                            }
+                            var stop = new CancellationTokenSource();
+                            Volatile.Write(ref pending, stop);
+                            if (!inbox.Writer.TryWrite((text, stop))) { stop.Dispose(); return; }
+                        }
+                        else if (length == line.Length) return;
+                        else line[length++] = character;
+                    }
+                }
+            }
+            catch (IOException) { }
+            finally
+            {
+                try { lifetime.Cancel(); }
+                catch (ObjectDisposedException) { }
+                inbox.Writer.TryComplete();
+            }
+        });
+
+        await Write(window.ReadDesktopDashboard());
+        await foreach (var item in inbox.Reader.ReadAllAsync())
+        {
+            using var stop = item.Stop;
+            if (lifetime.IsCancellationRequested) continue;
+            DesktopReply reply;
+            string? action = null;
+            try
+            {
+                var command = JsonSerializer.Deserialize<DesktopCommand>(item.Line) ?? throw new JsonException();
+                action = command.Action;
+                if (trace && action != "list") Console.Error.WriteLine($"Desktop command: {action}");
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, stop.Token);
+                deadline.CancelAfter(TimeSpan.FromSeconds(DesktopCommandTimeout.Seconds(command.Action)));
+                reply = await window.ExecuteDesktopCommand(command, deadline.Token);
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { continue; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { reply = window.ReadDesktopDashboard() with { Error = Text("已取消本次连接。", "Connection cancelled.") }; }
+            catch (OperationCanceledException) { reply = new DesktopReply(Error: Text("操作超时。", "The operation timed out.")); }
+            catch (Exception error) when (error is InvalidOperationException or IOException or HttpRequestException or UnauthorizedAccessException or ArgumentException or JsonException or System.ComponentModel.Win32Exception)
+            {
+                reply = new DesktopReply(Error: error switch
+                {
+                    HttpRequestException => Text("接收端连接失败，请检查网络或设备证书。", "Could not reach the receiver. Check the network and device certificate."),
+                    JsonException => Text("无法读取连接数据，请刷新接收端后重试。", "Could not read connection data. Refresh the receiver and retry."),
+                    _ => error.Message
+                });
+            }
+            catch (Exception)
+            {
+                reply = new DesktopReply(Error: Text("Windows 连接处理失败。请刷新接收端后重试。", "Windows could not complete the connection operation. Refresh the receiver and retry."));
+            }
+            finally { Interlocked.CompareExchange(ref pending, null, stop); }
+            if (trace && action != "list") Console.Error.WriteLine($"Desktop command completed: {action}, {(reply.Error is null ? "ok" : "error")}");
+            if (!lifetime.IsCancellationRequested) await Write(reply);
+        }
+
+        static Task Write(DesktopReply reply) => Task.Run(() =>
+        {
+            Console.Out.WriteLine(JsonSerializer.Serialize(reply));
+            Console.Out.Flush();
+        });
+    }
+}
+
+sealed partial class MainWindow
+{
+    readonly bool _desktopSession;
+    bool _desktopActionWaiting;
+    bool _desktopFocusPending;
+
+    internal void ScheduleDesktopUpdates() => ScheduleStartupUpdateCheck();
+
+    static string? DesktopFrontendPath => Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory));
+    static string? DesktopFrontendDll => DesktopFrontendExecutable is { } executable &&
+        Path.GetFileName(executable).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase) && DesktopFrontendPath is { } root
+        ? Path.Combine(root, "ScreenBridge.Desktop.dll") : null;
+
+    static string? DesktopFrontendExecutable
+    {
+        get
+        {
+            var value = Environment.GetEnvironmentVariable("SCREENBRIDGE_DESKTOP_EXECUTABLE");
+            if (value is null || !Path.IsPathFullyQualified(value) || !File.Exists(value)) return null;
+            var app = Path.Combine(DesktopFrontendPath ?? "", "ScreenBridge.Desktop.exe");
+            // Inno Setup preserves the original entry name for upgrades from 0.4.x.
+            var installed = Path.Combine(DesktopFrontendPath ?? "", "ScreenBridge.exe");
+            return Path.GetFullPath(value).Equals(app, StringComparison.OrdinalIgnoreCase) ||
+                (Path.GetFullPath(value).Equals(installed, StringComparison.OrdinalIgnoreCase) && File.Exists(Path.ChangeExtension(app,".dll"))) ||
+                (Path.GetFileName(value).Equals("dotnet.exe", StringComparison.OrdinalIgnoreCase) && File.Exists(Path.ChangeExtension(app, ".dll")))
+                ? value : null;
+        }
+    }
+
+    internal async Task FinishDesktopSessionAsync()
+    {
+        _timer.Stop();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        while (_busy) await Task.Delay(50, limit.Token);
+        await Task.WhenAll(_outputControllers.Values.Select(controller => controller.StopAsync(limit.Token)));
+        await Task.WhenAll(_pairedReceivers.Values.Select(client => ReleaseReceiverLease(client, TimeSpan.FromSeconds(2))));
+    }
+
+    internal DesktopReceiver[] ReadDesktopReceivers(Dictionary<string, ReceiverPreferences> preferences) => _pairedReceivers.Values
+        .OrderBy(client => client.Address.ToString(), StringComparer.Ordinal)
+        .Select(client => ReadDesktopReceiver(client, preferences)).ToArray();
+
+    DesktopReceiver ReadDesktopReceiver(BoxClient client, Dictionary<string, ReceiverPreferences>? preferenceSnapshot = null)
+    {
+        var address = client.Address.ToString();
+        var inventory = _inventories.GetValueOrDefault(address);
+        var controller = _outputControllers.GetValueOrDefault(address);
+        var preferences = SafeReadPreferences(client, preferenceSnapshot);
+        var selection = preferences.Selected?.FirstOrDefault();
+        var online=inventory is not null && !_offlineReceivers.Contains(address) && !_repairReasons.ContainsKey(address);
+        var reported=(inventory?.Outputs??[]).GroupBy(output=>output.Connector).ToDictionary(group=>group.Key,group=>group.First());
+        var connectors=reported.Keys.Concat(controller?.Errors.Keys??[]).Distinct(StringComparer.Ordinal);
+        var outputs=connectors.Select(connector=>{
+            var output=reported.GetValueOrDefault(connector);
+            var occupied=output is {Occupied:true} or {State:"in_use"};
+            var owned=controller?.HasRoute(connector)==true || _desiredConnection && _client==client;
+            var failure=output?.LastError is {Length:>0} code?Error(code):
+                output?.State=="streaming" && owned?null:controller?.Errors.GetValueOrDefault(connector);
+            return new DesktopOutput(connector,output?.State??"error",occupied?null:failure,occupied,
+                online && controller?.CanRetry(inventory!,connector)==true,controller?.ReadWindowsMode(connector,useCache:true),
+                output?.StreamProfile is {} stream?new Mode(stream.Width,stream.Height,stream.Fps):null,
+                string.Join(" · ",new[]{output?.Codec,output?.Decoder}.Where(item=>!string.IsNullOrWhiteSpace(item))),owned);
+        }).ToArray();
+        var split=inventory?.SplitDisplays;
+        var savedCount=preferences.Selected?.Length??0;
+        if(inventory is not null && preferences.RequestedSplit(inventory) is not null)
+        {
+            var planned=preferences.Eligible(inventory);
+            savedCount=planned.Length;
+            if(split is not {Length:>0})split=planned;
+        }
+        return new DesktopReceiver(address, client.Fingerprint, KnownReceiverId(address), _receiverInfo.GetValueOrDefault(address)?.Platform,
+            ReceiverSessionActive(client), inventory?.SplitPlayback == true, inventory is null ? [] : SplitParents(inventory),
+            outputs,
+            _repairReasons.GetValueOrDefault(address) is { } repair ? Error(repair) : controller?.Errors.Values.FirstOrDefault() ??
+                (_offlineReceivers.Contains(address) ? Text("接收端离线", "Receiver offline") : null),
+            preferences.UseSplit ? preferences.ActiveSplitPlan : null, selection?.Connector, selection?.Edid, preferences.SplitPlans,
+            inventory?.SplitWidthLimit ?? 3840, inventory?.SplitHeightLimit ?? 2160, inventory?.SplitBudgetKbps ?? 0,
+            online,inventory?.Config,inventory?.DisplayGeneration??0,inventory?.IdleSeconds,inventory?.Published,
+            split,savedCount,_receiverInfo.GetValueOrDefault(address)?.Hardware?.Model,inventory?.HostDisplay=="off");
+    }
+
+    internal async Task<DesktopReply> ExecuteDesktopCommand(DesktopCommand command, CancellationToken cancellation)
+    {
+        if (command.Action == "list") return ReadDesktopDashboard();
+        // The pipe executes one command at a time on the WinForms thread. A poll can
+        // yield during network I/O. Draft changes do not modify saved or active routes.
+        if (!_userBusy && _connectCancellation is null && command.Action is ("focus" or "check-display" or "select-available" or "clear-selection" or "layout-read" or "layout-preview"))
+        {
+            cancellation.ThrowIfCancellationRequested();
+            return await ExecuteDesktopDashboardCommand(command, cancellation);
+        }
+
+        _desktopActionWaiting = true;
+        try
+        {
+            _idleReceiverPoll?.Cancel();
+            while (_busy) await Task.Delay(50, cancellation);
+        }
+        finally { _desktopActionWaiting = false; }
+        cancellation.ThrowIfCancellationRequested();
+        _busy = true;
+        try
+        {
+            ApplyPendingDesktopFocus();
+            switch (command.Action)
+            {
+                case "pair":
+                case "open-paired":
+                    if (!IPAddress.TryParse(command.Address, out var ip) || ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+                        ip.ToString() != command.Address || !Hex(command.DeviceId, 32) || !Hex(command.Fingerprint, 64))
+                        throw new BoxRequestException("PAIR_SETUP_FAILED");
+                    var expected = new ReceiverDiscovery.Candidate(ip, command.DeviceId!, command.Fingerprint!, null, true);
+                    var registered = command.Action == "open-paired" ? await OpenDiscoveredReceiver(expected, cancellation) :
+                        command.Code is { Length: 6 } code && code.All(char.IsAsciiDigit) ? await PairReceiver(ip, code, expected, cancellation) :
+                        throw new BoxRequestException("PAIR_SETUP_FAILED");
+                    var paired = _pairedReceivers[registered];
+                    await ReadInventory(paired, cancellation);
+                    return ReadDesktopDashboard() with { Receiver = ReadDesktopReceiver(paired) };
+                case "refresh":
+                    var refresh = RequireDesktopReceiver(command);
+                    using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellation))
+                    {
+                        deadline.CancelAfter(TimeSpan.FromSeconds(4));
+                        try { await ReadInventory(refresh, deadline.Token, cancellation); }
+                        catch (Exception error) when (!cancellation.IsCancellationRequested &&
+                            (error is HttpRequestException or OperationCanceledException or BoxRequestException)) { }
+                    }
+                    return ReadDesktopDashboard() with { Receiver = ReadDesktopReceiver(refresh) };
+                case "connect":
+                    var client = RequireDesktopReceiver(command);
+                    await ConnectDesktopDisplay(client, command, cancellation);
+                    return new DesktopReply(Receiver: ReadDesktopReceiver(client));
+                case "disconnect":
+                    var disconnect = RequireDesktopReceiver(command);
+                    if (ReceiverSessionActive(disconnect)) await DisconnectSingleReceiverAndRefreshAsync(disconnect.Address.ToString());
+                    UpdateOutputList();
+                    return ReadDesktopDashboard() with {Receiver=ReadDesktopReceiver(disconnect)};
+                default:
+                    return await ExecuteDesktopDashboardCommand(command, cancellation);
+            }
+        }
+        finally { _busy = false; ScheduleWakePoll(); }
+
+        static bool Hex(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
+    }
+
+    bool ApplyPendingDesktopFocus()
+    {
+        if (!_desktopFocusPending) return false;
+        _desktopFocusPending = false;
+        if (_receiverFilter is not { } address || !_pairedReceivers.ContainsKey(address) || address == _client?.Address.ToString()) return false;
+        SelectReceiver(address);
+        return true;
+    }
+
+    BoxClient RequireDesktopReceiver(DesktopCommand command)
+    {
+        if (command.Address is null || !_pairedReceivers.TryGetValue(command.Address, out var client) ||
+            !StringComparer.OrdinalIgnoreCase.Equals(client.Fingerprint, command.Fingerprint)) throw new BoxRequestException("AUTH_EXPIRED");
+        return client;
+    }
+
+    async Task ConnectDesktopDisplay(BoxClient client, DesktopCommand command, CancellationToken cancellation)
+    {
+        var inventory = await ReadInventory(client, cancellation);
+        if (inventory.Usage == "busy") throw new BoxRequestException("RECEIVER_IN_USE");
+        var info = _receiverInfo[client.Address.ToString()];
+        if (!info.OutputStreaming || inventory.PlaybackSupported == false) throw new InvalidOperationException(PlaybackExplanation(inventory));
+        await WithReceiverLease(client, info, cancellation, async () =>
+        {
+            var current = await ReadInventory(client, cancellation);
+            var display = SplitParents(current).SingleOrDefault(item => item.Connector == command.Connector &&
+                StringComparer.OrdinalIgnoreCase.Equals(item.EdidSha256, command.Edid)) ?? throw new BoxRequestException("DISPLAY_CHANGED");
+            var split = command.Plan;
+            if (split is not null)
+            {
+                if (!current.SplitPlayback || !split.Matches(display)) throw new BoxRequestException("DISPLAY_CHANGED");
+                var preview = await client.PreviewSplit(current.DisplayGeneration, split, cancellation);
+                var selected = preview.Regions.Where(region => region.Selected).ToArray();
+                if (!preview.BudgetFits || selected.Length is < 1 or > 2) throw new BoxRequestException("OUTPUT_BUDGET_EXCEEDED");
+                if (selected.Any(region => !region.ModeSupported)) throw new BoxRequestException("MODE_UNSUPPORTED");
+            }
+            var preferences = _preferences.ReadForExplicitConnection(client) with
+            {
+                Selected = [OutputSelection.From(display)], UseSplit = split is not null, ActiveSplitPlan = split, ResumeRequested = true
+            };
+            SelectReceiver(client.Address.ToString());
+            await ConnectOutputs(client, current, preferences, info.ExactOutputModes, allowElevation: true, cancellation);
+            _preferences.Save(client, preferences);
+            await ReadInventory(client, cancellation);
+        }, shared: info.PerOutputSharing);
+    }
+}

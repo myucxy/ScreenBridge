@@ -22,17 +22,18 @@ sealed partial class MainWindow
         return _touchAccess;
     }
 
-    async Task ToggleReceiverTouch()
+    async Task ToggleReceiverTouch(bool confirmed = false)
     {
         if (_touchRun is { } active) { active.Cancel(); return; }
         var controller = _multi;
         var targets = controller.TouchOutputs();
         if (_client is not { } client || client.TouchLeaseId is not { } lease || targets.Length == 0)
         {
+            if (confirmed) throw new InvalidOperationException(Text("请先以扩展模式连接一块接收端显示器。", "First connect one receiver display in extend mode."));
             MessageBox.Show(this, Text("请先以扩展模式连接一块接收端显示器。", "First connect one receiver display in extend mode."), Text("触控回传", "Touch return"));
             return;
         }
-        if (MessageBox.Show(this,
+        if (!confirmed && MessageBox.Show(this,
             Text($"允许 {client.Address} 在本次连接中操作对应的扩展屏？", $"Allow {client.Address} to control its extended displays for this connection?"),
             Text("触控回传", "Touch return"), MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
 
@@ -44,7 +45,8 @@ sealed partial class MainWindow
             var receiverInfo = await client.Info(stop.Token);
             if (!receiverInfo.TouchReturn)
             {
-                MessageBox.Show(this, Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."), Text("触控回传", "Touch return"));
+                if (confirmed) SetStatus(() => Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."));
+                else MessageBox.Show(this, Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."), Text("触控回传", "Touch return"));
                 return;
             }
             await Task.WhenAll(targets.Select(target => RunTouchOutput(target, receiverInfo.TouchStream)));

@@ -68,6 +68,8 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 		}
 	}
 	for report, code := range map[string]string{
+		"pair_required":         "VIDEO_PAIR_REQUIRED",
+		"failed":                "PLAYER_EXIT",
 		"desktop_unavailable":   "VIDEO_DESKTOP_UNAVAILABLE",
 		"desktop_launch_failed": "VIDEO_DESKTOP_LAUNCH_FAILED",
 		"decoder_failed":        "VIDEO_DECODER_FAILED",
@@ -89,6 +91,11 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 	a.coverOwnerOutputsLocked(owner)
 	if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, ""); err != nil {
 		t.Fatal(err)
+	}
+	writeReport(pairID, "pair_required")
+	a.refreshAndroidPlaybackLocked(now)
+	if a.outputs[in.Connector].State != "starting" || a.outputs[in.Connector].LastError != "" || bridge.request.ID == "" {
+		t.Fatal("stale certificate mismatch invalidated the new playback request")
 	}
 	writeReport(pairID, "first_frame")
 	a.refreshAndroidPlaybackLocked(now)
@@ -167,5 +174,26 @@ func TestAndroidHostPresenceBeforePlayback(t *testing.T) {
 	}
 	if response := leaseCall(a, http.MethodPost, "/v3/lease/release", token, lease, nil); response.Code != 200 || a.lease.Owner != "" || bridge.request.ID != "" {
 		t.Fatal("failed to release Android playback")
+	}
+}
+
+func TestAndroidExtendedFHDModes(t *testing.T) {
+	bridge := &androidPlayback{dir: t.TempDir()}
+	if err := os.WriteFile(bridge.path("ready"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		width, height int
+		supported     bool
+	}{
+		{1080, 2160, true}, {2160, 1080, true}, {1920, 1080, true},
+		{1082, 2160, true}, {1080, 2162, true}, {1079, 2160, false},
+		{2400, 1080, true}, {1440, 2560, true}, {3842, 2160, false}, {2162, 2162, false},
+	} {
+		display := Display{Connector: "primary", Active: true, Primary: true, Current: Mode{test.width, test.height, 60}}
+		profile := Profile{Width: test.width, Height: test.height, FPS: 60, Bitrate: 16000}
+		if (len(bridge.blockers([]Display{display}, time.Now())) == 0) != test.supported || androidProfile(profile) != test.supported {
+			t.Errorf("Android display and profile should agree on support for %dx%d: %t", test.width, test.height, test.supported)
+		}
 	}
 }

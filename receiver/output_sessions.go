@@ -26,6 +26,7 @@ import (
 const outputPortInterval = 32
 
 type outputRequest struct {
+	ClaimID    string  `json:"claim_id,omitempty"`
 	Connector  string  `json:"connector"`
 	EDID       string  `json:"edid_sha256"`
 	Generation uint64  `json:"display_generation"`
@@ -209,6 +210,10 @@ func (a *Agent) hasOutputPlayersLocked() bool {
 }
 
 func (a *Agent) stopOutputLocked(session *outputSession, code string) {
+	if claim, ok := a.claims[session.Connector]; ok && claim.Owner == session.owner && claim.ClaimID == session.request.ClaimID && session.cancel != nil && (session.State == "streaming" || session.State == "rendering_unverified") {
+		claim.Deadline = time.Now().Add(30 * time.Second)
+		a.claims[session.Connector] = claim
+	}
 	if a.touchGrant != nil && a.touchGrant.session == session {
 		a.clearTouchLocked()
 	}
@@ -326,7 +331,7 @@ func outputTarget(displays []Display, connector, edid string) (Display, bool) {
 }
 
 func sameOutputGeometry(left, right Display) bool {
-	return left.X == right.X && left.Y == right.Y && left.Current == right.Current
+	return left.X == right.X && left.Y == right.Y && left.Current == right.Current && left.Rotation == right.Rotation && left.RegionID == right.RegionID
 }
 
 func (a *Agent) checkOutputsLocked(displays []Display) {
@@ -353,6 +358,9 @@ var errOutputBudget = errors.New("output bitrate budget exhausted")
 
 // The caller holds a.mu, so an additional stream cannot reserve the same remaining budget concurrently.
 func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profile, bool) {
+	if len(a.saved.Config.Layouts) > 0 {
+		return a.fitPublishedLocked(connector, profile)
+	}
 	if a.platformPlayer != "" && a.splitPlan == nil {
 		return profile, true
 	}
@@ -374,7 +382,7 @@ func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profi
 		// Reserve a decoder and the minimum bitrate for each selected region before it starts.
 		_, _, _, pixelBudget := a.splitLimits()
 		pixels := int64(profile.Width) * int64(profile.Height) * int64(profile.FPS)
-		reserved := make(map[string]bool, splitStreamLimit)
+		reserved := make(map[string]bool, legacySplitLimit)
 		for _, d := range a.logicalSplitDisplays(a.status.Displays) {
 			reserved[d.Connector] = true
 			if d.Connector == connector {
@@ -391,7 +399,7 @@ func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profi
 				pixels += int64(s.Profile.Width) * int64(s.Profile.Height) * int64(s.Profile.FPS)
 			}
 		}
-		if active >= splitStreamLimit || pixels > pixelBudget {
+		if active >= legacySplitLimit || pixels > pixelBudget {
 			return profile, false
 		}
 	}
@@ -476,6 +484,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	player := a.outputPlayer()
 	cmd := exec.CommandContext(ctx, player, args...)
 	cmd.Dir = filepath.Dir(player)
+	var receipt firstFrameReceipt
 	if a.platformPlayer != "" {
 		cmd.Dir = config
 		if !pairing {
@@ -499,6 +508,8 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER=x11", "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
 		cmd.Env = append(cmd.Env, a.effectiveHardwareProfile().EnvVars()...)
 		if !pairing {
+			receipt = newFirstFrameReceipt(effectiveProfile.Width, effectiveProfile.Height)
+			cmd.Env = append(cmd.Env, receipt.environment)
 			output := placement
 			if placement.Parent != "" {
 				cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_REGION_RECT=%d,%d,%d,%d", placement.X, placement.Y, placement.Current.Width, placement.Current.Height))
@@ -554,10 +565,18 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
 		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != "", region: placementID == "" && display.Parent != "", softwareOK: a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode}
+		ready, presented := false, false
 		for scanner.Scan() {
 			line := scanner.Text()
+			if receipt.matches(line) {
+				presented = true
+				line = "ScreenBridge first video frame submitted to the display window"
+			}
 			a.appendPlayerLog(logPrefix + line)
-			if !pairing && (strings.Contains(line, "Please open Moonlight to pair") || strings.Contains(line, "未配对")) {
+			if pairing {
+				continue
+			}
+			if !ready && (strings.Contains(line, "Please open Moonlight to pair") || strings.Contains(line, "未配对")) {
 				a.mu.Lock()
 				if a.outputs[in.Connector] == session && session.State == "starting" {
 					session.LastError = "VIDEO_PAIR_REQUIRED"
@@ -565,7 +584,8 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 				}
 				a.mu.Unlock()
 			}
-			if !pairing && evidence.observe(line) {
+			if !ready && evidence.observe(line) {
+				ready = true
 				elapsedMs := max(int64(1), time.Since(session.startedAt).Milliseconds())
 				a.mu.Lock()
 				if a.outputs[in.Connector] == session && session.State == "starting" {
@@ -585,10 +605,21 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 						// The Windows shell reveals it after validating the exact client rectangle.
 						session.State = "placing"
 					}
+					if presented {
+						a.confirmOutputFrameLocked(session)
+					}
 					a.publishLocked()
 				}
 				a.mu.Unlock()
-				// Continue draining and logging the process pipe without taking the agent lock.
+			} else if ready && presented {
+				a.mu.Lock()
+				if a.confirmOutputFrameLocked(session) {
+					a.publishLocked()
+				}
+				a.mu.Unlock()
+			}
+			if ready && (receipt.marker == "" || presented) {
+				// Keep draining the process pipe without inspecting subsequent frames or taking the agent lock.
 				for scanner.Scan() {
 					a.appendPlayerLog(logPrefix + scanner.Text())
 				}
@@ -1018,7 +1049,15 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
+	if a.reservedForOtherLocked(in.Connector, owner) {
+		fail(w, 409, "OUTPUT_IN_USE")
+		return
+	}
 	display, ok := a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
+	if ok && display.RegionID != "" && (in.ClaimID == "" || !shared || !a.canStopRegionLocked(owner, in.Connector, in.ClaimID)) {
+		fail(w, 409, "OUTPUT_IN_USE")
+		return
+	}
 	if !ok || in.Generation != a.status.Generation {
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
@@ -1047,7 +1086,12 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		}
 	}
 	if !pair {
-		if _, ok := a.fitOutputBitrateLocked(in.Connector, in.Profile); !ok {
+		if len(a.saved.Config.Layouts) > 0 {
+			if _, code := a.checkPublishedLocked(in.Connector, in.Profile); code != "" {
+				fail(w, 409, code)
+				return
+			}
+		} else if _, ok := a.fitOutputBitrateLocked(in.Connector, in.Profile); !ok {
 			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
 			return
 		}
@@ -1079,6 +1123,9 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		}
 		fail(w, 503, "PLAYER_START_FAILED")
 		return
+	}
+	if !pair {
+		a.consumeReservationLocked(in.Connector, owner)
 	}
 	a.updatePowerLocked()
 	a.publishLocked()

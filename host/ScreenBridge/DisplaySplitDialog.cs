@@ -13,12 +13,12 @@ sealed class DisplaySplitDialog : Form
     readonly Func<DisplaySplitPlan,Task<SplitPreview?>> _verify;
     readonly int _budgetKbps;
     readonly bool _canApply;
-    readonly int _splitWidth,_splitHeight;
+    readonly int _splitWidth,_splitHeight,_maxGridAxis;
     readonly DarkComboBox _parent=new(){Name="SplitParent",Dock=DockStyle.Top,AutoSize=true};
     readonly DarkComboBox _preset=new(){Name="SplitPreset",Dock=DockStyle.Top,AutoSize=true};
     readonly DarkComboBox _fps=new(){Name="SplitPlaybackRate",Dock=DockStyle.Top,AutoSize=true};
-    readonly TextBox _columns=new(){Name="SplitColumns",Dock=DockStyle.Top,MaxLength=32};
-    readonly TextBox _rows=new(){Name="SplitRows",Dock=DockStyle.Top,MaxLength=32};
+    readonly TextBox _columns=new(){Name="SplitColumns",Dock=DockStyle.Top,MaxLength=128};
+    readonly TextBox _rows=new(){Name="SplitRows",Dock=DockStyle.Top,MaxLength=128};
     readonly Label _columnPixels=Label("SplitColumnPixels");
     readonly Label _rowPixels=Label("SplitRowPixels");
     readonly Label _message=Label("SplitPreviewStatus");
@@ -34,14 +34,14 @@ sealed class DisplaySplitDialog : Form
     readonly RoundedButton _apply=Button("ApplySplitPlan",T("使用此布局","Use this layout"));
     readonly RoundedButton _cancel=Button("CancelSplitPlan",T("取消","Cancel"));
     DisplaySplitPlan? _current;
-    bool _binding,_saving,_columnsValid=true,_rowsValid=true,_compact;
+    bool _binding,_saving,_columnsValid=true,_rowsValid=true,_compact,_custom;
     bool ValidWeights=>_columnsValid&&_rowsValid;
 
     internal DisplaySplitPlan[] Plans=>_plans.Values.OrderBy(plan=>plan.Connector,StringComparer.Ordinal).ToArray();
     internal DisplaySplitPlan? AppliedPlan{get;private set;}
 
     internal DisplaySplitDialog(string address,DisplayInfo[] displays,DisplaySplitPlan[] saved,int budgetKbps,bool remotePreview,
-        Func<DisplaySplitPlan,Task<SplitPreview?>> verify,Font font,Icon icon,bool canApply=false,int splitWidth=1920,int splitHeight=1920)
+        Func<DisplaySplitPlan,Task<SplitPreview?>> verify,Font font,Icon icon,bool canApply=false,int splitWidth=1920,int splitHeight=1920,int maxGridAxis=DisplaySplitPlan.LegacyAxis)
     {
         _displays=displays;
         _verify=verify;
@@ -49,6 +49,7 @@ sealed class DisplaySplitDialog : Form
         _canApply=canApply;
         _splitWidth=splitWidth;
         _splitHeight=splitHeight;
+        _maxGridAxis=maxGridAxis;
         foreach(var plan in saved.Where(plan=>plan is {Connector.Length:>0}))_plans.TryAdd(plan.Connector,plan);
         Name="DisplaySplitDialog";
         Text=UiLanguage.Text("显示拆分","Display split");
@@ -276,6 +277,7 @@ sealed class DisplaySplitDialog : Form
         var plan=_plans.GetValueOrDefault(display.Connector);
         if(plan is null||!plan.Matches(display))plan=DisplaySplitPlan.Create(display,1,1);
         try{plan.Calculate(display.Current);}catch(ArgumentException){plan=DisplaySplitPlan.Create(display,1,1);}
+        _custom=false;
         SetPlan(plan,remember:false,resetSelection:true);
     }
 
@@ -283,16 +285,12 @@ sealed class DisplaySplitDialog : Form
     {
         if(_binding||_current is not { } current)return;
         var index=_preset.SelectedIndex;
-        if(index==CustomPreset)
+        _custom=index==CustomPreset;
+        if(_custom)
         {
-            if(_columns.Enabled||_rows.Enabled)(_columns.Enabled?_columns:_rows).Focus();
-            else
-            {
-                _binding=true;
-                try{_preset.SelectedIndex=0;}
-                finally{_binding=false;}
-                SetMessage(T("先选择左右、上下或九宫格布局，再调整比例。","Choose a side-by-side, stacked or grid layout before editing its ratio."));
-            }
+            UpdateActions();
+            _columns.Focus();
+            _columns.SelectAll();
             return;
         }
         if(index<0||index>=SplitLayoutPresets.Sizes.Length)return;
@@ -308,21 +306,12 @@ sealed class DisplaySplitDialog : Form
         if(_binding||_current is not { } plan)return;
         var editor=columns?_columns:_rows;
         var mode=ParentDisplay.Current;
-        var parts=editor.Text.Replace('：',':').Split(':',StringSplitOptions.TrimEntries);
-        var weights=Array.ConvertAll(parts,part=>int.TryParse(part,out var value)?value:0);
-        var count=columns?plan.ColumnWeights.Length:plan.RowWeights.Length;
-        var valid=weights.Length==count&&weights.All(weight=>weight is >=1 and <=32768);
-        if(valid)
-        {
-            try{DisplaySplitPlan.Edges(columns?mode.Width:mode.Height,weights);}
-            catch(ArgumentException){valid=false;}
-        }
+        var valid=SplitLayoutPresets.TryParse(editor.Text,columns?mode.Width:mode.Height,out var weights);
         SetAxisValidity(columns,valid);
         if(valid)
         {
-            var normalized=SplitLayoutPresets.Normalize(weights);
-            var next=columns?plan with {ColumnWeights=normalized}:plan with {RowWeights=normalized};
-            SetPlan(next,writeWeights:false);
+            var next=plan.WithAxis(ParentDisplay,columns,weights);
+            SetPlan(next,writeWeights:false,resetSelection:next.Slots!=plan.Slots);
         }
         else UpdateActions();
     }
@@ -335,7 +324,7 @@ sealed class DisplaySplitDialog : Form
         finally{_binding=false;}
     }
 
-    void OnDividersDragged(bool columns,int[] weights)
+    internal void OnDividersDragged(bool columns,int[] weights)
     {
         if(_current is not { } plan)return;
         SetAxisValidity(columns,true);
@@ -428,7 +417,7 @@ sealed class DisplaySplitDialog : Form
                 WriteWeights(true,plan);
                 WriteWeights(false,plan);
             }
-            _preset.SelectedIndex=SplitLayoutPresets.Identify(plan);
+            _preset.SelectedIndex=_custom?CustomPreset:SplitLayoutPresets.Identify(plan);
             _fps.SelectedIndex=Array.IndexOf(PlaybackRates,plan.PlaybackFps);
             UpdateRows(display,regions,plan.RegionRate(display.Current.Rate),resetSelection);
             _canvas.SetLayout(display.Current,plan,regions.Select(region=>region with {ModeSupported=RegionSupported(region)}).ToArray());
@@ -491,8 +480,8 @@ sealed class DisplaySplitDialog : Form
         if(_current is not { } plan)return;
         _parent.Enabled=!_saving&&_displays.Length>1;
         _preset.Enabled=_grid.Enabled=_canvas.Enabled=!_saving;
-        _columns.Enabled=!_saving&&plan.ColumnWeights.Length>1;
-        _rows.Enabled=!_saving&&plan.RowWeights.Length>1;
+        _columns.Enabled=!_saving&&(_preset.SelectedIndex==CustomPreset||plan.ColumnWeights.Length>1);
+        _rows.Enabled=!_saving&&(_preset.SelectedIndex==CustomPreset||plan.RowWeights.Length>1);
         _fps.Enabled=!_saving&&(_columns.Enabled||_rows.Enabled);
         if(!SystemInformation.HighContrast)
         {
@@ -506,15 +495,20 @@ sealed class DisplaySplitDialog : Form
         var invalid=regions.Count(region=>region.Selected&&!RegionSupported(region));
         var full=plan.ColumnWeights.Length==1&&plan.RowWeights.Length==1;
         _save.Enabled=!_saving&&ValidWeights;
-        _apply.Enabled=_canApply&&!_saving&&ValidWeights&&(full||count is >=1 and <=2&&invalid==0&&!overBudget);
+        _apply.Enabled=_canApply&&!_saving&&ValidWeights&&plan.FitsGrid(_maxGridAxis)&&(full||count is >=1 and <=2&&invalid==0&&!overBudget);
         SyncSelection();
         if(_saving){SetMessage(T("正在校验布局…","Checking layout…"));return;}
         if(!ValidWeights)
         {
             var axis=!_columnsValid?_columns:_rows;
-            var segments=!_columnsValid?plan.ColumnWeights.Length:plan.RowWeights.Length;
-            SetMessage(T($"{axis.AccessibleName}需要 {segments} 个正整数，用冒号分隔。预览保留上一次有效尺寸。",
-                $"{axis.AccessibleName} needs {segments} positive integers separated by colons. Showing the last valid size."),true);
+            SetMessage(T($"{axis.AccessibleName}请输入 1 至 8 个正数，用冒号分隔。预览保留上一次有效尺寸。",
+                $"{axis.AccessibleName} needs 1–8 positive numbers separated by colons. Showing the last valid size."),true);
+            return;
+        }
+        if(!plan.FitsGrid(_maxGridAxis))
+        {
+            SetMessage(T($"当前接收端最多支持 {_maxGridAxis} × {_maxGridAxis}，可保存为本机草稿。",
+                $"Receiver limit is {_maxGridAxis} × {_maxGridAxis}. Save a local draft to keep this layout."),true);
             return;
         }
         if(full)
@@ -552,6 +546,7 @@ sealed class DisplaySplitDialog : Form
             {
                 var display=_displays.Single(item.Matches);
                 var local=item.Calculate(display.Current);
+                if(!item.FitsGrid(_maxGridAxis))continue;
                 var remote=await _verify(item);
                 if(remote is null)continue;
                 if(remote.ParentWidth!=display.Current.Width||remote.ParentHeight!=display.Current.Height||

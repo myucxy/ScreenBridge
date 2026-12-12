@@ -45,19 +45,30 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
     long getIdrRequests() { return idrRequests; }
 
     static String findDecoder(int width, int height, double rate) {
+        var decoder = findCapability(width, height, rate);
+        return decoder == null ? null : decoder.name();
+    }
+
+    record Decoder(String name, int slots) {}
+
+    static Decoder findCapability(int width, int height, double rate) {
         double codecRate = Math.abs(rate - Math.rint(rate)) < 0.01 ? Math.rint(rate) : rate;
-        String software = null;
+        Decoder software = null;
         for (var entry : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (entry.isEncoder()) continue;
             for (String mime : entry.getSupportedTypes()) {
                 if (!AVC.equalsIgnoreCase(mime)) continue;
-                var caps = entry.getCapabilitiesForType(mime).getVideoCapabilities();
+                MediaCodecInfo.CodecCapabilities capabilities;
+                try { capabilities = entry.getCapabilitiesForType(mime); }
+                catch (IllegalArgumentException badEntry) { continue; }
+                var caps = capabilities.getVideoCapabilities();
                 if (!caps.areSizeAndRateSupported(width, height, codecRate)) continue;
                 String name = entry.getName();
                 boolean hardware = Build.VERSION.SDK_INT >= 29 ? entry.isHardwareAccelerated() :
                     !name.startsWith("OMX.google.") && !name.startsWith("c2.android.");
-                if (hardware) return name;
-                if (software == null) software = name;
+                var decoder = new Decoder(name, Math.max(1, capabilities.getMaxSupportedInstances()));
+                if (hardware) return decoder;
+                if (software == null) software = decoder;
             }
         }
         return software;

@@ -21,8 +21,11 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     }
 
     readonly Dictionary<string, RunningOutput> _running = new(StringComparer.Ordinal);
+    readonly Dictionary<string, (RunningOutput Output, Mode? Mode)> _windowsModes = new(StringComparer.Ordinal);
+    long _windowsModesEpoch, _windowsModesUntil;
     readonly Dictionary<string, string> _errors = new(StringComparer.Ordinal);
     readonly Dictionary<string, long> _retryAfter = new(StringComparer.Ordinal);
+    readonly HashSet<(string Connector, int Port)> _replaceVideoAuthorization = [];
     bool _requested;
     bool _exactModes;
     ReceiverPreferences _preferences = new();
@@ -36,8 +39,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     bool _refreshAfterUnlock;
     long _fastRetryUntil;
 
-    sealed record RunningOutput(DisplayLayoutPlan.Route Route, ManagedCapture Capture, WindowsDisplay.Target Target, bool SharedEdid);
-    sealed record Sources(Guid Primary, DisplayLayoutPlan.VirtualDisplay[] Virtual, Dictionary<Guid, WindowsDisplay.Target> Targets);
+    sealed record RunningOutput(DisplayLayoutPlan.Route Route, ManagedCapture Capture, WindowsDisplay.Target Target, bool SharedEdid, string PhysicalMonitor);
+    sealed record Sources(Guid Primary, DisplayLayoutPlan.VirtualDisplay[] Virtual, Dictionary<Guid, WindowsDisplay.Target> Targets,string PhysicalMonitor);
 
     internal sealed record ActiveOutputInfo(
         string DeviceId,
@@ -60,6 +63,35 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     internal Func<IReadOnlyList<PendingOutputApply>, CancellationToken, Task<bool>>? OnApplyModesAndLayout { get; set; }
 
     internal bool Requested => _requested;
+    internal ReceiverPreferences? LivePreferences => _requested ? _preferences : null;
+    internal bool HasRoute(string connector)=>_running.ContainsKey(connector);
+
+    // The receiver has already committed and stopped this physical panel. Leave
+    // sibling captures alive and let the next reconcile reuse the display pool.
+    internal async Task DetachChangedPanel(string parent,ReceiverPreferences remaining)
+    {
+        bool Affected(string key)=>key==parent || key.StartsWith(parent+"~",StringComparison.Ordinal);
+        var affected=_running.Keys.Where(Affected).ToArray();
+        Select(remaining);
+        await Task.WhenAll(affected.Select(key=>DropAsync(key)));
+        foreach(var key in _errors.Keys.Where(Affected).ToArray())_errors.Remove(key);
+        foreach(var key in _retryAfter.Keys.Where(Affected).ToArray())_retryAfter.Remove(key);
+        if(_receiver is {} receiver)reservations.Retain(receiver,_running.Keys.ToHashSet(StringComparer.Ordinal),deferTrim:true);
+    }
+
+    internal async Task ReleaseRegion(BoxClient client,DisplayInfo display,CancellationToken cancellation)
+    {
+        if(_receiver is not {} receiver || display.RegionId is null || _preferences.Selected is not {} selected ||
+           !selected.Contains(OutputSelection.From(display)))throw new BoxRequestException("DISPLAY_CHANGED");
+        var remaining=selected.Where(item=>item.RegionId!=display.RegionId).ToArray();
+        await client.ReleaseUnusedRegions(remaining.Select(item=>item.Connector),cancellation);
+        Select(_preferences with {Selected=remaining});
+        await DropAsync(display.Connector,CancellationToken.None);
+        _errors.Remove(display.Connector);
+        _retryAfter.Remove(display.Connector);
+        reservations.Retain(receiver,remaining.Select(item=>item.Connector).ToHashSet(StringComparer.Ordinal));
+        if(remaining.Length==0)await StopAsync();
+    }
 
     internal sealed record TouchRoute(string Connector, int Port, WindowsDisplay.Target Target);
 
@@ -129,16 +161,31 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     ReceiverPreferences IncludeRunning(ReceiverPreferences preferences,BoxStatus status,int available)
     {
         if(!_requested||_preferences.Selected is not { } current||preferences.Selected is not { } selected)return preferences;
-        var displays=status.Displays??[];
+        var displays=status.SelectableDisplays;
         var retained=current.Where(selection=>selection.Resolve(displays) is { } display&&_running.ContainsKey(display.Connector));
         var staged=preferences with {Selected=selected.Concat(retained).Distinct().ToArray()};
         return staged.Eligible(status).Length<=available?staged:preferences;
     }
-    internal Mode? ReadWindowsMode(string connector)
+    internal Mode? ReadWindowsMode(string connector, bool useCache = false)
     {
         if(!_running.TryGetValue(connector,out var output)||!output.Capture.Running)return null;
-        try { return WindowsDisplay.Current(output.Target); }
-        catch(InvalidOperationException) { return null; }
+        if (useCache)
+        {
+            var epoch = TopologyEpoch;
+            var now = Environment.TickCount64;
+            if (_windowsModesEpoch != epoch || now >= _windowsModesUntil)
+            {
+                _windowsModes.Clear();
+                _windowsModesEpoch = epoch;
+                _windowsModesUntil = now + 10_000;
+            }
+            if (_windowsModes.TryGetValue(connector, out var cached) && ReferenceEquals(cached.Output, output)) return cached.Mode;
+        }
+        Mode? mode;
+        try { mode = WindowsDisplay.Current(output.Target); }
+        catch (InvalidOperationException) { mode = null; }
+        if (useCache) _windowsModes[connector] = (output, mode);
+        return mode;
     }
     internal IReadOnlyDictionary<string, string> Errors => _errors;
     internal bool AllServiceBacked => _running.Count > 0 && _running.Values.All(output => output.Capture.ServiceBacked);
@@ -250,8 +297,13 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
 
     internal async Task Connect(BoxClient client, BoxStatus status, ReceiverPreferences preferences, bool exactModes=false,CancellationToken cancellation=default,string? platform=null,bool supportsQualityModes=false,bool deferTrim=false,int? hardwareMaxBitrateKbps=null)
     {
-        var sources = await ReadSources(requireFresh: true);
         var outputs = preferences.Eligible(status);
+        // Windows can expose the new monitors before the capture probe sees their
+        // independent outputs. Don't bind an incomplete snapshot during that gap.
+        var sources = await WaitForCaptureSources(
+            () => ReadSources(requireFresh: true),
+            snapshot => snapshot.Virtual.Length >= reservations.Required(status.DeviceId,outputs.Length),
+            cancellation);
         if (sources.Virtual.Length < outputs.Length)
             throw new InvalidOperationException(Text(
                 $"接收端检测到 {outputs.Length} 块显示器，Windows 目前仅有 {sources.Virtual.Length} 块独立虚拟屏。",
@@ -278,6 +330,10 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         {
             await Reconcile(client,status,sources,cancellation,deferTrim);
             cancellation.ThrowIfCancellationRequested();
+            // A failed first launch must not retain a phantom extended desktop or
+            // mark a failed plan as resumable. The catch below releases reservations.
+            if(!previousRequested && _running.Count==0 && outputs.Length>0 && outputs.All(output=>_errors.ContainsKey(output.Connector)))
+                throw new InvalidOperationException(_errors[outputs[0].Connector]);
         }
         catch
         {
@@ -295,7 +351,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 _retryAfter.Clear();
                 _errors.Clear();
                 foreach(var error in previousErrors)_errors[error.Key]=error.Value;
-                reservations.Retain(status.DeviceId,_running.Keys.ToHashSet(StringComparer.Ordinal));
+                reservations.Retain(status.DeviceId,_running.Keys.ToHashSet(StringComparer.Ordinal),deferTrim);
             }
             throw;
         }
@@ -306,7 +362,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             Drop(connector);
             await StopRemoteOutput(client,connector);
         }
-        reservations.Retain(status.DeviceId,retained);
+        reservations.Retain(status.DeviceId,retained,deferTrim);
+        await client.ReleaseUnusedRegions(retained,cancellation);
     }
 
     internal async Task Poll(BoxClient client, BoxStatus status, Func<bool> canResume, Func<int,Task>? grow = null)
@@ -314,6 +371,16 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         if (!_requested || !canResume() || Environment.TickCount64 < _nextTopologyCheck) return;
         _lastResponse = Environment.TickCount64;
         _nextTopologyCheck = Environment.TickCount64 + 2_000;
+        if(_running.Count>0 && WindowsDisplay.VirtualPrimary())
+        {
+            try { await WindowsDisplay.VerifyPhysicalAnchor(_running.Values.First().PhysicalMonitor); }
+            catch(InvalidOperationException)
+            {
+                await StopAsync();
+                await client.ReleaseUnusedRegions([],CancellationToken.None);
+                throw;
+            }
+        }
         var demand = _preferences.Eligible(status).Length;
         if (demand > 0)
         {
@@ -343,6 +410,19 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         if (_requested && Environment.TickCount64 - _lastResponse >= 15_000) Stop();
     }
 
+    internal static async Task<T> WaitForCaptureSources<T>(Func<Task<T>> probe, Func<T,bool> ready, CancellationToken cancellation)
+    {
+        var deadline=Environment.TickCount64+4_000;
+        for(var attempt=0;;attempt++)
+        {
+            cancellation.ThrowIfCancellationRequested();
+            var snapshot=await probe();
+            cancellation.ThrowIfCancellationRequested();
+            if(ready(snapshot) || attempt>=5 || Environment.TickCount64>=deadline)return snapshot;
+            await Task.Delay(Math.Min(200*(attempt+1),800),cancellation);
+        }
+    }
+
     async Task<Sources> ReadSources(bool requireFresh = false)
     {
         for (var attempt = 0; attempt < 2; attempt++)
@@ -358,19 +438,21 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 }
             }
             var outputs = await setup.ReadDisplayOutputs();
-            var primary = SetupPayload.FindOutput(outputs, WindowsDisplay.PrimaryMonitorId(), Screen.PrimaryScreen?.DeviceName);
+            var anchor = WindowsDisplay.FindPhysicalDisplays(useCache:!requireFresh).FirstOrDefault(p=>p.Primary && p.Bounds.Location==Point.Empty);
+            if(anchor?.MonitorId is not {} physicalMonitor)throw WindowsDisplay.PrimaryUnavailable();
+            var primary = SetupPayload.FindOutput(outputs, physicalMonitor, anchor.Name);
             if (primary is null) throw new InvalidOperationException(Text("无法验证 Windows 主屏身份。", "Could not verify the Windows primary display."));
 
             var virtualDisplays = new List<DisplayLayoutPlan.VirtualDisplay>();
             var targets = new Dictionary<Guid, WindowsDisplay.Target>();
-            foreach (var target in WindowsDisplay.FindVirtualDisplays())
+            foreach (var target in WindowsDisplay.FindVirtualDisplays(useCache: !requireFresh))
             {
                 var capture = SetupPayload.FindOutput(outputs, target.MonitorId, target.Name);
                 if (capture is not { } id || id == primary || target.MonitorId is not { } path) continue;
                 if (targets.TryAdd(id, target))
                     virtualDisplays.Add(new(path, id, WindowsDisplay.Modes(target)));
             }
-            var result = new Sources(primary.Value, virtualDisplays.ToArray(), targets);
+            var result = new Sources(primary.Value, virtualDisplays.ToArray(), targets, physicalMonitor);
             if (Volatile.Read(ref _topologyEpoch) == epoch)
             {
                 lock (_sourcesCacheGate)
@@ -402,13 +484,42 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         SameRunningRoute(current, wanted) && !string.IsNullOrWhiteSpace(savedMonitorPath) &&
         StringComparer.OrdinalIgnoreCase.Equals(savedMonitorPath, liveMonitorPath) && Profiles.Supports(liveMode, wanted.Profile);
 
+    internal static bool FailedOutput(BoxStatus status, string connector, bool localError)
+    {
+        var output=status.Outputs?.FirstOrDefault(item=>item.Connector==connector);
+        if(status.Usage=="busy" || status.HostDisplay=="off" || status.PlaybackSupported==false ||
+           output is {Occupied:true} or {State:"in_use" or "starting" or "video_pairing" or "rendering_unverified"} ||
+           output is {State:"streaming",LastError:null or ""})return false;
+        return localError || output?.LastError is {Length:>0} || output?.State is "error" or "failed";
+    }
+
+    internal bool CanRetry(BoxStatus status,string connector) => _requested && _receiver==status.DeviceId &&
+        FailedOutput(status,connector,_errors.ContainsKey(connector)) && _preferences.MatchesAppliedSplit(status) &&
+        _preferences.Eligible(status).Any(item=>item.Connector==connector && item.Active && !item.LinkBad) &&
+        reservations.Snapshot(status.DeviceId).Any(item=>item.Connector==connector);
+
+    internal async Task RetryOutput(BoxClient client, BoxStatus status, DesktopCommand command,CancellationToken cancellation)
+    {
+        var connector=command.Connector??throw new BoxRequestException("DISPLAY_CHANGED");
+        if(status.DisplayGeneration!=command.Generation || _receiver!=status.DeviceId || status.DeviceId!=command.DeviceId ||
+           status.Config?.Epoch!=command.Epoch || !_requested ||
+           !_preferences.Eligible(status).Any(item=>item.Connector==connector && item.RegionId==command.RowKey &&
+               StringComparer.OrdinalIgnoreCase.Equals(item.EdidSha256,command.Edid))) throw new BoxRequestException("DISPLAY_CHANGED");
+        if(!CanRetry(status,connector))return;
+        await Reconcile(client,status,await ReadSources(requireFresh:true),cancellation,deferTrim:true,onlyConnector:connector);
+    }
+
     async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default,bool deferTrim=false,
-        Func<bool>? canResume=null)
+        Func<bool>? canResume=null,string? onlyConnector=null)
     {
         cancellation.ThrowIfCancellationRequested();
         if (!_preferences.MatchesAppliedSplit(status)) return;
         var displays = _preferences.RequestedSplit(status) is not null ? status.SplitDisplays ?? [] : _preferences.Eligible(status);
-        var bindings = LoadBindings(status.DeviceId, displays, sources.Virtual);
+        bool InScope(string connector)=>onlyConnector is null || onlyConnector==connector;
+        var targets=displays.Where(item=>InScope(item.Connector)).ToArray();
+        if (targets.Any(item=>item.RegionId is not null)) await client.ClaimRegions(status,targets,cancellation);
+        // A targeted retry never edits the reservation table or reassigns another route's slot.
+        var bindings = onlyConnector is null ? LoadBindings(status.DeviceId, displays, sources.Virtual) : reservations.Snapshot(status.DeviceId);
         var qualityMode = _supportsQualityModes
             ? StreamingPerformanceStore.ToProfileHint(StreamingPerformanceStore.Read(settings))
             : null;
@@ -422,23 +533,38 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var routes = plan.Routes.ToDictionary(route => route.Connector, StringComparer.Ordinal);
         var reported = (status.Outputs ?? []).GroupBy(output => output.Connector, StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
-        var refreshAfterUnlock = _refreshAfterUnlock;
-        _refreshAfterUnlock = false;
+        if(onlyConnector is not null)
+        {
+            if(!routes.TryGetValue(onlyConnector,out var retry) || _running.Any(pair=>pair.Key!=onlyConnector &&
+                (pair.Value.Route.CaptureId==retry.CaptureId || pair.Value.Route.VideoPort==retry.VideoPort)))
+                throw new BoxRequestException("DISPLAY_CHANGED");
+            _retryAfter.Remove(onlyConnector);
+        }
+        var refreshAfterUnlock = onlyConnector is null && _refreshAfterUnlock;
+        if(onlyConnector is null)_refreshAfterUnlock = false;
         var toStop = new List<string>();
         var toResume = new List<(DisplayLayoutPlan.Route Route,RunningOutput Existing,WindowsDisplay.Target Target)>();
         var drifted = new List<(string Connector, WindowsDisplay.Target Target, DisplayLayoutPlan.Route Route, bool SharedEdid)>();
         var displayByConnector = displays.ToDictionary(d => d.Connector, StringComparer.Ordinal);
         foreach (var (connector, existing) in _running.ToArray())
         {
+            if(!InScope(connector))continue;
             cancellation.ThrowIfCancellationRequested();
             if (canResume?.Invoke() == false) return;
             var output = reported.GetValueOrDefault(connector);
+            if (output is { Occupied: false, LastError: "VIDEO_PAIR_REQUIRED" })
+            {
+                _replaceVideoAuthorization.Add((connector, existing.Route.VideoPort));
+                Drop(connector);
+                toStop.Add(connector);
+                continue;
+            }
             // Restart user-mode capture after unlock because it can lose access to the interactive desktop.
             var needsUnlockRefresh = refreshAfterUnlock && !existing.Capture.ServiceBacked;
             var captureAlive = !needsUnlockRefresh && await existing.Capture.CheckRunningAsync(cancellation,
                 requireConfirmation:canResume is not null && IsCoveredForResume(output));
             if (canResume?.Invoke() == false) return;
-            if (captureAlive && routes.TryGetValue(connector, out var wanted) && SameRunningRoute(wanted, existing.Route) &&
+            if (onlyConnector is null && captureAlive && routes.TryGetValue(connector, out var wanted) && SameRunningRoute(wanted, existing.Route) &&
                 displays.Any(display => display.Active && display.Connector == connector) &&
                 sources.Targets.TryGetValue(existing.Route.CaptureId, out var target))
             {
@@ -497,6 +623,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 }
                 else if (error is BoxRequestException {Code:"PLAYER_START_FAILED" or "VIDEO_PAIR_REQUIRED"})
                 {
+                    if (error is BoxRequestException {Code:"VIDEO_PAIR_REQUIRED"}) _replaceVideoAuthorization.Add((connector, item.Route.VideoPort));
                     Drop(connector);
                     toStop.Add(connector);
                 }
@@ -521,9 +648,9 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 if (error is not null) _errors[connector] = error;
         }
 
-        foreach (var connector in _errors.Keys.Where(connector => displays.All(display => display.Connector != connector)).ToArray())
+        foreach (var connector in _errors.Keys.Where(connector => InScope(connector) && displays.All(display => display.Connector != connector)).ToArray())
             _errors.Remove(connector);
-        foreach (var connector in plan.Unavailable)
+        foreach (var connector in plan.Unavailable.Where(InScope))
             _errors[connector] = _exactModes&&displays.FirstOrDefault(display=>display.Connector==connector) is { } output&&DisplayLayoutPlan.ExactProfile(output) is { } requested
                 ? Text($"需准备 {requested.Width} × {requested.Height}。请点连接。", $"Prepare {requested.Width} × {requested.Height} by selecting Connect.")
                 : Text("正在等待可用的独立显示输出。", "Waiting for an independent display output.");
@@ -531,6 +658,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var toStart = new List<DisplayLayoutPlan.Route>();
         foreach (var route in plan.Routes)
         {
+            if(!InScope(route.Connector))continue;
             cancellation.ThrowIfCancellationRequested();
             if (_running.ContainsKey(route.Connector) || Environment.TickCount64 < _retryAfter.GetValueOrDefault(route.Connector))
                 continue;
@@ -581,15 +709,19 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                         }
                         else
                         {
-                            var liveAfter = WindowsDisplay.FindVirtualDisplays();
-                            for (var i = 0; i < prepared.Count; i++)
+                            var liveAfter = WindowsDisplay.FindVirtualDisplays(false);
+                            for (var i = prepared.Count-1; i >= 0; i--)
                             {
                                 var item = prepared[i];
-                                var updated = liveAfter.FirstOrDefault(v =>
-                                    (!string.IsNullOrWhiteSpace(item.Fresh.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId, item.Fresh.MonitorId)) ||
-                                    StringComparer.OrdinalIgnoreCase.Equals(v.Name, item.Fresh.Name));
+                                var updated = WindowsDisplay.VerifiedSecondary(item.Fresh, liveAfter);
                                 if (updated is not null)
                                     prepared[i] = (item.Route, updated, item.SharedEdid);
+                                else
+                                {
+                                    prepared.RemoveAt(i);
+                                    _errors[item.Route.Connector] = Text("应用布局后虚拟副屏已变化，请重新连接。", "The virtual secondary display changed after applying the layout. Reconnect it.");
+                                    _retryAfter[item.Route.Connector]=Environment.TickCount64+retryDelay;
+                                }
                             }
                         }
                     }
@@ -633,7 +765,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 {
                     try
                     {
-                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, item.SharedEdid, cancellation);
+                        var replace = _replaceVideoAuthorization.Contains((item.Route.Connector, item.Route.VideoPort));
+                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, item.SharedEdid, cancellation, replace, freshSources.PhysicalMonitor);
                         return (item.Route.Connector, Running: (RunningOutput?)running, Error: (string?)null, Canceled: false);
                     }
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
@@ -659,6 +792,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                     }
                     if (running is not null)
                     {
+                        _replaceVideoAuthorization.Remove((connector, running.Route.VideoPort));
                         _running[connector] = running;
                         _errors.Remove(connector);
                     }
@@ -688,7 +822,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         }
     }
 
-    async Task<RunningOutput> StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target fresh, bool sharedEdid, CancellationToken cancellation)
+    async Task<RunningOutput> StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target fresh, bool sharedEdid,
+        CancellationToken cancellation, bool replaceStaleAuthorization, string physicalMonitor)
     {
         var root = Path.Combine(settings, "capture-outputs", route.VideoPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
         var capture = new ManagedCapture(settings);
@@ -697,16 +832,23 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         {
             cancellation.ThrowIfCancellationRequested();
             StageCapture(root);
-            await capture.Start(route.CaptureId, SetupPayload.CaptureHash, client.Address, route.VideoPort, root,cancellation);
+            async Task VerifyTarget()
+            {
+                await WindowsDisplay.VerifyPhysicalAnchor(physicalMonitor);
+                if(WindowsDisplay.VerifiedSecondary(fresh,WindowsDisplay.FindVirtualDisplays(false)) is null)
+                    throw WindowsDisplay.PrimaryUnavailable();
+            }
+            await capture.Start(route.CaptureId, SetupPayload.CaptureHash, client.Address, route.VideoPort, root,cancellation,VerifyTarget);
 
             var status = await client.Status(cancellation);
             var certOverride = capture.ServiceBacked && File.Exists(CaptureService.SlotCertPath(route.VideoPort))
                 ? CaptureService.SlotCertPath(route.VideoPort) : null;
             var pairing = new ManagedVideoPairing(Path.Combine(root, "config"), route.VideoPort, certOverride);
+            if (replaceStaleAuthorization) touchedReceiver = true;
             await pairing.Ensure(client.Address, deviceId, () => {
                 touchedReceiver=true;
                 return client.PairOutput(status.DisplayGeneration, route,cancellation);
-            },cancellation);
+            },cancellation,replaceStaleAuthorization);
             for (var attempt = 0; attempt < 30; ++attempt)
             {
                 status = await client.Status(cancellation);
@@ -714,9 +856,10 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                     break;
                 await Task.Delay(100,cancellation);
             }
+            await VerifyTarget();
             touchedReceiver=true;
             await client.ApplyOutput(status.DisplayGeneration, route,cancellation);
-            return new RunningOutput(route, capture, fresh, sharedEdid);
+            return new RunningOutput(route, capture, fresh, sharedEdid, physicalMonitor);
         }
         catch
         {
@@ -824,6 +967,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         }
         _errors.Clear();
         _retryAfter.Clear();
+        _replaceVideoAuthorization.Clear();
     }
 
     internal void Stop()
@@ -840,6 +984,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         }
         _errors.Clear();
         _retryAfter.Clear();
+        _replaceVideoAuthorization.Clear();
     }
 
     public void Dispose() => Stop();

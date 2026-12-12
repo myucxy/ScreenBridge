@@ -34,7 +34,7 @@ sealed partial class MainWindow
         bool PlaybackBlocked,
         bool CastActive,
         bool PendingAdd,
-        string? ErrorText);
+        string? ErrorText,string? ScalingHint=null);
 
     string? _receiverFilter;
     DisplayFilterMode _displayFilter = DisplayFilterMode.All;
@@ -123,7 +123,7 @@ sealed partial class MainWindow
             var pref = SafeReadPreferences(client, prefCache);
             var draft = _drafts.GetValueOrDefault(client.Fingerprint);
             var selected = draft ?? pref.Selected ?? [];
-            var platform = PlatformTagFor(address);
+            var platform = status?.Config?.Name is {Length:>0} name?name:PlatformTagFor(address);
 
             var repairReason = _repairReasons.GetValueOrDefault(address);
             var needsRepair = repairReason is not null;
@@ -135,7 +135,7 @@ sealed partial class MainWindow
             var activeOutputs = ctrl.ActiveOutputs();
             var connectErr = _unifiedConnectErrors.GetValueOrDefault(address);
 
-            var displays = status?.Displays?.Where(d => d.Modes is { Length: > 0 })
+            var displays = status?.SelectableDisplays.Where(d => d.Modes is { Length: > 0 })
                 .OrderBy(d => d.Number == 0 ? int.MaxValue : d.Number)
                 .ThenBy(d => d.Connector, StringComparer.Ordinal)
                 .ToArray() ?? [];
@@ -151,7 +151,7 @@ sealed partial class MainWindow
                     var regionalStatus = (status?.Outputs ?? []).Where(output => regions.Any(region => region.Connector == output.Connector)).ToArray();
                     var streamingRegions = regionalStatus.Count(output => output.State == "streaming");
                     var isOccupied = remote?.Occupied == true || StringComparer.Ordinal.Equals(remote?.State, "in_use");
-                    var isChecked = !isOccupied && (chosen.Contains(display) || regions.Length > 0);
+                    var isChecked = chosen.Contains(display) || regions.Length > 0 || isOccupied && selected.Contains(sel);
                     var running = !isOccupied && ctrl.Requested && (
                         remote?.State is "starting" or "rendering_unverified" or "streaming" or "video_pairing" ||
                         regionalStatus.Any(output => output.State is "starting" or "streaming" or "video_pairing") ||
@@ -163,7 +163,7 @@ sealed partial class MainWindow
                         ?? regions.Select(region => ctrl.Errors.GetValueOrDefault(region.Connector)).OfType<string>().FirstOrDefault()
                         ?? (regionalError is null ? null : Error(regionalError))
                         ?? connectErr);
-                    var canCheck = !needsRepair && !busy && !isOccupied && !blocked && outputStreaming && SelectedLayout == "extend";
+                    var canCheck = !needsRepair && !busy && !isOccupied && !blocked && outputStreaming && SelectedLayout == "extend" && status?.Config?.Rotating!=display.Connector;
                     var pendingAdd = isChecked && !running && online && canCheck && !display.LinkBad;
 
                     var mode = remote?.StreamProfile is { } prof ? new Mode(prof.Width, prof.Height, prof.Fps) : display.Preferred ?? display.Current;
@@ -200,7 +200,7 @@ sealed partial class MainWindow
                         statusText = isChecked ? Text("离线 · 跳过", "Offline · Skip") : Text("离线", "Offline");
                         statusColor = ScreenBridgeTheme.Muted;
                     }
-                    else if (busy)
+                    else if (busy && !isOccupied)
                     {
                         statusText = Text("使用中", "In use");
                         statusColor = ScreenBridgeTheme.Warning;
@@ -209,6 +209,11 @@ sealed partial class MainWindow
                     {
                         statusText = Text("其他主机使用中", "In use by another PC");
                         statusColor = ScreenBridgeTheme.Warning;
+                    }
+                    else if(status?.Config?.Rotating==display.Connector)
+                    {
+                        statusText=Text("正在调整方向","Rotating");
+                        statusColor=ScreenBridgeTheme.Muted;
                     }
                     else if (display.LinkBad)
                     {
@@ -237,7 +242,7 @@ sealed partial class MainWindow
                     }
                     else if (regions.Length > 0 && running)
                     {
-                        statusText = Text($"已连接 {streamingRegions}/{regions.Length} 区", $"{streamingRegions}/{regions.Length} regions connected");
+                        statusText = streamingRegions==0?Text($"等待画面 0/{regions.Length} 区",$"Waiting 0/{regions.Length}"):Text($"已连接 {streamingRegions}/{regions.Length} 区", $"{streamingRegions}/{regions.Length} regions connected");
                         statusColor = streamingRegions == regions.Length ? ScreenBridgeTheme.Accent : ScreenBridgeTheme.Muted;
                     }
                     else if (remote?.State is { } st and not "paused")
@@ -262,25 +267,25 @@ sealed partial class MainWindow
                         PlatformTag: platform,
                         Selection: sel,
                         Display: display,
-                        RowKey: $"{address}|{display.Connector}|{display.EdidSha256}",
-                        DisplayLabel: display.Number > 0 ? $"{display.Number} · {display.Connector}" : display.Connector,
+                        RowKey: $"{address}|{display.Connector}|{display.EdidSha256}"+(display.RegionId is null?"":"|"+display.RegionId),
+                        DisplayLabel: DisplayLabelFor(display,status),
                         OutputText: outputText,
                         OutputTooltip: outputTooltip,
                         DisplayTooltip: displayTooltip,
                         StatusText: statusText,
                         StatusColor: statusColor,
-                        ActionText: needsRepair ? Text("重新配对", "Re-pair") : Text("详情", "Details"),
-                        ActionKind: needsRepair ? "repair" : "details",
+                        ActionText: needsRepair ? Text("重新配对", "Re-pair") : display.RegionId!=null&&canCheck&&online ? (ctrl.HasRoute(display.Connector)?Text("释放","Release"):Text("连接","Connect")):Text("详情", "Details"),
+                        ActionKind: needsRepair ? "repair" : display.RegionId!=null&&canCheck&&online ? (ctrl.HasRoute(display.Connector)?"region-release":"region-connect"):"details",
                         Checked: isChecked,
                         Checkable: canCheck,
                         Online: online,
-                        Running: running,
+                        Running: running && (remote?.State=="streaming" || streamingRegions>0),
                         NeedsRepair: needsRepair,
                         Busy: busy || isOccupied,
                         PlaybackBlocked: blocked,
                         CastActive: castOnDisplay is not null,
                         PendingAdd: pendingAdd,
-                        ErrorText: outputErr));
+                        ErrorText: outputErr,ScalingHint: scalingTip));
                 }
             }
             else
@@ -355,6 +360,14 @@ sealed partial class MainWindow
             }
         }
         return rows;
+    }
+
+    static string DisplayLabelFor(DisplayInfo display,BoxStatus? status)
+    {
+        if(display.Parent is null)return display.Number>0?$"{display.Number} · {display.Connector}":display.Connector;
+        if(status!=null)return RegionLabel(display,status);
+        var name=Text($"分区 {display.Number}",$"Region {display.Number}");
+        return $"{display.Parent} · {name}";
     }
 
     bool AnyReceiverActive() =>
@@ -451,7 +464,7 @@ sealed partial class MainWindow
                 continue;
             var saved = SafeReadPreferences(client, prefCache);
             var existing = _drafts.GetValueOrDefault(client.Fingerprint) ?? saved.Selected ?? [];
-            var seen = status.Displays ?? [];
+            var seen = status.SelectableDisplays;
             // Preserve unplugged selections on online receivers, add all online available checkable displays
             var preserved = existing.Where(s => s.Resolve(seen) is null);
             var available = group
@@ -489,20 +502,25 @@ sealed partial class MainWindow
     {
         if (_renderingOutputs || rowIndex < 0 || rowIndex >= _outputList.Rows.Count) return;
         if (_outputList.Rows[rowIndex].Tag is not UnifiedRowTag tag) return;
+        SetUnifiedRowChecked(tag, _outputList.Rows[rowIndex].Cells[0].Value is true);
+    }
+
+    void SetUnifiedRowChecked(UnifiedRowTag tag, bool checkedNow,bool refresh=true)
+    {
         if (!tag.Checkable || !_pairedReceivers.TryGetValue(tag.Address, out var client))
         {
             UpdateOutputList();
             return;
         }
-        var checkedNow = _outputList.Rows[rowIndex].Cells[0].Value is true;
         var saved = SafeReadPreferences(client);
         var current = (_drafts.GetValueOrDefault(client.Fingerprint) ?? saved.Selected ?? []).ToList();
 
         if (tag.Selection is not null)
         {
             var status = _inventories.GetValueOrDefault(tag.Address);
-            var seen = status?.Displays ?? [];
-            current.RemoveAll(s => s == tag.Selection ||
+            var seen = status?.SelectableDisplays ?? [];
+            var target=tag.Selection.Resolve(seen);
+            current.RemoveAll(s => s == tag.Selection || (target?.Parent is not null && (s.Connector==target.Parent || s.Connector==target.Connector)) ||
                 (seen.Length > 0 && s.Resolve(seen)?.Connector == tag.Selection.Connector));
             if (checkedNow) current.Add(tag.Selection);
         }
@@ -517,7 +535,7 @@ sealed partial class MainWindow
             _drafts.Remove(client.Fingerprint);
         else
             _drafts[client.Fingerprint] = next;
-        UpdateOutputList();
+        if(refresh)UpdateOutputList();
     }
 
     async Task HandleUnifiedRowAction(object? rawTag)
@@ -570,7 +588,7 @@ sealed partial class MainWindow
             var sel = _drafts.GetValueOrDefault(client.Fingerprint) ?? pref.Selected ?? [];
             if (sel.Length > 0) targets.Add(client);
         }
-        if (targets.Count == 0) targets.AddRange(_pairedReceivers.Values);
+        if (targets.Count == 0) return;
 
         foreach (var client in targets)
         {
@@ -608,6 +626,9 @@ sealed partial class MainWindow
                     continue;
                 }
                 _preferences.Save(client, pref with { Selected = selected });
+                var address=client.Address.ToString();
+                _temporaryRegions.GetValueOrDefault(address)?.RemoveWhere(item=>selected.Contains(item));
+                _releasedRegions.GetValueOrDefault(address)?.RemoveWhere(id=>selected.All(item=>item.RegionId!=id));
                 _drafts.Remove(fingerprint);
                 savedAny = true;
             }
@@ -616,6 +637,7 @@ sealed partial class MainWindow
                 SetStatus(() => Text("无法保存默认方案。", "Could not save default plan."));
             }
         }
+        if (_drafts.Count>0)throw new InvalidOperationException(Text($"仍有 {_drafts.Count} 台设备未保存。请检查配置后重试。",$"Unsaved changes on {_drafts.Count} receiver(s). Check settings and retry."));
         if (savedAny)
         {
             SetStatus(() => Text("已保存全部接收端的默认方案。", "Saved default plan for all receivers."));
@@ -690,6 +712,8 @@ sealed partial class MainWindow
         if (!_pairedReceivers.TryGetValue(address, out var client)) return;
         var ctrl = _outputControllers[address];
         var isLegacy = _client == client && _desiredConnection;
+        _temporaryRegions.Remove(address);
+        _releasedRegions.Remove(address);
         if (isLegacy) _desiredConnection = false;
         _resumePending.Remove(address);
         _powerDelivery.Forget(address);
@@ -755,16 +779,16 @@ sealed partial class MainWindow
         SetStatus(() => Text("已断开全部扩展连接，默认方案已保留。", "Disconnected all extended displays. Default plan kept."));
     }
 
-    async Task ApplyUnifiedPlanAsync(CancellationToken cancellation)
+    async Task ApplyUnifiedPlanAsync(CancellationToken cancellation,bool useDrafts=true)
     {
         // Legacy single-display or mirror mode on a single focused receiver keeps the existing single-receiver path.
         if (IsSingleLegacyOrMirrorMode())
         {
-            await Connect(cancellation, useDraft: true);
+            await Connect(cancellation, useDraft: useDrafts);
             return;
         }
 
-        SaveAllDrafts();
+        if(useDrafts)SaveAllDrafts();
         _unifiedConnectErrors.Clear();
         SetStatus(() => Text("正在检查所有已选接收端和显示器…", "Checking selected receivers and displays…"));
 
@@ -800,6 +824,8 @@ sealed partial class MainWindow
             var client = _pairedReceivers[address];
             var ctrl = _outputControllers[address];
             var prefs = SafeReadPreferences(client);
+            if(useDrafts && _desktopSession && (_releasedRegions.ContainsKey(address)||_temporaryRegions.ContainsKey(address)))
+                prefs=prefs with {Selected=SessionSelection(address,prefs.Selected??[])};
             var selected = prefs.Selected ?? [];
             var status = _inventories.GetValueOrDefault(address);
             var info = _receiverInfo.GetValueOrDefault(address);
@@ -829,6 +855,11 @@ sealed partial class MainWindow
             }
 
             var eligible = prefs.Eligible(status);
+            if(status.UsesPublishedLayout && status.Config is {RegionCapacity:>0} capacity && eligible.Length>capacity.RegionCapacity)
+            {
+                _unifiedConnectErrors[address]=Text($"最多同时连接 {capacity.RegionCapacity} 路，请减少勾选。",$"Select at most {capacity.RegionCapacity} concurrent streams.");
+                continue;
+            }
             if (eligible.Length == 0)
             {
                 if (ctrl.Requested) toStop.Add(address);
@@ -838,7 +869,13 @@ sealed partial class MainWindow
             var alreadyHealthy = ctrl.Requested && ctrl.HasSelection(selected) && ctrl.Errors.Count == 0 &&
                 prefs.MatchesAppliedSplit(status) &&
                 eligible.All(d => status.Outputs?.Any(o => o.Connector == d.Connector && o.State is "starting" or "rendering_unverified" or "streaming") == true);
-            toRun.Add((address, client, status, info, prefs, eligible, !alreadyHealthy));
+            var effective=prefs;
+            if(status.UsesPublishedLayout || selected.Any(item=>item.RegionId!=null))
+            {
+                effective=prefs with {Selected=eligible.Select(OutputSelection.From).ToArray(),UseSplit=false,ActiveSplitPlan=null};
+                skippedOfflineDisplays+=Math.Max(0,selected.Length-eligible.Length);
+            }
+            toRun.Add((address, client, status, info, effective, eligible, !alreadyHealthy));
         }
 
         // 1. Stop unchecked receivers first to immediately release their virtual displays.
@@ -863,6 +900,26 @@ sealed partial class MainWindow
             return;
         }
 
+        var reservationsBefore=new Dictionary<BoxClient,(bool Held,string[] Claims)>();
+        var completed=new HashSet<BoxClient>();
+        try
+        {
+        foreach(var item in toRun.Where(target=>target.NeedsWork && target.Eligible.Any(display=>display.RegionId!=null)).ToArray())
+        {
+            reservationsBefore[item.Client]=(item.Client.HasLease,item.Client.CurrentClaims());
+            try
+            {
+                await item.Client.AcquireLease(cancellation,shared:true);
+                await item.Client.ClaimRegions(item.Status,item.Eligible,cancellation);
+            }
+            catch(Exception error)when(!cancellation.IsCancellationRequested && error is (InvalidOperationException or IOException or HttpRequestException or OperationCanceledException))
+            {
+                _unifiedConnectErrors[item.Address]=error.Message;
+                toRun.Remove(item);
+            }
+        }
+        if(toRun.Count==0)throw new InvalidOperationException(string.Join("\n",_unifiedConnectErrors.Values));
+
         // 2. Single unified virtual display + custom exact mode pre-allocation across all target receivers!
         var totalNeeded = toRun.Sum(item => item.Eligible.Length);
         var preferredPaths = toRun
@@ -875,25 +932,21 @@ sealed partial class MainWindow
 
         if (SetupPayload.Bundled) await _setup.EnsureCapture();
         cancellation.ThrowIfCancellationRequested();
+        await WindowsDisplay.EnsurePhysicalPrimary();
+        var desiredExactModes = ExactVirtualModes(toRun
+            .Where(item => item.Info.ExactOutputModes || item.Eligible.Any(output => output.RegionId != null))
+            .SelectMany(item => item.Eligible));
 
         if (WindowsDisplay.FindVirtualDisplays().Count < totalNeeded)
         {
             SetStatus(() => Text($"正在统一分配 {totalNeeded} 块虚拟屏…", $"Allocating {totalNeeded} virtual displays…"));
             if (!WindowsDisplay.HasInstalledDriver()) await _setup.Prepare(extend: false, installDriver: true);
             cancellation.ThrowIfCancellationRequested();
-            await ConfigureVirtualDisplays(totalNeeded, cancellation, preferredPaths);
+            await ConfigureVirtualDisplays(totalNeeded, cancellation, preferredPaths, desiredExactModes);
         }
         _reservations.TrackEnabled(existingVirtuals);
 
         // Pre-check exact custom resolutions across ALL target receivers in one single driver call.
-        var desiredExactModes = toRun
-            .Where(item => item.Info.ExactOutputModes)
-            .SelectMany(item => item.Eligible)
-            .Select(DisplayLayoutPlan.ExactProfile)
-            .OfType<Profile>()
-            .Select(p => new Mode(p.Width, p.Height, p.Fps))
-            .Distinct()
-            .ToArray();
         if (desiredExactModes.Length > 0)
         {
             var modeSets = WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
@@ -926,6 +979,11 @@ sealed partial class MainWindow
             using var bounded = new SemaphoreSlim(2, 2);
             try
             {
+                // SetDisplayConfig activates these paths temporarily. Keep them in each
+                // layout commit until all receivers have finished claiming their outputs.
+                _batchVirtualPaths=WindowsDisplay.FindVirtualDisplays(useCache:false)
+                    .Select(display=>display.MonitorId).OfType<string>()
+                    .Where(path=>!existingVirtuals.Contains(path)).ToHashSet(StringComparer.OrdinalIgnoreCase);
                 await Task.WhenAll(toConnect.Select(async item =>
                 {
                     await bounded.WaitAsync(cancellation);
@@ -936,6 +994,8 @@ sealed partial class MainWindow
                         {
                             await ConnectOutputs(item.Client, item.Status, item.Prefs, item.Info.ExactOutputModes, allowElevation: true, cancellation, skipTrim: true);
                         });
+                        completed.Add(item.Client);
+                        if(!useDrafts){_releasedRegions.Remove(item.Address);_temporaryRegions.Remove(item.Address);}
                         if (TryReadPreferences(item.Client, out var latestPrefs))
                             _preferences.Save(item.Client, latestPrefs with { ResumeRequested = true });
                         _resumePending.Remove(item.Address);
@@ -954,13 +1014,16 @@ sealed partial class MainWindow
             }
             finally
             {
+                _batchVirtualPaths=null;
                 _reservations.Trim();
             }
             cancellation.ThrowIfCancellationRequested();
         }
 
-        // If any active receiver remained after stopping others, compact topology cleanly.
-        if (toStop.Count > 0 && toConnect.Length == 0 && toRun.Count > 0)
+        // Only now are all concurrently started displays registered, with no provisional paths.
+        if (toStop.Count > 0 && toConnect.Length == 0 && toRun.Count > 0 ||
+            toConnect.Length>0 && (toRun.Count>1 || toStop.Count>0 || toRun.Any(item=>item.Eligible.Length>1)) &&
+            _layoutStore.AutoRestore && !_windowsPower.Locked && completed.Count>0)
         {
             try { await ApplyUnifiedTopologyAsync(null, [], cancellation); }
             catch (InvalidOperationException) { }
@@ -985,7 +1048,7 @@ sealed partial class MainWindow
         await RefreshAllReceiversAsync(CancellationToken.None);
         RefreshDisplayLayoutPageIfClean();
 
-        var connectedDisplays = toRun.Where(i => !_unifiedConnectErrors.ContainsKey(i.Address)).Sum(i => i.Eligible.Length);
+        var connectedDisplays = toRun.Sum(item=>item.Eligible.Count(display=>_inventories.GetValueOrDefault(item.Address)?.Outputs?.Any(output=>output.Connector==display.Connector && !output.Occupied && output.State=="streaming" && string.IsNullOrEmpty(output.LastError))==true));
         if (_unifiedConnectErrors.Count > 0)
         {
             var errSummary = string.Join("；", _unifiedConnectErrors.Select(kv => $"{kv.Key}: {kv.Value}"));
@@ -994,12 +1057,25 @@ sealed partial class MainWindow
         }
         else if (skippedOfflineDisplays > 0)
         {
-            SetStatus(() => Text($"已连接 {connectedDisplays} 块在线显示器（已跳过 {skippedOfflineDisplays} 块离线显示器）。",
-                $"Connected {connectedDisplays} online display(s) ({skippedOfflineDisplays} offline display(s) skipped)."));
+            SetStatus(() => Text($"已确认 {connectedDisplays} 路，跳过 {skippedOfflineDisplays} 个离线、占用或失效的目标。",
+                $"Confirmed {connectedDisplays} streams. Skipped {skippedOfflineDisplays} offline, occupied or unavailable targets."));
         }
         else
         {
-            SetStatus(() => Text($"已统一连接 {connectedDisplays} 块扩展显示器。", $"Connected {connectedDisplays} extended display(s)."));
+            var requested=toRun.Sum(item=>item.Eligible.Length);
+            SetStatus(() => connectedDisplays==requested?Text($"已连接 {connectedDisplays} 路。",$"Connected {connectedDisplays} streams."):
+                Text($"已提交 {requested} 路，首帧确认进度见各屏状态。",$"Requested {requested} streams. See each display for first-frame confirmation."));
+        }
+        }
+        finally
+        {
+            foreach(var (client,prior) in reservationsBefore.Where(item=>!completed.Contains(item.Key)))
+            {
+                if(!prior.Held){await ReleaseReceiverLease(client);continue;}
+                using var cleanup=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try {await client.ReleaseUnusedRegions(prior.Claims,cleanup.Token);}
+                catch(Exception error)when(error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException){}
+            }
         }
     }
 }

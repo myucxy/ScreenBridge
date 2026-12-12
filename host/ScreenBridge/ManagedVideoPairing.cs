@@ -21,7 +21,14 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
     public async Task Prepare(string executable, string settings)
     {
         var state = Path.Combine(config, "sunshine_state.json");
-        if (File.Exists(_credential) && File.Exists(state)) return;
+        if (File.Exists(state))
+        {
+            if (ReadState(state) is not null)
+            {
+                if (File.Exists(_credential)) return;
+            }
+            else File.Move(state, state + ".corrupt-" + Guid.NewGuid().ToString("N"));
+        }
         var password = Convert.ToHexString(RandomNumberGenerator.GetBytes(24));
         var start = new ProcessStartInfo(executable) { WorkingDirectory = Path.GetDirectoryName(executable)!, UseShellExecute = false, CreateNoWindow = true };
         foreach (var argument in new[] { settings, "--creds", Username, password })
@@ -35,6 +42,7 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
             throw PairingFailed();
         }
         if (process.ExitCode != 0) throw PairingFailed();
+        if (!File.Exists(state) || ReadState(state) is null) throw PairingFailed();
         var temporary = _credential + ".pending";
         try
         {
@@ -48,7 +56,7 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
     {
         var state = Path.Combine(config, "sunshine_state.json");
         if (!File.Exists(state)) throw PairingFailed();
-        var document = JsonNode.Parse(File.ReadAllText(state))?.AsObject() ?? throw PairingFailed();
+        var document = ReadState(state) ?? throw PairingFailed();
         if (document["root"] is not JsonObject identity)
         {
             identity = new JsonObject();
@@ -59,10 +67,20 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
         var temporary = state + ".pending";
         try
         {
-            File.WriteAllText(temporary, document.ToJsonString());
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, document);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(temporary, state, overwrite: true);
         }
         finally { if (File.Exists(temporary)) try { File.Delete(temporary); } catch (IOException) { } }
+    }
+
+    static JsonObject? ReadState(string path)
+    {
+        try { return JsonNode.Parse(File.ReadAllText(path)) as JsonObject; }
+        catch (JsonException) { return null; }
     }
 
     HttpClient Open()
@@ -89,18 +107,21 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
     public Task Ensure(BoxClient client, IPAddress receiver, string deviceId, CancellationToken cancellation=default) =>
         Ensure(receiver, deviceId, () => client.VideoPair(videoPort,cancellation),cancellation);
 
-    internal async Task Ensure(IPAddress receiver, string deviceId, Func<Task<VideoPairing>> requestPairing,CancellationToken cancellation=default)
+    internal async Task Ensure(IPAddress receiver, string deviceId, Func<Task<VideoPairing>> requestPairing,
+        CancellationToken cancellation=default, bool replaceStaleAuthorization=false)
     {
         using var sunshine = Open();
         var name = $"ScreenBridge {deviceId}";
         var legacyName = $"Wyse {deviceId}";
         using var clients = await Get(sunshine, "clients/list",cancellation);
-        if (clients.RootElement.GetProperty("named_certs").EnumerateArray().Any(entry =>
-            (entry.GetProperty("name").GetString() is var n && (n == name || n == legacyName)) && entry.GetProperty("enabled").GetBoolean()))
+        var matching = clients.RootElement.GetProperty("named_certs").EnumerateArray()
+            .Where(entry => entry.GetProperty("name").GetString() is var n && (n == name || n == legacyName)).ToArray();
+        if (!replaceStaleAuthorization && matching.Any(entry => entry.GetProperty("enabled").GetBoolean()))
             return;
 
         using var csrf = await Get(sunshine, "csrf-token",cancellation);
         var token = csrf.RootElement.GetProperty("csrf_token").GetString() ?? throw PairingFailed();
+        if (replaceStaleAuthorization) await RevokeEntries(sunshine, matching, token, cancellation);
         var pairing = await requestPairing();
         var timer = Stopwatch.StartNew();
         var pollMs = 75;
@@ -133,13 +154,13 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
                     await Task.Delay(confirmMs, cancellation);
                     confirmMs = Math.Min(150, confirmMs * 2);
                 }
-                return;
+                throw PairingFailed();
             }
             await Task.Delay(pollMs,cancellation);
             pollMs = Math.Min(150, pollMs * 2);
         } while (timer.Elapsed < TimeSpan.FromSeconds(24));
-        throw new InvalidOperationException(Text("接收端无法连接 Windows 串流端口。请检查两端是否在同一局域网，或打开「高级设置 → 允许专用网络连接」。",
-            "The receiver could not reach the Windows streaming ports. Check the local network or select Advanced → Allow private LAN."));
+        throw new InvalidOperationException(Text("等待接收端发起视频配对超时。请检查接收端播放器和版本；若串流端口不可达，请检查局域网设置。",
+            "Timed out waiting for the receiver to start video pairing. Check the receiver player and version. If the streaming ports are unreachable, check the LAN settings."));
     }
 
     public async Task Revoke(string deviceId)
@@ -151,6 +172,11 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
         if(entries.Length==0)return;
         using var csrf=await Get(sunshine,"csrf-token");
         var token=csrf.RootElement.GetProperty("csrf_token").GetString()??throw PairingFailed();
+        await RevokeEntries(sunshine,entries,token,CancellationToken.None);
+    }
+
+    static async Task RevokeEntries(HttpClient sunshine, JsonElement[] entries, string token, CancellationToken cancellation)
+    {
         foreach(var entry in entries)
         {
             using var request=new HttpRequestMessage(HttpMethod.Post,"clients/unpair")
@@ -158,10 +184,10 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
                 Content=JsonContent.Create(new{uuid=entry.GetProperty("uuid").GetString()})
             };
             request.Headers.Add("X-CSRF-Token",token);
-            using var response=await sunshine.SendAsync(request);
+            using var response=await sunshine.SendAsync(request,cancellation);
             if(!response.IsSuccessStatusCode)
                 throw new InvalidOperationException(Text("无法撤销串流授权，请重试。", "Could not revoke streaming access. Try again."));
-            using var result=await response.Content.ReadFromJsonAsync<JsonDocument>();
+            using var result=await response.Content.ReadFromJsonAsync<JsonDocument>(cancellation);
             if(result?.RootElement.GetProperty("status").GetBoolean()!=true)
                 throw new InvalidOperationException(Text("无法撤销串流授权，请重试。", "Could not revoke streaming access. Try again."));
         }

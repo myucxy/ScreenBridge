@@ -100,13 +100,17 @@ def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-a
         if region_player:
             payload["usr/share/doc/screenbridge-receiver/moonlight-region.patch"] = (
                 (patches / "0002-x11-pin-stream-window-to-region.patch").read_bytes(), 0o644)
+        if b"screenbridge-x11-first-frame 1\x00" in player:
+            payload["usr/share/doc/screenbridge-receiver/moonlight-first-frame.patch"] = (
+                (patches / "0003-x11-report-first-video-frame.patch").read_bytes(), 0o644)
         copyright_path = "usr/share/doc/screenbridge-receiver/copyright"
         own_license = payload[copyright_path][0].split(b"\nComment:", 1)[0]
         payload[copyright_path] = (own_license + b"\n\nFiles: usr/lib/screenbridge/moonlight-output\n"
             b"Copyright: Moonlight Game Streaming Project contributors\nLicense: GPL-3+\n"
             b" See /usr/share/common-licenses/GPL-3 for the license text.\n"
             b"Comment: Source https://github.com/moonlight-stream/moonlight-qt/tree/de2467e433821664cdd2224aad8c89a625be1ad9\n"
-            b" Apply moonlight-output.patch and, if present, moonlight-region.patch in that order with the upstream submodules checked out.\n", 0o644)
+            b" Apply moonlight-output.patch, moonlight-region.patch, and moonlight-first-frame.patch in that order,\n"
+            b" skipping any absent patches, with the upstream submodules checked out.\n", 0o644)
         render_runtime = (
             b"libavcodec61, libavformat61, libavutil59, libswscale8, libdrm2, libegl1, libopus0, "
             b"libsdl2-2.0-0, libsdl2-ttf-2.0-0, libssl3t64, libvdpau1, libwayland-client0, "

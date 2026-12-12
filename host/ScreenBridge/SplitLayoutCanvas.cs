@@ -1,40 +1,5 @@
 namespace ScreenBridge;
 
-static class SplitLayoutPresets
-{
-    internal static readonly (int[] Columns,int[] Rows)[] Sizes =
-        [([1],[1]),([1,1],[1]),([1,2],[1]),([2,1],[1]),([1],[1,1]),([1],[1,2]),([1,1,1],[1,1,1])];
-
-    internal static int Identify(DisplaySplitPlan plan)
-    {
-        if(plan.Slots.Any(slot=>slot.Columns>1||slot.Rows>1))return Sizes.Length;
-        var index=Array.FindIndex(Sizes,preset=>Equivalent(plan.ColumnWeights,preset.Columns)&&Equivalent(plan.RowWeights,preset.Rows));
-        return index<0?Sizes.Length:index;
-    }
-
-    static bool Equivalent(int[] first,int[] second) => first.Length==second.Length &&
-        first.Select((weight,index)=>(long)weight*second[0]==(long)second[index]*first[0]).All(equal=>equal);
-
-    internal static int[] FromEdges(int length,int[] edges)
-    {
-        foreach(var axis in Sizes.SelectMany(preset=>new[]{preset.Columns,preset.Rows}).Where(weights=>weights.Length+1==edges.Length))
-            if(DisplaySplitPlan.Edges(length,axis).SequenceEqual(edges))return axis;
-        var spans=edges.Zip(edges.Skip(1),(from,to)=>to-from).ToArray();
-        return Normalize(spans);
-    }
-
-    internal static int[] Normalize(int[] weights)
-    {
-        static int Gcd(int a,int b)
-        {
-            while(b!=0)(a,b)=(b,a%b);
-            return a;
-        }
-        var divisor=weights.Aggregate(Gcd);
-        return divisor==1?weights:weights.Select(weight=>weight/divisor).ToArray();
-    }
-}
-
 sealed class SplitLayoutCanvas : Control
 {
     Mode? _mode;
@@ -191,7 +156,7 @@ sealed class SplitLayoutCanvas : Control
             Invalidate();
             return;
         }
-        if(_regions.FirstOrDefault(region=>region.Bounds.Contains((int)x,(int)y)) is { } hit)
+        if(_regions.FirstOrDefault(region=>region.Contains(x,y)) is { } hit)
             RegionClicked?.Invoke(hit.Id,ModifierKeys.HasFlag(Keys.Control));
     }
 

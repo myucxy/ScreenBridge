@@ -94,7 +94,7 @@ static class DesktopIntegration
 
     internal static bool HasStartMenuShortcut() { EnsureShortcutCache(); return _startMenuShortcutCached; }
 
-    internal static void CreateShortcut(string shortcutPath, string targetExe, string? description = null)
+    internal static void CreateShortcut(string shortcutPath, string targetExe, string? description = null, string? managedEntry = null)
     {
         if (string.IsNullOrWhiteSpace(targetExe) || !Path.IsPathFullyQualified(targetExe))
             throw new ArgumentException("A fully qualified target executable path is required.", nameof(targetExe));
@@ -103,14 +103,14 @@ static class DesktopIntegration
 
         if (Thread.CurrentThread.GetApartmentState() == ApartmentState.STA)
         {
-            CreateShortcutCore(shortcutPath, targetExe, description);
+            CreateShortcutCore(shortcutPath, targetExe, description, managedEntry);
             InvalidateShortcutCache();
             return;
         }
         ExceptionDispatchInfo? captured = null;
         var sta = new Thread(() =>
         {
-            try { CreateShortcutCore(shortcutPath, targetExe, description); }
+            try { CreateShortcutCore(shortcutPath, targetExe, description, managedEntry); }
             catch (Exception error) { captured = ExceptionDispatchInfo.Capture(error); }
         });
         sta.SetApartmentState(ApartmentState.STA);
@@ -120,14 +120,15 @@ static class DesktopIntegration
         InvalidateShortcutCache();
     }
 
-    static void CreateShortcutCore(string shortcutPath, string targetExe, string? description)
+    static void CreateShortcutCore(string shortcutPath, string targetExe, string? description, string? managedEntry)
     {
         var shellLink = (IShellLinkW)new ShellLinkCoClass();
         try
         {
             shellLink.SetPath(targetExe);
-            shellLink.SetWorkingDirectory(Path.GetDirectoryName(targetExe) ?? "");
-            shellLink.SetIconLocation(targetExe, 0);
+            shellLink.SetWorkingDirectory(Path.GetDirectoryName(managedEntry ?? targetExe) ?? "");
+            shellLink.SetIconLocation(managedEntry is null ? targetExe : Path.ChangeExtension(managedEntry, ".exe"), 0);
+            if (managedEntry is not null) shellLink.SetArguments($"\"{managedEntry}\"");
             if (!string.IsNullOrEmpty(description))
                 shellLink.SetDescription(description);
             var file = (IPersistFile)shellLink;

@@ -1,0 +1,340 @@
+using System.Text.Json;
+using static ScreenBridge.UiLanguage;
+
+namespace ScreenBridge;
+
+sealed partial class MainWindow
+{
+    readonly CancellationTokenSource _configurationLifetime=new();
+    readonly HashSet<BoxClient> _configurationWatchers=[];
+    sealed record PendingRotation(string TrialId, BoxStatus Before, DisplayInfo Display, ReceiverPreferences? Resume);
+    readonly Dictionary<BoxClient,PendingRotation> _pendingRotations=[];
+    readonly Dictionary<string,HashSet<string>> _releasedRegions=new(StringComparer.Ordinal);
+    readonly Dictionary<string,HashSet<OutputSelection>> _temporaryRegions=new(StringComparer.Ordinal);
+
+    // Immediate actions override only the running session. Never write them into a saved plan.
+    internal static OutputSelection[] SessionSelection(OutputSelection[] selected,HashSet<string>? released,
+        IEnumerable<OutputSelection>? temporary,OutputSelection[]? active)
+    {
+        var retained=selected.Where(item=>item.RegionId is null || released?.Contains(item.RegionId)!=true);
+        var extras=(temporary??[]).Where(item=>item.RegionId!=null && active?.Contains(item)==true);
+        return retained.Concat(extras).Distinct().ToArray();
+    }
+
+    OutputSelection[] SessionSelection(string address,OutputSelection[] selected)=>SessionSelection(selected,
+        _releasedRegions.GetValueOrDefault(address),_temporaryRegions.GetValueOrDefault(address),_outputControllers[address].LivePreferences?.Selected);
+
+    string? RegionOverride(UnifiedDisplayRow row)
+    {
+        if(row.Selection is not {RegionId:{} region} selection)return null;
+        if(row.Checked && _releasedRegions.GetValueOrDefault(row.Address)?.Contains(region)==true)return "released";
+        if(!row.Checked && _temporaryRegions.GetValueOrDefault(row.Address)?.Contains(selection)==true &&
+           _outputControllers[row.Address].LivePreferences?.Selected?.Contains(selection)==true)return "temporary";
+        return null;
+    }
+
+    static bool OlderConfiguration(BoxStatus incoming,BoxStatus? current)
+    {
+        if(incoming.Config is not {} next || current?.Config is not {} previous || previous.Epoch!=next.Epoch)return false;
+        if(next.Revision!=previous.Revision)return next.Revision<previous.Revision;
+        var before=previous.Cursor.Split('-');var after=next.Cursor.Split('-');
+        return before.Length==2&&after.Length==2&&before[0]==after[0]&&long.TryParse(before[1],out var oldValue)&&long.TryParse(after[1],out var value)&&value<oldValue;
+    }
+
+    void TrackReceiverConfiguration(BoxClient client,BoxStatus status)
+    {
+        if(!IsHandleCreated || _cleanedUp || status.Config is null || !_configurationWatchers.Add(client))return;
+        _=WatchReceiverConfiguration(client,status.Config.Cursor,_configurationLifetime.Token);
+    }
+
+    async Task WatchReceiverConfiguration(BoxClient client,string cursor,CancellationToken stop)
+    {
+        var address=client.Address.ToString();
+        try
+        {
+            while(!stop.IsCancellationRequested && _pairedReceivers.GetValueOrDefault(address)==client)
+            {
+                var previous=_inventories.GetValueOrDefault(address);
+                var snapshot=await client.WatchConfiguration(cursor,stop);
+                if(stop.IsCancellationRequested || IsDisposed || _pairedReceivers.GetValueOrDefault(address)!=client)return;
+                if(snapshot is null)continue;
+                if(!snapshot.Paired || snapshot.Config is null || snapshot.DeviceId!=previous?.DeviceId)return;
+                var current=_inventories.GetValueOrDefault(address);
+                if(current!=previous && current?.Config is {} refreshed && (refreshed.Epoch!=snapshot.Config.Epoch || refreshed.Cursor==snapshot.Config.Cursor || OlderConfiguration(snapshot,current))){cursor=refreshed.Cursor;continue;}
+                cursor=snapshot.Config.Cursor;
+                if(OlderConfiguration(snapshot,current))return;
+                _inventories[address]=snapshot;
+                if(_client==client)_box=snapshot;
+                _offlineReceivers.Remove(address);
+                UpdateOutputList();
+                await Task.Delay(120,stop);
+            }
+        }
+        catch(Exception error) when(error is IOException or HttpRequestException or InvalidOperationException or OperationCanceledException or JsonException) { }
+        finally {_configurationWatchers.Remove(client);}
+    }
+
+    async Task<DesktopReply> ChangeReceiverConfiguration(DesktopCommand command,CancellationToken cancellation)
+    {
+        var client=RequireDesktopReceiver(command);
+        var address=client.Address.ToString();
+        var previous=_inventories.GetValueOrDefault(address);
+        if(previous?.Config is null)throw new BoxRequestException("PLAYBACK_UNAVAILABLE");
+        if(command.DeviceId!=null && previous.DeviceId!=command.DeviceId)throw new BoxRequestException("DISPLAY_CHANGED");
+        if(command.Action=="config-resume")return await ResumeChangedPanel(client,command,cancellation);
+        if(command.Action is "config-request" or "config-approve" or "config-reject" or "config-cancel")
+        {
+            if(!previous.Config.LayoutApproval)throw new BoxRequestException("LAYOUT_IN_USE");
+            var updated=await client.LayoutDecision(command,cancellation);
+            if(updated.DeviceId!=previous.DeviceId || updated.Config==null)throw new BoxRequestException("DISPLAY_CHANGED");
+            if(!OlderConfiguration(updated,_inventories.GetValueOrDefault(address)))_inventories[address]=updated;
+            if(client==_client)_box=_inventories[address];
+            UpdateOutputList();
+            return ReadDesktopDashboard();
+        }
+        if(command.Action=="config-trial")return await BeginDirectionTrial(client,command,cancellation);
+        var finishing=command.Action is "config-confirm" or "config-revert";
+        PendingRotation? pending=null;
+        var expired=false;
+        BoxStatus next;
+        if(finishing)
+        {
+            if(!_pendingRotations.TryGetValue(client,out pending) || pending.TrialId!=command.TrialId)
+                throw new BoxRequestException("TRIAL_EXPIRED");
+            try
+            {
+                next=await client.FinishDirection(pending.TrialId,command.Action=="config-confirm",cancellation);
+            }
+            catch(BoxRequestException error) when(error.Code=="TRIAL_EXPIRED")
+            {
+                // The receiver's timer starts before the UI countdown. Rollback can still be
+                // probing the display when our command arrives. Verify it before resuming.
+                expired=true;
+                var deadline=Environment.TickCount64+5000;
+                do
+                {
+                    next=await ReadInventory(client,cancellation);
+                    if(next.Config?.Rotating is null)break;
+                    await Task.Delay(200,cancellation);
+                }while(Environment.TickCount64<deadline);
+                if(!VerifiedRotationRollback(pending.Before,pending.Display,next))throw;
+            }
+            finally { _pendingRotations.Remove(client); }
+        }
+        else if(command.Action is "config-save" or "config-publish" or "config-private" or "config-clear")
+        {
+            if(command.Action!="config-save" && _preferences.Read(client).RequestedSplit(previous) is {} activeSplit &&
+               activeSplit.Connector!=command.Connector)
+                throw new InvalidOperationException(Text("请先将此设备另一块屏上的旧版私有分屏恢复为整屏。","Restore the legacy private split on the other display first."));
+            next=await client.EditReceiver(command,cancellation);
+        }
+        else throw new BoxRequestException("INVALID_REQUEST");
+        if(next.Config is null||next.DeviceId!=previous.DeviceId)throw new BoxRequestException("DISPLAY_CHANGED");
+        if(!OlderConfiguration(next,_inventories.GetValueOrDefault(address)))_inventories[address]=next;
+        if(client==_client)_box=_inventories[address];
+        if(command.Action is "config-private" or "config-publish" or "config-clear")
+        {
+            var prefs=_preferences.Read(client);
+            var other=(prefs.Selected??[]).Where(item=>item.Connector!=command.Connector&&!item.Connector.StartsWith(command.Connector+"~",StringComparison.Ordinal)).ToList();
+            if(command.Action=="config-private" && next.Config.RegionCapacity==0)other.AddRange((next.Published??[]).Where(item=>item.Parent==command.Connector).Select(OutputSelection.From));
+            else if(command.Action is "config-publish" or "config-private")other.AddRange((prefs.Selected??[]).Where(item=>item.RegionId!=null && item.Resolve(next.Published??[])?.Parent==command.Connector));
+            if(command.Action=="config-clear")other.AddRange(SplitParents(next).Where(item=>item.Connector==command.Connector).Select(OutputSelection.From));
+            _preferences.Save(client,prefs with {Selected=other.ToArray(),UseSplit=false,ActiveSplitPlan=null});
+            if(_drafts.TryGetValue(client.Fingerprint,out var draft))
+                _drafts[client.Fingerprint]=draft.Where(item=>item.Connector!=command.Connector&&!item.Connector.StartsWith(command.Connector+"~",StringComparison.Ordinal))
+                    .Concat(other.Where(item=>item.Connector==command.Connector||item.Connector.StartsWith(command.Connector+"~",StringComparison.Ordinal))).ToArray();
+        }
+        if(pending!=null && !expired && command.Action=="config-confirm")
+        {
+            var panel=SplitParents(next).SingleOrDefault(d=>d.Connector==pending.Display.Connector &&
+                StringComparer.OrdinalIgnoreCase.Equals(d.EdidSha256,pending.Display.EdidSha256))??throw new BoxRequestException("DISPLAY_CHANGED");
+            var delta=panel.Rotation-pending.Display.Rotation;
+            var saved=_preferences.Read(client);
+            var rotated=RotateActiveLayout(saved,panel,delta);
+            if(rotated!=saved)_preferences.Save(client,rotated);
+            if(pending.Resume is {} running)pending=pending with{Resume=RotateActiveLayout(running,panel,delta)};
+        }
+        if(pending?.Resume is {} resume)await ResumeReceiverStreams(client,resume,cancellation);
+        UpdateOutputList();
+        if(expired && command.Action=="config-confirm")throw new BoxRequestException("TRIAL_EXPIRED");
+        SetStatus(()=>Text("接收端已确认，其他已配对电脑将自动同步。","Receiver confirmed. Paired computers will sync automatically."));
+        return ReadDesktopDashboard();
+    }
+
+    internal static ReceiverPreferences RotateActiveLayout(ReceiverPreferences prefs,DisplayInfo screen,int delta)
+    {
+        if(delta==0 || !prefs.UseSplit || prefs.ActiveSplitPlan is not {} layout || !layout.Matches(screen))return prefs;
+        return prefs with {ActiveSplitPlan=layout.Rotate(delta)};
+    }
+
+    internal static bool VerifiedRotationRollback(BoxStatus before,DisplayInfo original,BoxStatus current) =>
+        current.Paired && current.DeviceId==before.DeviceId && before.Config is {} prior &&
+        current.Config is {Rotating:null} config && config.Epoch==prior.Epoch && config.Revision==prior.Revision &&
+        current.LastError!="ORIENTATION_RESTORE_FAILED" &&
+        SplitParents(current).Any(d=>d.Connector==original.Connector && d.EdidSha256==original.EdidSha256 &&
+            d.Rotation==original.Rotation && d.Current.Width==original.Current.Width && d.Current.Height==original.Current.Height);
+
+    async Task<DesktopReply> BeginDirectionTrial(BoxClient client,DesktopCommand command,CancellationToken cancellation)
+    {
+        var address=client.Address.ToString();
+        var status=await ReadInventory(client,cancellation);
+        if(status.Config?.Epoch!=command.Epoch || status.Config?.Revision!=command.Revision || status.DisplayGeneration!=command.Generation)
+            throw new BoxRequestException("CONFIG_CHANGED");
+        var display=SplitParents(status).SingleOrDefault(item=>item.Connector==command.Connector && item.EdidSha256==command.Edid)??throw new BoxRequestException("DISPLAY_CHANGED");
+        bool Target(string connector)=>connector==display.Connector || connector.StartsWith(display.Connector+"~",StringComparison.Ordinal);
+        if(status.HostDisplay=="off" || status.Outputs?.Any(item=>(item.Occupied||item.State=="in_use")&&Target(item.Connector))==true)
+            throw new BoxRequestException("LAYOUT_IN_USE");
+        var controller=_outputControllers[address];
+        var active=controller.LivePreferences;
+        var targets=active?.Eligible(status)??[];
+        var reconnect=targets.Any(item=>Target(item.Connector));
+        if(reconnect)
+        {
+            if(command.Value!=true || targets.Any(item=>!Target(item.Connector)))throw new BoxRequestException("LAYOUT_IN_USE");
+            if(active!.RequestedSplit(status) is {} split && command.Number is {} angle)
+            {
+                var delta=angle-display.Rotation;
+                var rotatedMode=delta%180==0?display.Current:new Mode(display.Current.Height,display.Current.Width,display.Current.Rate);
+                if(split.Rotate(delta).Calculate(rotatedMode).Any(item=>item.Selected &&
+                    (!item.ModeSupported || item.Width>status.SplitWidthLimit || item.Height>status.SplitHeightLimit)))
+                    throw new BoxRequestException("MODE_UNSUPPORTED");
+            }
+            await client.Stop(cancellation);
+            await controller.StopAsync();
+            await ReleaseReceiverLease(client);
+        }
+        try
+        {
+            var latest=await ReadInventory(client,cancellation);
+            var trial=await client.TryDirection(command with {Generation=latest.DisplayGeneration},cancellation);
+            _pendingRotations[client]=new(trial.TrialId,status,display,reconnect?active:null);
+            return new DesktopReply(Trial:trial);
+        }
+        catch
+        {
+            if(reconnect)_resumePending.Add(address);
+            throw;
+        }
+    }
+
+    internal static OutputSelection[] MapLayoutSelection(OutputSelection[] selected,LayoutChange change,DisplayInfo[] targets)
+    {
+        bool Affected(OutputSelection item)=>item.Connector==change.Connector || item.Connector.StartsWith(change.Connector+"~",StringComparison.Ordinal);
+        var old=selected.Where(Affected).ToArray();
+        var retained=selected.Where(item=>!Affected(item));
+        if(old.Length==0)return retained.ToArray();
+        var matches=targets.Where(d=>old.Any(s=>s.Connector==change.Connector || s.RegionId!=null && s.RegionId==d.RegionId || d.Connector==change.Connector));
+        return retained.Concat(matches.Select(OutputSelection.From)).Distinct().ToArray();
+    }
+
+    readonly HashSet<string> _handledLayoutChanges=new(StringComparer.Ordinal);
+    async Task<DesktopReply> ResumeChangedPanel(BoxClient client,DesktopCommand command,CancellationToken cancellation)
+    {
+        var address=client.Address.ToString();var controller=_outputControllers[address];
+        var latest=await ReadInventory(client,cancellation);
+        var change=latest.Config?.Changes?.SingleOrDefault(item=>item.Id==command.RowKey && item.Connector==command.Connector &&
+            item.State=="applied" && item.Participant && item.Voted);
+        if(change==null||latest.DeviceId!=command.DeviceId||latest.Config!.Epoch!=command.Epoch||latest.Config.Revision!=change.Revision)
+            throw new BoxRequestException("CONFIG_CHANGED");
+        if(!client.HasLease || controller.LivePreferences is not {} live || !_handledLayoutChanges.Add(change.Id))return ReadDesktopDashboard();
+        bool Affected(string connector)=>connector==change.Connector||connector.StartsWith(change.Connector+"~",StringComparison.Ordinal);
+        var targets=latest.SelectableDisplays.Where(item=>Affected(item.Connector)&&(change.Resume??[]).Contains(item.Connector)).ToArray();
+        var prefs=_preferences.Read(client);
+        // A temporarily released but still valid region remains in the default
+        // plan. It must not be reconnected as a side effect of a ratio edit.
+        var savedTargets=latest.SelectableDisplays.Where(d=>Affected(d.Connector) &&
+            (targets.Contains(d) || d.RegionId!=null && (prefs.Selected??[]).Any(s=>s.RegionId==d.RegionId))).ToArray();
+        var saved=MapLayoutSelection(prefs.Selected??[],change,savedTargets);
+        var remaining=(live.Selected??[]).Where(s=>!Affected(s.Connector)).ToArray();
+        var active=live with {Selected=remaining,UseSplit=false,ActiveSplitPlan=null};
+        client.ForgetChangedRegions(change.Connector);
+        await controller.DetachChangedPanel(change.Connector,active);
+        try
+        {
+            _preferences.Save(client,prefs with {Selected=saved,UseSplit=false,ActiveSplitPlan=null});
+            if(_drafts.TryGetValue(client.Fingerprint,out var draft))_drafts[client.Fingerprint]=MapLayoutSelection(draft,change,savedTargets);
+            _temporaryRegions.GetValueOrDefault(address)?.RemoveWhere(s=>Affected(s.Connector));
+            foreach(var item in targets.Select(OutputSelection.From).Where(s=>s.RegionId!=null&&!saved.Contains(s)))
+            {
+                if(!_temporaryRegions.TryGetValue(address,out var temporary))_temporaryRegions[address]=temporary=[];
+                temporary.Add(item);
+            }
+            if(targets.Length!=(change.Resume?.Length??0))throw new BoxRequestException("DISPLAY_CHANGED");
+            if(targets.Length>0)
+            {
+                var desired=active with {Selected=remaining.Concat(targets.Select(OutputSelection.From)).ToArray()};
+                if(_receiverInfo.TryGetValue(address,out var info) && info.ExclusiveSession)
+                    await client.SwitchLayoutLease(SelectedLayout=="extend" && VideoPort!=0 && info.OutputStreaming &&
+                        (info.PerOutputSharing || latest.UsesPublishedLayout),cancellation);
+                await ResumeReceiverStreams(client,desired,cancellation);
+            }
+        }
+        finally
+        {
+            if(controller.ActiveOutputs().Count==0 && remaining.Length==0)
+            {
+                await controller.StopAsync();await ReleaseReceiverLease(client);
+            }
+            else _reservations.Trim();
+        }
+        UpdateOutputList();return ReadDesktopDashboard();
+    }
+
+    async Task ResumeReceiverStreams(BoxClient client,ReceiverPreferences preferences,CancellationToken cancellation)
+    {
+        var address=client.Address.ToString();
+        var latest=await ReadInventory(client,cancellation);
+        var info=_receiverInfo[address];
+        if(preferences.Eligible(latest).Length==0)throw new BoxRequestException("DISPLAY_CHANGED");
+        await WithReceiverLease(client,info,cancellation,()=>ConnectOutputs(client,latest,preferences,true,true,cancellation));
+        await ReadInventory(client,cancellation);
+    }
+
+    async Task<DesktopReply> ChangeRegionConnection(DesktopCommand command,CancellationToken cancellation)
+    {
+        var client=RequireDesktopReceiver(command);
+        var address=client.Address.ToString();
+        var status=await ReadInventory(client,cancellation);
+        var region=status.Published?.SingleOrDefault(item=>item.Connector==command.Connector && item.RegionId==command.RowKey && item.RegionId!=null)
+            ??throw new BoxRequestException("DISPLAY_CHANGED");
+        if(status.DisplayGeneration!=command.Generation)throw new BoxRequestException("DISPLAY_CHANGED");
+        var controller=_outputControllers[address];
+        if(command.Action=="region-release")
+        {
+            await controller.ReleaseRegion(client,region,cancellation);
+            if(!_releasedRegions.TryGetValue(address,out var released))_releasedRegions[address]=released=new(StringComparer.Ordinal);
+            if(SafeReadPreferences(client).Selected?.Contains(OutputSelection.From(region))==true)released.Add(region.RegionId!);
+            _temporaryRegions.GetValueOrDefault(address)?.Remove(OutputSelection.From(region));
+            if(!controller.Requested){_resumePending.Remove(address);await ReleaseReceiverLease(client);}
+        }
+        else
+        {
+            if(status.Outputs?.Any(item=>item.Connector==region.Connector && item.Occupied)==true)throw new BoxRequestException("OUTPUT_IN_USE");
+            var preferences=controller.LivePreferences??SafeReadPreferences(client) with {Selected=[]};
+            var active=preferences.Eligible(status).Select(OutputSelection.From).Append(OutputSelection.From(region)).Distinct().ToArray();
+            await ResumeReceiverStreams(client,preferences with {Selected=active,UseSplit=false,ActiveSplitPlan=null},cancellation);
+            _releasedRegions.GetValueOrDefault(address)?.Remove(region.RegionId!);
+            if(SafeReadPreferences(client).Selected?.Contains(OutputSelection.From(region))!=true)
+            {
+                if(!_temporaryRegions.TryGetValue(address,out var temporary))_temporaryRegions[address]=temporary=[];
+                temporary.Add(OutputSelection.From(region));
+            }
+        }
+        await ReadInventory(client,cancellation);
+        UpdateOutputList();
+        return ReadDesktopDashboard();
+    }
+
+    static bool CanSelectDesktopRow(UnifiedDisplayRow row)=>row.Checkable && row.Online && !row.NeedsRepair &&
+        !row.Busy && !row.PlaybackBlocked && row.Display is {LinkBad:false};
+
+    void SetVisibleSelections(string[] keys,bool selected)
+    {
+        var byKey=CollectUnifiedRows(_receiverFilter).ToDictionary(row=>row.RowKey,StringComparer.Ordinal);
+        var visible=keys.Distinct(StringComparer.Ordinal).Select(key=>byKey.GetValueOrDefault(key)??throw new BoxRequestException("DISPLAY_CHANGED")).ToArray();
+        if(visible.Any(row=>!row.Checkable || selected && !CanSelectDesktopRow(row)))throw new BoxRequestException("DISPLAY_CHANGED");
+        foreach(var row in visible.Where(row=>row.Checked!=selected))
+            SetUnifiedRowChecked(new UnifiedRowTag(row.Address,row.Fingerprint,row.Selection,row.RowKey,row.Checkable,row.ActionKind),selected,refresh:false);
+        UpdateOutputList();
+    }
+}

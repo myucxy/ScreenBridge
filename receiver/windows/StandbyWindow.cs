@@ -72,6 +72,7 @@ sealed class StandbyWindow : Form
     int primaryDisplay;
     string? primaryConnector;
     string? splitParent;
+    readonly HashSet<string> splitParents = new(StringComparer.OrdinalIgnoreCase);
     string? sessionState;
     bool available, busy, paired, playable;
     bool fullscreen;
@@ -147,7 +148,7 @@ sealed class StandbyWindow : Form
     string T(string zh, string en) => chinese ? zh : en;
 
     bool IsPrimarySleeping => primaryConnector is not null && sleepingConnectors.Contains(primaryConnector);
-    bool IsPrimarySplit => splitParent is not null && splitParent == primaryConnector;
+    bool IsPrimarySplit => primaryConnector is not null && splitParents.Contains(primaryConnector);
 
     void OnUpdateLinkClicked()
     {
@@ -457,6 +458,10 @@ sealed class StandbyWindow : Form
             sessionState = details.TryGetProperty("state", out var session) ? session.GetString() : null;
             playerPID = details.TryGetProperty("player_pid", out var process) && process.TryGetInt32(out var pid) ? pid : 0;
             splitParent = details.TryGetProperty("split_parent", out var split) ? split.GetString() : null;
+            splitParents.Clear();
+            if (splitParent is not null) splitParents.Add(splitParent);
+            if (details.TryGetProperty("split_parents", out var parents) && parents.ValueKind == JsonValueKind.Array)
+                foreach (var item in parents.EnumerateArray()) if (item.GetString() is { } port) splitParents.Add(port);
 
             var nextPlayers = new List<ActivePlayerRow>();
             if (details.TryGetProperty("active_players", out var playersProp) && playersProp.ValueKind == JsonValueKind.Array)
@@ -630,7 +635,7 @@ sealed class StandbyWindow : Form
         if (player.Placement is not { Length: 32 } id) return;
         var target = new Rectangle(player.X, player.Y, player.Width, player.Height);
         var parent = outputs.FirstOrDefault(output => output.Port == player.Parent);
-        bool validTarget = fullscreen && parent is not null && player.Parent == splitParent &&
+        bool validTarget = fullscreen && parent is not null && player.Parent is not null && splitParents.Contains(player.Parent) &&
             target.Width > 0 && target.Height > 0 && new Rectangle(parent.X, parent.Y, parent.Width, parent.Height).Contains(target);
         if (regionPlayers.TryGetValue(id, out var prepared))
         {
@@ -705,7 +710,7 @@ sealed class StandbyWindow : Form
                 sec = new SecondaryStandbyWindow();
                 secondaryWindows[connector] = sec;
             }
-            var sleeping = sleepingConnectors.Contains(connector) || connector == splitParent;
+            var sleeping = sleepingConnectors.Contains(connector) || splitParents.Contains(connector);
             sec.UpdateContent(row, pin.Text, addresses, chinese, currentVersion, sleeping);
             if (!sec.Visible) sec.Show();
         }

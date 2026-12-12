@@ -91,6 +91,9 @@ sealed class SetupPayload(string settings)
         var engine=Path.Combine(_root,"sunshine.exe");
         var serviceMissing=installDriver&&IsDefaultInstallLocation()&&!CaptureService.IsInstalled();
         if(driverMissing||serviceMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing);
+        if((extend||installDriver) && DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),interactive:true))
+            await DriverSetup.RequestVirtualDisplays(1,enable:true);
+        if(extend||installDriver)await WindowsDisplay.EnsurePhysicalPrimary();
         if(extend && WindowsDisplay.FindVirtualDisplays().Count==0)
         {
             var timer=Stopwatch.StartNew();

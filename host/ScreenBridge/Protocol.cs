@@ -9,9 +9,6 @@ namespace ScreenBridge;
 
 public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps,
     [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? QualityMode = null);
-public sealed record Mode(int Width, int Height, double Rate);
-public sealed record DisplayInfo(string Connector, int WidthMm, int HeightMm, Mode Current, Mode[]? Modes,
-    Mode? Preferred=null, bool Active=false, bool Primary=false, int X=0, int Y=0, string? EdidSha256=null,int Number=0,Mode? Native=null,bool LinkBad=false,bool SharedEdid=false,bool Sleeping=false,string? Parent=null);
 public sealed record ExternalCastInfo(string Protocol, string Connector, string State, string? Title = null, long StartedAt = 0);
 public sealed record CastCapabilityInfo(bool Airplay = false, bool Dlna = false, bool Available = false, string? Target = null, string? Reason = null);
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
@@ -19,8 +16,12 @@ public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string S
     string? PowerState=null, int? IdleSeconds=null, OutputStatus[]? Outputs=null, string? HostDisplay=null, string? Usage=null,
     bool? PlaybackSupported=null, string[]? PlaybackBlockers=null, ExternalCastInfo? ExternalCast=null, CastCapabilityInfo? Cast=null,
     int PerOutputMaxBitrateKbps=0, bool SplitPlayback=false,DisplayInfo[]? SplitDisplays=null,
-    int SplitMaxWidth=0,int SplitMaxHeight=0,int SplitBudgetKbps=0)
+    int SplitMaxWidth=0,int SplitMaxHeight=0,int SplitBudgetKbps=0,ReceiverConfig? Config=null,DisplayInfo[]? Published=null)
 {
+    internal bool UsesPublishedLayout => Config?.Layouts is {Length:>0};
+    internal DisplayInfo[] SelectableDisplays => !UsesPublishedLayout ? Displays??[] : (Displays??[])
+        .Where(display=>!Config!.Layouts!.Any(layout=>layout.Plan.Connector==display.Connector))
+        .Concat(Published??[]).ToArray();
     internal int SplitWidthLimit=>SplitMaxWidth>0?SplitMaxWidth:1920;
     internal int SplitHeightLimit=>SplitMaxHeight>0?SplitMaxHeight:1920;
 }
@@ -32,7 +33,8 @@ public sealed record HardwareProfileInfo(string? Vendor = null, string? VaapiDri
 public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, bool AlternateStreaming = false, bool OutputStreaming = false, bool HostDisplayPower=false, bool ExactOutputModes=false,
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
-    HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false, bool SplitDisplayPreview=false);
+    HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false, bool SplitDisplayPreview=false,
+    bool ConfigSync=false,bool SharedRegions=false,bool DisplayOrientation=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
     string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false, string? PowerState = null);
 public sealed record VideoPairing(string VideoPin);
@@ -61,7 +63,7 @@ public static class Profiles
     }
 }
 
-public sealed class BoxClient : IDisposable
+public sealed partial class BoxClient : IDisposable
 {
     static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { PropertyNamingPolicy=JsonNamingPolicy.SnakeCaseLower };
     readonly HttpClient _http;
@@ -101,10 +103,11 @@ public sealed class BoxClient : IDisposable
         using var request=new HttpRequestMessage(method,path);
         if(_token.Length!=0) request.Headers.Authorization=new("Bearer",_token);
         request.Headers.Add("X-ScreenBridge-Client","3");
+        request.Headers.Add("X-ScreenBridge-Config","5");
         string? lease;
         bool leaseShared;
         lock(_leaseLock){ lease=leaseOverride??_lease?.Id; leaseShared=_lease?.Shared??true; }
-        if(includeSharing&&leaseShared) request.Headers.Add("X-ScreenBridge-Sharing","per-output");
+        if(includeSharing&&(leaseShared||path=="/v3/lease/acquire")) request.Headers.Add("X-ScreenBridge-Sharing","per-output");
         if(lease is not null)request.Headers.Add(LeaseHeader,lease);
         if(headers is not null)foreach(var (name,value) in headers)request.Headers.Add(name,value);
         if(payload!=null) request.Content=JsonContent.Create(payload, options:Json);
@@ -141,7 +144,7 @@ public sealed class BoxClient : IDisposable
     }
     public Task<BoxStatus> Status(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Get,"/v1/status",cancellation:cancellation);
     public Task<BoxStatus> WakeDisplay(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Post,"/v1/display/wake",cancellation:cancellation);
-    public Task<BoxStatus> SetIdleTimeout(int seconds)=>Send<BoxStatus>(HttpMethod.Put,"/v1/display/power",new {idle_seconds=seconds});
+    public Task<BoxStatus> SetIdleTimeout(int seconds,CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Put,"/v1/display/power",new {idle_seconds=seconds},cancellation:cancellation);
     internal Task<BoxStatus> HostDisplayPower(HostDisplayState power,string leaseId,CancellationToken cancellation=default)
     {
         bool shared;
@@ -160,12 +163,12 @@ public sealed class BoxClient : IDisposable
     public Task<BoxStatus> Presence(string state,CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Put,"/v1/host/presence",new{state},cancellation);
     public Task<VideoPairing> VideoPair(int videoPort=0,CancellationToken cancellation=default)=>Send<VideoPairing>(HttpMethod.Post,"/v1/video/pair",videoPort==0?null:new{video_port=videoPort},cancellation);
     internal Task<VideoPairing> PairOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
-        Send<VideoPairing>(HttpMethod.Post, "/v2/output/pair", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort),cancellation);
+        Send<VideoPairing>(HttpMethod.Post, "/v2/output/pair", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort,ClaimId:ClaimId(route.Connector)),cancellation);
     internal Task<BoxStatus> ApplyOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
-        Send<BoxStatus>(HttpMethod.Put, "/v2/output/apply", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort, route.Profile),cancellation);
+        Send<BoxStatus>(HttpMethod.Put, "/v2/output/apply", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort, route.Profile,ClaimId(route.Connector)),cancellation);
     internal Task<BoxStatus> StopOutput(string connector,CancellationToken cancellation=default,bool keepCover=false) =>
         Send<BoxStatus>(HttpMethod.Post, "/v2/output/stop", new { connector },cancellation,
-            headers:keepCover?[("X-ScreenBridge-Keep-Cover","1")]:null);
+            headers:StopHeaders(connector,keepCover));
     public Task<BoxStatus> Apply(long generation,Profile profile,string layout="extend",int videoPort=0,CancellationToken cancellation=default)
     {
         var request=new ApplyRequest(Guid.NewGuid().ToString("N"),generation,profile,layout,videoPort);
@@ -175,7 +178,8 @@ public sealed class BoxClient : IDisposable
     sealed record ApplyRequest(string RequestId,long DisplayGeneration,Profile StreamProfile,string Layout,
         [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)] int VideoPort);
     sealed record OutputRequest(string Connector, string EdidSha256, long DisplayGeneration, int VideoPort,
-        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] Profile? StreamProfile = null);
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] Profile? StreamProfile = null,
+        [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? ClaimId = null);
     public Task<BoxStatus> Stop(CancellationToken cancellation=default)=>Send<BoxStatus>(HttpMethod.Post,"/v1/session/stop",cancellation:cancellation);
     public Task<Dictionary<string,object>> Unpair(CancellationToken cancellation=default)=>Send<Dictionary<string,object>>(HttpMethod.Post,"/v1/unpair",cancellation:cancellation);
     internal Task<UpdateStageResponse> FetchReceiverUpdate(string tag,string asset,string? version=null,CancellationToken cancellation=default)=>
@@ -326,6 +330,27 @@ public sealed class BoxClient : IDisposable
         _=KeepLeaseAlive(newLease);
     }
 
+    // An approved whole-screen/split transition keeps its reservation. Switching
+    // modes by releasing first would briefly expose the approved slot to others.
+    internal async Task SwitchLayoutLease(bool shared,CancellationToken cancellation)
+    {
+        Lease? current;
+        lock(_leaseLock)current=_lease;
+        if(current is null)throw new BoxRequestException("SESSION_EXPIRED");
+        if(current.Shared==shared)return;
+        var reply=await Send<Dictionary<string,string>>(HttpMethod.Post,"/v3/lease/acquire",new {id=current.Id},
+            cancellation,leaseOverride:current.Id,timeout:TimeSpan.FromSeconds(5),includeSharing:shared).ConfigureAwait(false);
+        if(reply.GetValueOrDefault("lease")!=current.Id)throw new BoxRequestException("SESSION_EXPIRED");
+        Lease next;
+        lock(_leaseLock)
+        {
+            if(_lease!=current)throw new BoxRequestException("SESSION_EXPIRED");
+            _lease=next=new(current.Id,new CancellationTokenSource(),shared);
+            current.Stop.Cancel();
+        }
+        _=KeepLeaseAlive(next);
+    }
+
     async Task KeepLeaseAlive(Lease lease)
     {
         var alive=System.Diagnostics.Stopwatch.StartNew();
@@ -353,7 +378,7 @@ public sealed class BoxClient : IDisposable
         {
             lock(_leaseLock)
             {
-                if(_lease==lease)_lease=null;
+                if(_lease==lease){_lease=null;_regionClaims.Clear();}
                 lease.Stop.Dispose();
             }
         }
@@ -374,6 +399,7 @@ public sealed class BoxClient : IDisposable
         {
             var ended=_lease;
             _lease=null;
+            _regionClaims.Clear();
             ended?.Stop.Cancel();
             return ended?.Id;
         }

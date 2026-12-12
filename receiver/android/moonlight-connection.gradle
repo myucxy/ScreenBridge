@@ -31,6 +31,12 @@ source.setText(code, 'UTF-8')
 
 def http = new File(source.parentFile, 'http/NvHTTP.java')
 code = http.getText('UTF-8').replace('\r\n', '\n')
+replaceOnce('    private X509Certificate serverCert;', '''    private X509Certificate serverCert;
+    private volatile boolean serverCertificateMismatch;
+
+    public boolean hadServerCertificateMismatch() {
+        return serverCertificateMismatch;
+    }''')
 replaceOnce('                .fastFallback(false)', '''                .followRedirects(false)
                 .followSslRedirects(false)
                 .callTimeout(15, TimeUnit.SECONDS)''')
@@ -49,7 +55,9 @@ replaceOnce('''        HttpUrl completeUrl = getCompleteUrl(baseUrl, path, query
 replaceOnce('''            public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
                 try {''', '''            public void checkServerTrusted(X509Certificate[] certs, String authType) throws CertificateException {
                 if (NvHTTP.this.serverCert != null) {
-                    if (certs.length == 0 || !certs[0].equals(NvHTTP.this.serverCert)) {
+                    if (certs.length == 0) throw new CertificateException("Missing server certificate");
+                    if (!certs[0].equals(NvHTTP.this.serverCert)) {
+                        NvHTTP.this.serverCertificateMismatch = true;
                         throw new CertificateException("Certificate mismatch");
                     }
                     return;

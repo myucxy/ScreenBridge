@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional semantic version override (without v prefix, e.g. 0.2.1). Defaults to VERSION file.'
+        description: 'Optional version check. Must match VERSION.'
         required: false
         type: string
 
@@ -57,6 +57,9 @@ jobs:
             exit 1
           fi
 
+          deb_version="$(awk -F': ' '/^Version:/ {print $2; exit}' receiver/control)"
+          [[ "$deb_version" == "${VERSION/-/~}-1" ]] || { echo 'Debian version does not match the release'; exit 1; }
+          [[ "$VERSION" == "$(tr -d '[:space:]' < VERSION)" ]] || { echo 'VERSION does not match the release'; exit 1; }
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
@@ -131,7 +134,7 @@ jobs:
           if-no-files-found: error
 
   build-windows:
-    name: Build Windows Host (.exe)
+    name: Build and install Windows controller (Avalonia x64)
     needs: resolve-and-tag
     if: needs.resolve-and-tag.outputs.should_release == 'true'
     runs-on: windows-latest
@@ -170,31 +173,19 @@ jobs:
           dotnet work/ci-tests/ScreenBridge.Tests.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          if (-not (Test-Path 'assets/windows-setup/capture.zip') -or -not (Test-Path 'assets/windows-setup/driver.zip')) {
-            throw 'Missing bundled Windows setup payloads (assets/windows-setup/capture.zip and driver.zip).'
-          }
-          $setupAssets = Join-Path $PWD 'assets/windows-setup'
-          # Build slim executable + {app}\deps\ (capture.zip + driver.zip) for Setup installer (installer-only release).
-          $setupStage = Join-Path $PWD 'work/windows-setup-stage'
-          $setupArgs = @(
-            'publish', 'host/ScreenBridge/ScreenBridge.csproj',
-            '-c', 'Release', '-r', 'win-x64', '--self-contained', 'true',
-            '-p:PublishSingleFile=true', '-p:EnableCompressionInSingleFile=true',
-            '-p:IncludeNativeLibrariesForSelfExtract=true', '-p:DebugType=None',
-            "-p:ScreenBridgePairingHelper=$helper", "-p:Version=$env:VERSION", '-o', $setupStage
-          )
-          dotnet @setupArgs
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $setupExe = Join-Path $setupStage 'ScreenBridge.exe'
+          dotnet work/ci-tests/ScreenBridge.Tests.dll --desktop-background-poll
+          $env:SCREENBRIDGE_DESKTOP_INTEROP_TEST = (Resolve-Path -LiteralPath 'work/ci-tests/ScreenBridge.Tests.exe').Path
+          go -C receiver test -count=1 -timeout 90s -run '^TestDesktopConfigurationInterop$' .
 
-          New-Item -ItemType Directory -Path 'dist/windows' -Force | Out-Null
-          $iscc = @(
-            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-          if (-not $iscc) { throw 'Inno Setup ISCC.exe not found on windows-latest runner' }
-          & $iscc "/DAppVersion=$env:VERSION" "/DSourceExe=$setupExe" "/DSetupAssetsDir=$setupAssets" "/DOutputDir=$(Join-Path $PWD 'dist/windows')" 'host/installer/ScreenBridge.iss'
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and verify the installed Avalonia controller
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.resolve-and-tag.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/Build-DesktopController.ps1 -Version $env:VERSION -InstallerOutput dist/windows
+          ./scripts/Test-DesktopInstaller.ps1 -Version $env:VERSION -InstallerOutput dist/windows
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4

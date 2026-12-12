@@ -1,0 +1,160 @@
+diff --git a/app/main.cpp b/app/main.cpp
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -423,6 +423,11 @@
+ {
+     if (argc == 2 && qstrcmp(argv[1], "--screenbridge-region-version") == 0) {
+         std::puts("screenbridge-x11-region 1");
++        return 0;
++    }
++
++    if (argc == 2 && qstrcmp(argv[1], "--screenbridge-first-frame-version") == 0) {
++        std::puts("screenbridge-x11-first-frame 1");
+         return 0;
+     }
+ 
+diff --git a/app/streaming/video/ffmpeg-renderers/eglvid.cpp b/app/streaming/video/ffmpeg-renderers/eglvid.cpp
+--- a/app/streaming/video/ffmpeg-renderers/eglvid.cpp
++++ b/app/streaming/video/ffmpeg-renderers/eglvid.cpp
+@@ -787,7 +787,7 @@
+     }
+ 
+     ssize_t plane_count = m_Backend->exportEGLImages(frame, m_EGLDisplay, imgs);
+-    if (plane_count < 0)
++    if (plane_count <= 0)
+         return;
+     for (ssize_t i = 0; i < plane_count; ++i) {
+         glActiveTexture(GL_TEXTURE0 + i);
+@@ -858,7 +858,14 @@
+         renderOverlay((Overlay::OverlayType)i, drawableWidth, drawableHeight);
+     }
+ 
++    const bool checkFirstFrame = wantsFirstFrameReceipt();
++    if (checkFirstFrame) {
++        SDL_ClearError();
++    }
+     SDL_GL_SwapWindow(m_Window);
++    if (checkFirstFrame && SDL_GetError()[0] == '\0') {
++        reportFirstVideoFrame(m_Window, frame);
++    }
+ 
+     if (m_BlockingSwapBuffers) {
+         // This glClear() requires the new back buffer to complete. This ensures
+diff --git a/app/streaming/video/ffmpeg-renderers/renderer.h b/app/streaming/video/ffmpeg-renderers/renderer.h
+--- a/app/streaming/video/ffmpeg-renderers/renderer.h
++++ b/app/streaming/video/ffmpeg-renderers/renderer.h
+@@ -3,6 +3,8 @@
+ #include "SDL_compat.h"
+ 
+ #include <array>
++#include <cstdio>
++#include <cstring>
+ 
+ #include "streaming/video/decoder.h"
+ #include "streaming/video/overlaymanager.h"
+@@ -533,10 +535,32 @@
+ #endif
+ 
+ protected:
++    bool wantsFirstFrameReceipt() const {
++        return m_FirstFrameId != nullptr && !m_FirstFrameReported;
++    }
++
++    void reportFirstVideoFrame(SDL_Window* window, const AVFrame* frame) {
++        if (!wantsFirstFrameReceipt() || !window || !frame || frame->width <= 0 || frame->height <= 0 ||
++                (SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) != 0 ||
++                (SDL_GetWindowFlags(window) & SDL_WINDOW_SHOWN) == 0) {
++            return;
++        }
++        m_FirstFrameReported = true;
++        std::fprintf(stderr, "ScreenBridge first frame %s %dx%d\n", m_FirstFrameId, frame->width, frame->height);
++        std::fflush(stderr);
++    }
++
+     InitFailureReason m_InitFailureReason;
+ 
+ private:
++    static const char* firstFrameId() {
++        const char* id = SDL_getenv("SCREENBRIDGE_FIRST_FRAME_ID");
++        return id && std::strlen(id) == 32 && std::strspn(id, "0123456789abcdef") == 32 ? id : nullptr;
++    }
++
+     RendererType m_Type;
++    const char* const m_FirstFrameId = firstFrameId();
++    bool m_FirstFrameReported = false;
+ 
+     // Properties watched by hasFrameFormatChanged()
+     int m_LastFrameWidth = 0;
+diff --git a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+--- a/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
++++ b/app/streaming/video/ffmpeg-renderers/sdlvid.cpp
+@@ -456,13 +456,16 @@
+ #endif
+     }
+     else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
+-        SDL_UpdateYUVTexture(m_Texture, nullptr,
++        err = SDL_UpdateYUVTexture(m_Texture, nullptr,
+                              frame->data[0],
+                              frame->linesize[0],
+                              frame->data[1],
+                              frame->linesize[1],
+                              frame->data[2],
+                              frame->linesize[2]);
++        if (err != 0) {
++            goto Exit;
++        }
+     }
+     else if (!m_NeedsYuvToRgbConversion) {
+ #if SDL_VERSION_ATLEAST(2, 0, 15)
+@@ -579,7 +582,7 @@
+     SDL_RenderSetViewport(m_Renderer, &dst);
+ 
+     // Draw the video content itself
+-    SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr);
++    err = SDL_RenderCopy(m_Renderer, m_Texture, nullptr, nullptr);
+ 
+     // Reset the viewport to the full window for overlay rendering
+     SDL_RenderSetViewport(m_Renderer, nullptr);
+@@ -589,7 +592,19 @@
+         renderOverlay((Overlay::OverlayType)i);
+     }
+ 
+-    SDL_RenderPresent(m_Renderer);
++    // Scope these locals to avoid crossing their initialization on a failed upload.
++    {
++        const bool checkFirstFrame = err == 0 && wantsFirstFrameReceipt();
++        if (checkFirstFrame) {
++            SDL_ClearError();
++        }
++        SDL_RenderPresent(m_Renderer);
++#if SDL_VERSION_ATLEAST(2, 0, 22)
++        if (checkFirstFrame && SDL_GetError()[0] == '\0') {
++            reportFirstVideoFrame(SDL_RenderGetWindow(m_Renderer), frame);
++        }
++#endif
++    }
+ 
+ Exit:
+     if (swFrame != nullptr) {
+diff --git a/app/streaming/video/ffmpeg-renderers/vaapi.cpp b/app/streaming/video/ffmpeg-renderers/vaapi.cpp
+--- a/app/streaming/video/ffmpeg-renderers/vaapi.cpp
++++ b/app/streaming/video/ffmpeg-renderers/vaapi.cpp
+@@ -893,7 +893,7 @@
+ 
+         // This will draw the surface and any associated subpictures
+         // NB: This can take a full VBlank period to complete!
+-        vaPutSurface(vaDeviceContext->display,
++        const VAStatus presented = vaPutSurface(vaDeviceContext->display,
+                      surface,
+                      m_XWindow,
+                      0, 0,
+@@ -901,6 +901,9 @@
+                      dst.x, dst.y,
+                      dst.w, dst.h,
+                      NULL, 0, flags);
++        if (presented == VA_STATUS_SUCCESS) {
++            reportFirstVideoFrame(m_Window, frame);
++        }
+ 
+         SDL_LockMutex(m_OverlayMutex);
+ 

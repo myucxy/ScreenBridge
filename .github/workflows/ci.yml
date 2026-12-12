@@ -2,7 +2,7 @@ name: CI Verify
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'feat/avalonia-controller']
   pull_request:
     branches: [main]
 
@@ -14,6 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  verify-desktop:
+    name: Build Avalonia controller (${{ matrix.os }})
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+      - run: dotnet restore host/ScreenBridge.Desktop/ScreenBridge.Desktop.csproj --locked-mode
+      - run: dotnet build host/ScreenBridge.Desktop/ScreenBridge.Desktop.csproj -c Release --no-restore
+
   verify-receiver:
     name: Verify Debian Receiver (Go + Python)
     runs-on: ubuntu-latest
@@ -107,12 +121,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           dotnet work/ci-tests/ScreenBridge.Tests.dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $iscc = @(
-            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
-            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
-          ) | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
-          if (-not $iscc) { throw 'Inno Setup ISCC.exe not found on windows-latest runner' }
-          $probeExe = Join-Path $PWD 'work/ci-tests/ScreenBridge.exe'
-          & $iscc '/DAppVersion=0.0.0-ci' "/DSourceExe=$probeExe" "/DOutputDir=$(Join-Path $PWD 'work/ci-installer')" 'host/installer/ScreenBridge.iss'
+          dotnet work/ci-tests/ScreenBridge.Tests.dll --desktop-background-poll
+          $env:SCREENBRIDGE_DESKTOP_INTEROP_TEST = (Resolve-Path -LiteralPath 'work/ci-tests/ScreenBridge.Tests.exe').Path
+          go -C receiver test -count=1 -timeout 90s -run '^TestDesktopConfigurationInterop$' .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Test-Path 'work/ci-installer/ScreenBridge-0.0.0-ci-Setup-x64.exe')) { throw 'CI installer output missing' }
+
+      - name: Build and verify the installed Avalonia controller
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:VERSION = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          ./scripts/Build-DesktopController.ps1 -Version $env:VERSION -InstallerOutput dist/windows
+          ./scripts/Test-DesktopInstaller.ps1 -Version $env:VERSION -InstallerOutput dist/windows

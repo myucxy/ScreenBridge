@@ -4,7 +4,59 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
+var processEntry = System.Diagnostics.Stopwatch.GetTimestamp();
 Console.OutputEncoding=Encoding.UTF8;
+
+if(args is ["--validate-primary-paths"])
+{
+    Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+    Require(WindowsDisplay.ValidateCurrentPaths(),"Active display paths could not be matched or validated");
+    Console.WriteLine("Passed: live display identities, source modes and coordinates (SDC_VALIDATE only).");
+    return;
+}
+
+if(args is ["--check-display-driver"])
+{
+    var state=WindowsDisplay.DriverStatus();
+    Console.WriteLine($"driver={state} configured={VirtualDisplaySetup.ConfiguredCapacity()} active={WindowsDisplay.FindVirtualDisplays(false).Count}");
+    return;
+}
+
+if(args is ["--measure-split-ui",var timingFile])
+{
+    Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
+    Application.EnableVisualStyles();
+    var mode = new Mode(1920, 1080, 60);
+    var display = new DisplayInfo("preview", 0, 0, mode, [mode], Active: true, Primary: true);
+    var draft = DisplaySplitPlan.Create(display, 2, 1) with { ColumnWeights = [1, 2] };
+    using var editor = new DisplaySplitDialog("192.0.2.10", [display], [draft], 20000, false,
+        _ => Task.FromResult<SplitPreview?>(null), Control.DefaultFont, SystemIcons.Application, canApply: true);
+    var preview = Children(editor).OfType<SplitLayoutCanvas>().Single();
+    var probe = new SplitUiMeasurements(processEntry);
+    preview.Paint += (_, _) => probe.Drawn();
+    var index = -30;
+    using var timer = new System.Windows.Forms.Timer { Interval = 17 };
+    timer.Tick += (_, _) =>
+    {
+        if (index == SplitUiMeasurements.Samples)
+        {
+            timer.Stop();
+            File.WriteAllText(timingFile, probe.Report("WinForms"));
+            editor.Close();
+            return;
+        }
+        if (index >= 0)
+        {
+            if (index == 0) probe.CaptureIdle();
+            var weights = SplitUiMeasurements.SampleRatio(index);
+            probe.MeasureUpdate(() => editor.OnDividersDragged(true, weights));
+        }
+        index++;
+    };
+    editor.Shown += (_, _) => timer.Start();
+    Application.Run(editor);
+    return;
+}
 
 if(args.SequenceEqual(["--dual-output-markers"]))
 {
@@ -58,6 +110,188 @@ if(args.Contains("--marker"))
 }
 
 static void Require(bool condition, string message) { if(!condition) throw new Exception(message); }
+
+if (args.SequenceEqual(["--plan-playback-status"]))
+{
+    TestPlanPlaybackStatus();
+    return;
+}
+
+if (args.SequenceEqual(["--desktop-background-poll"]))
+{
+    TestDesktopCommandsDuringPoll();
+    return;
+}
+
+if(args.SequenceEqual(["--config-interop"]))
+{
+    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(35));
+    var cancel=timeout.Token;
+    var fingerprint=Console.ReadLine()??throw new InvalidOperationException();
+    using var first=new BoxClient("127.0.0.1",fingerprint,new string('a',64));
+    using var second=new BoxClient("127.0.0.1",fingerprint,new string('b',64));
+    var initial=await first.Status(cancel);
+    var config=initial.Config??throw new Exception("Missing v5 config");
+    Require(config.MaxGridAxis==DisplaySplitPlan.MaxAxis,"The receiver did not advertise the extended grid limit");
+    var updated=second.WatchConfiguration(config.Cursor,cancel);
+    var edit=new DesktopCommand("config-save",Name:"共享屏",Epoch:config.Epoch,Revision:config.Revision);
+    var renamed=await first.EditReceiver(edit,cancel);
+    Require((await updated)?.Config?.Name=="共享屏","Paired observer did not receive the update");
+    try {await second.EditReceiver(edit,cancel);throw new Exception("Stale config edit succeeded");}
+    catch(BoxRequestException error)when(error.Code=="CONFIG_CHANGED"){}
+    var parent=initial.Displays!.Single();
+    var largeGrid=DisplaySplitPlan.Create(parent,8,8);
+    var remoteGrid=await first.PreviewSplit(initial.DisplayGeneration,largeGrid,cancel);
+    Require(remoteGrid.Regions.Length==64 && !remoteGrid.BudgetFits && remoteGrid.Regions.SequenceEqual(largeGrid.Calculate(parent.Current)),
+        "Full-size preview must fit the protocol budget and preserve all 64 rectangles");
+    var publish=edit with {Action="config-publish",Name=null,Revision=renamed.Config!.Revision,Connector=parent.Connector,Generation=initial.DisplayGeneration,Plan=DisplaySplitPlan.Create(parent,1,2)};
+    var shared=await first.EditReceiver(publish,cancel);
+    Require(shared.SelectableDisplays.Length==2&&shared.SelectableDisplays.All(display=>display.Parent==parent.Connector&&display.RegionId?.Length==32),"Bad shared topology");
+    var top=shared.SelectableDisplays[0];var bottom=shared.SelectableDisplays[1];
+    var oldPlan=new ReceiverPreferences(Selected:[OutputSelection.From(parent)]);
+    Require(oldPlan.Eligible(shared).Length==0,"Old whole-screen selection must not claim a region");
+    await first.AcquireLease(cancel,shared:true);await second.AcquireLease(cancel,shared:true);
+    await first.ClaimRegions(shared,[top],cancel);
+    var both=new ReceiverPreferences(Selected:[OutputSelection.From(top),OutputSelection.From(bottom)]);
+    var observed=await second.Status(cancel);
+    Require(both.Eligible(observed).Single().RegionId==bottom.RegionId,"Occupied region offered to a second host");
+    try {await second.ClaimRegions(shared,[top],cancel);throw new Exception("Second claim succeeded");}
+    catch(BoxRequestException error)when(error.Code=="OUTPUT_IN_USE"){}
+    await second.ClaimRegions(observed,[bottom],cancel);
+    DisplayLayoutPlan.Route RouteFor(DisplayInfo display)=>new(display.Connector,display.EdidSha256,Guid.NewGuid(),new Profile(1080,960,60,10000),49021);
+    await first.ApplyOutput(shared.DisplayGeneration,RouteFor(top),cancel);
+    await second.ApplyOutput(shared.DisplayGeneration,RouteFor(bottom),cancel);
+    await first.ReleaseUnusedRegions([],cancel);
+    Require((await second.Status(cancel)).Outputs!.Any(output=>output.Connector==bottom.Connector && output.State=="starting"),"Disconnect affected sibling");
+    await first.ReleaseLease(cancel);await second.ReleaseLease(cancel);
+    var trial=await first.TryDirection(publish with {Action="config-trial",Revision=shared.Config!.Revision,Generation=shared.DisplayGeneration,Number=90},cancel);
+    var final=await first.FinishDirection(trial.TrialId,true,cancel);
+    Require(final.Displays!.Single().Rotation==90&&both.Eligible(final).All(display=>display.Current.Width==960)&&both.Eligible(final).Length==2,"Saved region selection lost on rotation");
+    Require(final.Config is {LayoutApproval:true,RegionCapacity:2},"Missing approval or decoder capability");
+    await first.AcquireLease(cancel);await second.AcquireLease(cancel);
+    await first.ClaimRegions(final,[final.Published![0]],cancel);await second.ClaimRegions(final,[final.Published[1]],cancel);
+    var currentLayout=final.Config!.Layouts!.Single().Plan;
+    var request=publish with {Action="config-request",Revision=final.Config.Revision,Generation=final.DisplayGeneration,
+        Plan=currentLayout with{ColumnWeights=[1,2]}};
+    var proposed=await first.LayoutDecision(request,cancel);
+    var pending=proposed.Config!.Changes!.Single();
+    Require(pending is {Requester:true,Participant:true,Remaining:2,State:"pending"},"Invalid initial approval state");
+    var vote=request with{Action="config-approve",Plan=null,RowKey=pending.Id};
+    var awaitingVote=await first.LayoutDecision(vote,cancel);
+    Require(awaitingVote.Config!.Changes!.Single().Remaining==1&&awaitingVote.DisplayGeneration==final.DisplayGeneration,"Partial consent changed active layout");
+    var changed=await second.LayoutDecision(vote,cancel);
+    var receipt=changed.Config!.Changes!.Single();
+    Require(receipt is {State:"applied",Participant:true,Voted:true,Requester:false} && receipt.Resume!.Single()==final.Published[1].Connector,"Wrong participant restored");
+    var sibling=new OutputSelection("DP-2",null);
+    var mapped=MainWindow.MapLayoutSelection([OutputSelection.From(final.Published[1]),sibling],receipt,changed.Published!);
+    Require(mapped.Length==2 && mapped.Contains(sibling) && mapped.Contains(OutputSelection.From(changed.Published![1])),"Lost sibling or remapped region");
+    await first.ReleaseLease(cancel);await second.ReleaseLease(cancel);
+    var current=await first.Status(cancel);
+    var full=await first.EditReceiver(publish with{Action="config-clear",Plan=null,Revision=current.Config!.Revision,Generation=current.DisplayGeneration},cancel);
+    await first.AcquireLease(cancel,shared:false);
+    var fullRoute=RouteFor(full.Displays!.Single()) with{Profile=new Profile(1920,1080,60,16000)};
+    await first.ApplyOutput(full.DisplayGeneration,fullRoute,cancel);
+    var originalLease=first.TouchLeaseId;
+    var proposedSplit=await second.LayoutDecision(request with{Plan=DisplaySplitPlan.Create(full.Displays!.Single(),2,1),
+        Revision=full.Config!.Revision,Generation=full.DisplayGeneration},cancel);
+    var proposedId=proposedSplit.Config!.Changes!.Single().Id;
+    var approved=await first.LayoutDecision(vote with{RowKey=proposedId,RowKeys=[parent.Connector+"~1"]},cancel);
+    await first.SwitchLayoutLease(true,cancel);
+    Require(first.TouchLeaseId==originalLease,"Approved split dropped the owner's reservation");
+    await first.ClaimRegions(approved,[approved.Published![0]],cancel);
+    await second.AcquireLease(cancel,shared:true);
+    await second.ClaimRegions(await second.Status(cancel),[approved.Published[1]],cancel);
+    await first.ReleaseLease(cancel);await second.ReleaseLease(cancel);
+    Console.WriteLine("PASS: desktop and receiver TLS sync, stale edits, shared outputs, competing claims, release, rotation, owner consent and region mapping.");return;
+}
+
+static void TestDesktopCommandsDuringPoll()
+{
+    const System.Reflection.BindingFlags fields = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+    var profile = Directory.CreateTempSubdirectory("screenbridge-dashboard-test-");
+    try
+    {
+        using var window = new MainWindow(profile.FullName, desktopSession: true);
+        var testReceiver = new BoxClient("192.0.2.20", new string('b', 64), new string('c', 64));
+        var windowType = typeof(MainWindow);
+        windowType.GetMethod("RegisterReceiver", fields)!.Invoke(window, [testReceiver]);
+        var busy = windowType.GetField("_busy", fields)!;
+        var waiting = windowType.GetField("_desktopActionWaiting", fields)!;
+        var primary = windowType.GetField("_client", fields)!;
+        busy.SetValue(window, true);
+        using var stop = new CancellationTokenSource();
+        var focus = window.ExecuteDesktopCommand(new DesktopCommand("focus", "192.0.2.20", testReceiver.Fingerprint), stop.Token);
+        Require(focus.IsCompletedSuccessfully && primary.GetValue(window) is null,
+            "Focusing a receiver must complete during polling without changing its in-flight primary receiver.");
+        var selection = window.ExecuteDesktopCommand(new DesktopCommand("clear-selection"), stop.Token);
+        Require(selection.IsCompletedSuccessfully && selection.Result.Dashboard?.Dirty == true,
+            "Draft controls must complete during polling.");
+        var refresh = window.ExecuteDesktopCommand(new DesktopCommand("refresh-all"), stop.Token);
+        Require(!refresh.IsCompleted && (bool)waiting.GetValue(window)!, $"A network refresh must wait for the active poll and reserve the next turn. Task: {refresh.Status} {refresh.Exception}");
+        stop.Cancel();
+        var timeout = System.Diagnostics.Stopwatch.StartNew();
+        while (!refresh.IsCompleted && timeout.ElapsedMilliseconds < 1_000)
+        {
+            Application.DoEvents();
+            Thread.Sleep(1);
+        }
+        Require(refresh.IsCanceled && !(bool)waiting.GetValue(window)!, "A cancelled refresh must release its place in the queue.");
+        busy.SetValue(window, false);
+        Require((bool)windowType.GetMethod("ApplyPendingDesktopFocus", fields)!.Invoke(window, null)! && ReferenceEquals(testReceiver, primary.GetValue(window)),
+            "The requested receiver must become primary when the poll finishes.");
+        Console.WriteLine("Passed: dashboard focus and draft edits during polling, refresh serialization and cancellation.");
+    }
+    finally { profile.Delete(recursive: true); }
+}
+
+static void TestPlanPlaybackStatus()
+{
+    var panel=new DisplayInfo("DP-1",0,0,new Mode(1920,1080,60),[],EdidSha256:"duplicate",SharedEdid:true);
+    var sibling=panel with{Connector="DP-2"};
+    var split=DisplaySplitPlan.Create(panel,3,2).Merge([1,2]) with{ColumnWeights=[1,2,1],RowWeights=[1,2],PlaybackFps=45};
+    var rotated=split.Rotate(90);
+    Require(rotated.ColumnWeights.SequenceEqual([2,1])&&rotated.RowWeights.SequenceEqual([1,2,1])&&
+        rotated.Slots.First(s=>s.Id==1) is {Column:1,Row:0,Columns:1,Rows:2} && rotated.Rotate(-90).SameLayout(split),
+        "Rotation must preserve IDs and merged rectangles, and round-trip the ratio");
+    var legacy=new ReceiverPreferences([OutputSelection.From(panel)],UseSplit:true,ActiveSplitPlan:split,SplitPlans:[split]);
+    Require(MainWindow.RotateActiveLayout(legacy,sibling,90)==legacy && MainWindow.RotateActiveLayout(legacy,panel,90).ActiveSplitPlan!.SameLayout(rotated) &&
+        legacy.SplitPlans is [var existing] && existing.SameLayout(split),"Legacy rotation crossed connectors or changed a saved draft");
+    var plans=MainWindow.WithLegacyDisplay([OutputSelection.From(sibling),new("DP-1~1",null,"region")],panel,false);
+    Require(plans.SequenceEqual([OutputSelection.From(sibling),OutputSelection.From(panel)]),"Restoring a panel must preserve sibling selections");
+    try{MainWindow.WithLegacyDisplay(plans,panel,true);throw new Exception("Legacy split replaced a second selected screen");}catch(InvalidOperationException){}
+    Console.WriteLine("Passed: receiver workspace rotation, stable IDs, sibling selections and legacy layout isolation.");
+    var mode = new Mode(960, 1080, 60);
+    DisplayInfo[] displays = [new("DP1~1", 0, 0, mode, [mode]), new("DP1~2", 0, 0, mode, [mode])];
+    var first = new OutputStatus(displays[0].Connector, "streaming");
+    var second = new OutputStatus(displays[1].Connector, "streaming");
+    var failed=second with { State="error",LastError="PLAYER_START_FAILED" };
+    var topSelection=new OutputSelection(first.Connector,null,"top");var bottomSelection=new OutputSelection(second.Connector,null,"bottom");
+    OutputSelection[] saved=[topSelection];
+    Require(MainWindow.SessionSelection(saved,["top"],[bottomSelection],[bottomSelection]).SequenceEqual([bottomSelection]) &&
+        MainWindow.SessionSelection(saved,null,[bottomSelection],[]).SequenceEqual(saved) &&
+        MainWindow.SessionSelection(saved,null,[topSelection],[topSelection]).SequenceEqual(saved) && saved.SequenceEqual([topSelection]),
+        "Session-only release and temporary claims must not replace, duplicate or revive a saved selection");
+    var status=new BoxStatus("mock",2,"streaming",displays[0],null,null,null,true,null,null,Outputs:[first,failed]);
+    Require(!MultiDisplay.FailedOutput(status,first.Connector,true) && MultiDisplay.FailedOutput(status,second.Connector,false),
+        "A late local error must not restart a recovered stream or another connector");
+    foreach(var excluded in new[]{failed with{Occupied=true},failed with{State="in_use"},failed with{State="starting"},
+        failed with{State="video_pairing"},failed with{State="rendering_unverified"},second})
+        Require(!MultiDisplay.FailedOutput(status with{Outputs=[first,excluded]},second.Connector,true),"Unsafe single-output retry for "+excluded.State);
+    Require(!MultiDisplay.FailedOutput(status with{HostDisplay="off"},second.Connector,true) &&
+        !MultiDisplay.FailedOutput(status with{Usage="busy"},second.Connector,true) &&
+        !MultiDisplay.FailedOutput(status with{PlaybackSupported=false},second.Connector,true),"Standby or blocked receiver must not be retried");
+    Require(new DesktopOutput("DP1","streaming",null,false).Confirmed && !new DesktopOutput("DP1","streaming",null,false,Local:false).Confirmed &&
+        !new DesktopOutput("DP1","streaming",null,true).Confirmed && !new DesktopOutput("DP1","rendering_unverified",null,false).Confirmed,
+        "The dashboard counted an unconfirmed or non-local stream");
+    var connected = UiLanguage.Text("已连接", "connected");
+    Require(MainWindow.DescribePlanPlayback(displays, [], false) != connected &&
+        MainWindow.DescribePlanPlayback(displays, [first, second with { State = "video_pairing" }], false) != connected &&
+        MainWindow.DescribePlanPlayback(displays, [first, second with { State = "rendering_unverified" }], false) != connected &&
+        MainWindow.DescribePlanPlayback(displays, [first, second with { Occupied = true }], false) != connected &&
+        MainWindow.DescribePlanPlayback(displays, [first, second], false) == connected,
+        "A connection plan must report connected only after all selected streams are confirmed by the receiver");
+    Console.WriteLine("Passed: connection plan requires confirmed playback on every selected output.");
+}
 
 if(args is ["--android-split-lan",var phoneIp,var testRoot])
 {
@@ -300,15 +534,21 @@ static void TestReceiverScanDialog(MainWindow owner)
     CancellationToken scanCancellation=default;
     var device=new ReceiverDiscovery.Candidate(IPAddress.Parse("192.168.9.18"),new string('b',32),new string('a',64),"android",true);
     var alternate=device with { Address=IPAddress.Parse("192.168.9.20") };
+    var saved=device with { Address=IPAddress.Parse("192.0.2.27"), Fingerprint=new string('c',64) };
+    Require(saved.MatchesSavedIdentity(saved.Fingerprint.ToUpperInvariant(),null)&&
+        !saved.MatchesSavedIdentity(null,saved.DeviceId)&&!saved.MatchesSavedIdentity(saved.Fingerprint, new string('d',32)),
+        "Saved receiver identity must require the pinned key and respect any saved device ID");
     using var dialog=new AddReceiverDialog(null,owner.Font,SystemIcons.Application,
         (address,pin,expected,_)=>{
             submissions++;
             Require(address.Equals(alternate.Address)&&pin=="072416"&&expected==alternate,"Scan choice or PIN was altered before submission");
             return Task.FromResult(address.ToString());
-        },_=>false,(_,_)=>throw new Exception("A new receiver was treated as saved"),
+        },candidate=>candidate.MatchesSavedIdentity(saved.Fingerprint,saved.DeviceId),
         async (token,progress)=>{
             scans++;
             scanCancellation=token;
+            progress.Report(saved);
+            progress.Report(saved);
             progress.Report(device);
             progress.Report(alternate);
             await Task.Delay(Timeout.Infinite,token);
@@ -334,7 +574,10 @@ static void TestReceiverScanDialog(MainWindow owner)
         Application.DoEvents();
         Thread.Sleep(10);
     }
-    var addressSelection=Children(dialog).OfType<ComboBox>().Single(combo=>combo.Name=="DiscoveredReceiverAddresses");
+    var pairedStatus=Children(dialog).OfType<Label>().Single(label=>label.Name=="PairedDiscoveredReceiver");
+    Require(pairedStatus.Visible&&pairedStatus.Text==UiLanguage.Text("已匹配","Paired")&&!pairedStatus.TabStop&&
+        !Children(pairedStatus.Parent!).OfType<Button>().Any(),"Paired scan results must have a static status and no action");
+    var addressSelection=Children(dialog).OfType<ComboBox>().Single(combo=>combo.Name=="DiscoveredReceiverAddresses"&&combo.Visible);
     Require(scans==1&&addressSelection.Items.Count==2&&!code.Visible,"Aliases must share a row while scanning, without revealing the code");
     addressSelection.SelectedIndex=1;
     SavePage("scan-results");
@@ -349,7 +592,7 @@ static void TestReceiverScanDialog(MainWindow owner)
     SavePage("pairing-code");
     Button("CompleteReceiverPairing").PerformClick();
     Require(submissions==1&&dialog.RegisteredAddress==alternate.Address.ToString(),"Pairing was not completed explicitly");
-    Console.WriteLine("Passed: manual-first receiver dialog, explicit scan and match, multi-address selection, cancellation, code reset and explicit submission.");
+    Console.WriteLine("Passed: manual-first receiver dialog, static paired status, explicit scan and match, multi-address selection, cancellation, code reset and explicit submission.");
 }
 
 if(args is ["--dashboard-playback-blocked",var blockedPairing, var blockedScreenshot, ..]&&args.Length is 3 or 4)
@@ -865,6 +1108,42 @@ if(args.Length==3&&args[0] is "--probe" or "--mirror-handoff")
     Console.WriteLine("Passed: real Windows-to-Wyse TLS pinning, pairing, display status, pause, presence and revocation.");return;
 }
 var screen=new DisplayInfo("DP-3",597,336,new Mode(2560,1440,59.94),[new(2560,1440,59.94),new(1920,1080,60)]);
+{
+    var vdd=new WindowsDisplay.PrimaryPath("vdd",new(0,0,800,600),true,true);
+    var panel=new WindowsDisplay.PrimaryPath("internal",new(-1366,-120,1366,768),false,false);
+    var external=new WindowsDisplay.PrimaryPath("external",new(-1366,648,1920,1080),false,false);
+    var side=new WindowsDisplay.PrimaryPath("side",new(800,0,1080,1080),false,true);
+    var shifted=WindowsDisplay.PlanPhysicalPrimary([vdd,panel,side],null);
+    Require(shifted is [ { Primary:false }, { Primary:true }, { Primary:false } ] &&
+        shifted[0].Bounds==new Rectangle(1366,120,800,600) && shifted[1].Bounds==new Rectangle(0,0,1366,768) &&
+        shifted[2].Bounds==new Rectangle(2166,120,1080,1080),"Physical primary must preserve all offsets and sizes");
+    Require(WindowsDisplay.PlanPhysicalPrimary(shifted!,null)==null,"A physical primary must remain unchanged");
+    Require(WindowsDisplay.PlanPhysicalPrimary([vdd,panel,external],null)==null &&
+        WindowsDisplay.PlanPhysicalPrimary([vdd,panel,external],"EXTERNAL")?[2].Primary==true &&
+        WindowsDisplay.PlanPhysicalPrimary([vdd,panel],"external")==null,"Do not guess a missing or ambiguous physical anchor");
+    Require(WindowsDisplay.PlanPhysicalPrimary([vdd,side],null)==null &&
+        WindowsDisplay.PlanPhysicalPrimary([vdd,panel with {Bounds=vdd.Bounds}],null)==null &&
+        WindowsDisplay.PlanPhysicalPrimary([vdd,panel with {Monitor=vdd.Monitor}],null)==null &&
+        WindowsDisplay.PlanPhysicalPrimary([vdd,panel with {Bounds=new(-1,0,100,100)}],null)==null,
+        "Reject headless, mirrored, duplicated and overlapping display paths");
+    Console.WriteLine("Passed: physical primary recovery and ambiguous topology rejection.");
+    var fixedScreen = new WindowsDisplay.PhysicalTarget("DISPLAY1","PCI","Physical",new Rectangle(0,0,1366,768),"panel",true);
+    Require(WindowsDisplay.NeedsPrimaryStage(fixedScreen,new Point(-1366,0)) &&
+        WindowsDisplay.NeedsPrimaryStage(fixedScreen,new Point(0,1080)) &&
+        !WindowsDisplay.NeedsPrimaryStage(fixedScreen,Point.Empty) && !WindowsDisplay.NeedsPrimaryStage(fixedScreen,null) &&
+        !WindowsDisplay.NeedsPrimaryStage(fixedScreen with{Primary=false},new Point(-1366,0)),
+        "Only a saved physical origin conflicting with the live primary should be re-staged");
+    var targetVdd=new WindowsDisplay.Target("DISPLAY3","Root\\MttVDD","Virtual Display Driver",new(1366,0,1080,1080),"virtual-path");
+    var replacedVdd=targetVdd with {MonitorId="different-path"};
+    Require(WindowsDisplay.VerifiedSecondary(targetVdd,[targetVdd])==targetVdd &&
+        WindowsDisplay.VerifiedSecondary(targetVdd,[]) is null &&
+        WindowsDisplay.VerifiedSecondary(targetVdd,[replacedVdd]) is null &&
+        WindowsDisplay.VerifiedSecondary(targetVdd,[targetVdd with {Bounds=new(0,0,1080,1080)}]) is null &&
+        WindowsDisplay.VerifiedSecondary(targetVdd,[targetVdd with {Name="DISPLAY4"}]) is null &&
+        WindowsDisplay.VerifiedSecondary(targetVdd,[targetVdd,targetVdd]) is null,
+        "Never pass a stale, missing, ambiguous or primary virtual target to capture after changing modes");
+    Console.WriteLine("Passed: saved primary drift after a mode change and stale virtual capture rejection.");
+}
 var primaryCapture=Guid.NewGuid();
 var virtual1=Guid.NewGuid();
 var virtual2=Guid.NewGuid();
@@ -894,6 +1173,8 @@ Require(reassigned.Single(binding=>binding.Connector=="DP-3")==bindings[0]&&
 var reservations=new DisplayReservations();
 var deskA=reservations.Bind("receiver-a",[screen,display2],virtuals,[]);
 var deskB=reservations.Bind("receiver-b",[screen],virtuals,[]);
+Require(reservations.Snapshot("receiver-a").SequenceEqual(deskA)&&reservations.Snapshot("receiver-b").SequenceEqual(deskB),
+    "Independent retries must read only their receiver's existing virtual monitor assignments");
 Require(deskA.Length==2&&deskB.Length==1&&reservations.Required("receiver-a",1)==2&&
     deskA.All(binding=>binding.Slot!=deskB[0].Slot&&binding.MonitorPath!=deskB[0].MonitorPath),
     "Two receivers with the same connector name received conflicting Windows resources");
@@ -929,6 +1210,36 @@ var savedOptions=new ReceiverPreferences([OutputSelection.From(display2)],Resume
     var phone=panel with { Connector="android-panel", Current=mode, Modes=[mode] };
     var phonePlan=DisplaySplitPlan.Create(phone,2,1) with {ColumnWeights=[1,2]};
     var phoneStatus=new BoxStatus("phone",1,"waiting_host",phone,null,null,null,true,null,null,[phone],SplitPlayback:true);
+    {
+        var original=phone with { Active=true,Rotation=0 };
+        var config=new ReceiverConfig("receiver",7,"",null,null,"session-1");
+        var before=phoneStatus with { Config=config, Displays=[original] };
+        var after=before with { DisplayGeneration=3, Config=config with {Cursor="session-3"} };
+        Require(MainWindow.VerifiedRotationRollback(before,original,after),"A completed receiver timeout must allow reconnect");
+        foreach(var invalid in new[]{after with {DeviceId="replaced"},after with {Paired=false},
+            after with {Config=config with {Rotating=original.Connector}},after with {Config=config with {Revision=8}},
+            after with {Config=config with {Epoch="new"}},after with {LastError="ORIENTATION_RESTORE_FAILED"},
+            after with {Displays=[original with {Rotation=180}]},after with {Displays=[original with {EdidSha256="another"}]},
+            after with {Displays=[original with {Current=new Mode(1080,1920,60)}]}})
+            Require(!MainWindow.VerifiedRotationRollback(before,original,invalid),"Rejected an unverified orientation rollback");
+        var attempts=0;
+        var readyCount=await MultiDisplay.WaitForCaptureSources(()=>Task.FromResult(++attempts==1?1:4),count=>count>=4,CancellationToken.None);
+        Require(readyCount==4 && attempts==2,"An incomplete capture snapshot should be retried before allocation");
+        using var stopProbe=new CancellationTokenSource();
+        stopProbe.Cancel();
+        try { await MultiDisplay.WaitForCaptureSources(()=>Task.FromResult(++attempts),_=>false,stopProbe.Token);throw new Exception("Cancelled probe ran"); }
+        catch(OperationCanceledException) when(stopProbe.IsCancellationRequested) { }
+        Require(attempts==2,"A cancelled connection should not probe the desktop");
+        var staged=new List<WindowsDisplay.DisplayPlacement>{new("DP1",1920,0)};
+        var bounds=new Rectangle(0,0,1080,960);
+        MainWindow.IncludePendingVirtualDisplays(staged,
+            [new("DP1","","",bounds,"one"),new("MI-top","","",bounds,"two"),new("MI-bottom","","",bounds,"three"),
+             new("other","","",bounds,"outside"),new("unknown","","",bounds,null)],
+            new HashSet<string>{"one","two","three"},[new(0,0,1920,1080),new(1920,0,1920,1080)]);
+        Require(staged.Count==3 && staged[1].DeviceName=="MI-top" && staged[1].X==3840 && staged[2].X==4920,
+            "A partial mode commit must retain both pending virtual displays without touching unrelated paths");
+        Console.WriteLine("Passed: receiver timeout rollback verification, delayed capture enumeration and cancellation.");
+    }
     var applied=new ReceiverPreferences([OutputSelection.From(phone)],SplitPlans:[phonePlan with {ColumnWeights=[1,1]}],UseSplit:true,ActiveSplitPlan:phonePlan);
     var selectedRegions=applied.Eligible(phoneStatus);
     Require(selectedRegions.Select(region=>region.Current.Width).SequenceEqual([640,1280])&&selectedRegions.All(region=>region.Parent==phone.Connector),
@@ -936,6 +1247,25 @@ var savedOptions=new ReceiverPreferences([OutputSelection.From(display2)],Resume
     Require(!applied.MatchesAppliedSplit(phoneStatus)&&applied.MatchesAppliedSplit(phoneStatus with {SplitDisplays=selectedRegions})&&
         !applied.MatchesAppliedSplit(phoneStatus with {SplitDisplays=[selectedRegions[0],selectedRegions[1] with {X=642}]}),
         "Playback must use receiver-confirmed geometry and reject shifted or missing acknowledgements");
+    {
+        Require(SplitLayoutPresets.TryParse(" 0.5：1 : 0.5 ",2560,out var axis) && axis.SequenceEqual([1,2,1]),"Fractional and localized ratios");
+        foreach(var bad in new[]{"",":1","1::2","1:","1:0","-1:2","2.:","1:0.00001","1:32768","1:2:3:4:5:6:7:8:9","1e2:1"})
+            Require(!SplitLayoutPresets.TryParse(bad,2560,out _),"Invalid split ratio accepted: "+bad);
+        var twoRows=DisplaySplitPlan.Create(panel,1,2) with {PlaybackFps=45};
+        Require(twoRows.Slots.Select(s=>s.Id).SequenceEqual([1,4]),"Existing stacked screen IDs changed");
+        var resized=twoRows.WithAxis(panel,true,axis);
+        Require(resized.PlaybackFps==45 && resized.Slots.Length==6 && resized.RowWeights.SequenceEqual([1,1]),"Changing columns must preserve rows and FPS");
+        var combined=resized.Merge([1,4]);
+        Require(combined.WithAxis(panel,true,[3,1,1]).Slots==combined.Slots,"Editing fixed-size grid must keep merges");
+        for(var nx=1;nx<=8;nx++)for(var ny=1;ny<=8;ny++)
+        {
+            var test=DisplaySplitPlan.Create(panel,nx,ny);
+            var gridCells=test.Calculate(new Mode(2561,1441,60));
+            Require(gridCells.Length==nx*ny && gridCells.Sum(c=>c.Width*c.Height)==2560*1440,"Custom grid coverage");
+            if(nx*ny>1)Require(test.Merge(gridCells.Select(c=>c.Id)).Split(1).Calculate(panel.Current).Length==nx*ny,"Merge and separate large grid");
+        }
+        Console.WriteLine("Passed: 64 custom grid shapes, ratio input, even pixel edges, merge and legacy slot identity.");
+    }
     using(var dialog=new DisplaySplitDialog("192.0.2.10",[panel],[],32000,false,_=>Task.FromResult<SplitPreview?>(null),Control.DefaultFont,SystemIcons.Application))
     {
         dialog.Show();Application.DoEvents();
@@ -947,6 +1277,10 @@ var savedOptions=new ReceiverPreferences([OutputSelection.From(display2)],Resume
         var gridView=Children(dialog).OfType<DataGridView>().Single(c=>c.Name=="SplitRegions");
         var save=Children(dialog).OfType<Button>().Single(c=>c.Name=="SaveSplitPlan");
         Require(preset is DarkComboBox&&!columns.Enabled&&!rows.Enabled,"Split dialog should use the dashboard theme and disable single-axis inputs");
+        preset.SelectedIndex=7;
+        Require(columns.Enabled&&rows.Enabled,"Choosing Custom from full screen must enable both inputs");
+        columns.Text="1:2:1";rows.Text="1：1";
+        Require(gridView.Rows.Count==6 && pixels.Text=="640 / 1280 / 640 px" && preset.SelectedIndex==7,"Custom ratios must reshape both axes");
         preset.SelectedIndex=2;
         Require(gridView.Rows.Count==2&&gridView.Rows[0].Cells[2].Value?.ToString()=="854 × 1440"&&pixels.Text=="854 / 1706 px"&&columns.Enabled&&!rows.Enabled,
             "Ratio preset must update editors, segment pixels and preview rows");
@@ -1057,6 +1391,7 @@ var restoredRoute=DisplayLayoutPlan.Create([screen,movedScreen],virtuals,movedBi
 Require(restoredRoute.VideoPort==49053&&restoredRoute.CaptureId==virtual2&&restoredRoute.Profile.Width==1280,
     "Hotplug must preserve the stream identity and distinguish scaling from the physical scan-out resolution");
 var exactPlan=DisplayLayoutPlan.Create([movedScreen],[virtuals[1] with {Modes=[new(1366,768,60)]}],movedBindings,primaryCapture,exact:true);
+TestPlanPlaybackStatus();
 Require(exactPlan.Routes.Single().Profile is {Width:1366,Height:768,Fps:60},"An available 1366x768 scan-out must produce a matching capture and stream");
 Require(DisplayLayoutPlan.Create([movedScreen],virtuals,movedBindings,primaryCapture,exact:true).Routes.Count==0,"An exact output route must not silently rescale to 720p");
 Require(savedOptions.Eligible(inventory with {Displays=[movedScreen with {SharedEdid=true}]}).Length==0,"A previously duplicated EDID must not migrate even when one screen is unplugged");
@@ -1093,6 +1428,15 @@ try
     Require(store.HasLegacy(legacy)&&store.Read(legacy).Selected is null,"Legacy plan must await authenticated migration");
     store.AdoptLegacy(legacy);
     Require(store.Read(legacy).Resume&&store.Read(legacy).Selected!.SequenceEqual(savedOptions.Selected!),"Verified legacy plan was not migrated");
+    var planFolder=Path.Combine(prefFolder.FullName,"receiver-plans");
+    var damaged=Path.Combine(planFolder,first.Fingerprint+".json");
+    File.WriteAllBytes(damaged,new byte[64]);
+    var recovered=restored.ReadForExplicitConnection(first);
+    Require(recovered.Selected is null&&Directory.GetFiles(planFolder,first.Fingerprint+".json.corrupt-*").Length==1,
+        "An explicit connection must archive unreadable preferences before rebuilding the selection");
+    restored.Save(first,recovered with {Selected=savedOptions.Selected});
+    Require(restored.Read(first).Selected!.SequenceEqual(savedOptions.Selected!)&&!restored.Read(second).FollowWindows,
+        "Repairing one receiver must preserve the other receiver's preferences");
 }
 finally { prefFolder.Delete(recursive:true); }
 using(var windowsPower=new WindowsPower())
@@ -1134,6 +1478,41 @@ VirtualDisplaySetup.Apply(driverConfig,3);
 VirtualDisplaySetup.Apply(driverConfig,2);
 Require((int?)driverConfig.Descendants("count").Single()==3&&driverConfig.Descendants("resolution").Count()==2&&
     driverConfig.Descendants("width").Select(width=>(int)width).SequenceEqual([1920,1280]), "Configuring the virtual display count or 720p mode was not idempotent");
+{
+    var disabled=WindowsDisplay.ClassifyDriver(1,0x400,22);
+    Require(disabled==WindowsDisplay.DriverState.Disabled && DriverSetup.NeedsEnable(disabled,true),
+        "An installed but disabled adapter must be enabled before testing configured capacity");
+    Require(WindowsDisplay.ClassifyDriver(0,null,0)==WindowsDisplay.DriverState.Missing &&
+        !DriverSetup.NeedsEnable(WindowsDisplay.DriverState.Missing,true) &&
+        WindowsDisplay.ClassifyDriver(1,0x8,0)==WindowsDisplay.DriverState.Ready &&
+        !DriverSetup.NeedsEnable(WindowsDisplay.DriverState.Ready,true),"Do not enable a missing or already started device");
+    foreach(var blocked in new[]{disabled,WindowsDisplay.ClassifyDriver(1,0x400,43),WindowsDisplay.ClassifyDriver(1,null,0),
+        WindowsDisplay.ClassifyDriver(1,0,0),WindowsDisplay.ClassifyDriver(2,0x400,22)})
+    {
+        try{DriverSetup.NeedsEnable(blocked,blocked!=disabled);throw new Exception("Automatic, failed or ambiguous adapter enable was allowed");}
+        catch(InvalidOperationException error){Require(error.Message==DriverSetup.DriverNotice(blocked),"Missing actionable driver diagnostic");}
+    }
+    var left=screen with {Current=new Mode(1080,1080,60),Active=true,RegionId="left"};
+    var wide=left with {Current=new Mode(1280,1440,45),RegionId="wide"};
+    var requested=MainWindow.ExactVirtualModes([left,wide,left]);
+    Require(requested.SequenceEqual([new Mode(1080,1080,60),new Mode(1280,1440,45)]),"Re-enable must use the selected regions instead of a fixed preset");
+    var staged=System.Xml.Linq.XDocument.Parse("<vdd_settings><monitors><count>1</count></monitors><resolutions/></vdd_settings>");
+    VirtualDisplaySetup.Apply(staged,1,requested[..1]);
+    Require((int?)staged.Descendants("count").Single()==1 && staged.Descendants("resolution").Any(x=>
+        (int?)x.Element("width")==1080 && (int?)x.Element("height")==1080 && (int?)x.Element("refresh_rate")==60),
+        "A one-region connect must prepare the physical region mode before starting an existing disabled driver");
+    var rollbacks=0;
+    bool RestoreAdapter(){rollbacks++;return true;}
+    Require(VirtualDisplaySetup.RunEnableTransaction(()=>0,()=>true,RestoreAdapter)==0 && rollbacks==0,
+        "Verified activation must stay enabled");
+    Require(VirtualDisplaySetup.RunEnableTransaction(()=>0,()=>false,RestoreAdapter)==VirtualDisplaySetup.ActivationFailed &&
+        VirtualDisplaySetup.RunEnableTransaction(()=>0,()=>throw WindowsDisplay.PrimaryUnavailable(),RestoreAdapter)==VirtualDisplaySetup.ActivationFailed &&
+        VirtualDisplaySetup.RunEnableTransaction(()=>1460,()=>throw new Exception("Timed-out adapter cannot be used"),RestoreAdapter)==1460 && rollbacks==3,
+        "Rejected topology or failed enable must return the adapter to its disabled state");
+    Require(VirtualDisplaySetup.RunEnableTransaction(()=>0,()=>false,()=>false)==VirtualDisplaySetup.RestoreFailed,
+        "A failed rollback must not be reported as a disabled adapter");
+    Console.WriteLine("Passed: disabled adapter detection, explicit activation policy, exact region preparation and rollback.");
+}
 Console.WriteLine("Passed: three independent output routes, stable ports, per-output profiles, hot-plug reassignment and virtual driver configuration.");
 var testId=Guid.NewGuid();
 var detectedOutput=new SetupPayload.DisplayOutput(@"\\.\DISPLAY1","known monitor",testId);

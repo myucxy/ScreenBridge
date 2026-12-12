@@ -3,16 +3,17 @@ using System.Text.Json;
 
 namespace ScreenBridge;
 
-sealed record OutputSelection(string Connector, string? Edid)
+sealed record OutputSelection(string Connector, string? Edid, string? RegionId=null)
 {
-    internal static OutputSelection From(DisplayInfo display) => new(display.Connector, display.EdidSha256);
+    internal static OutputSelection From(DisplayInfo display) => new(display.Connector, display.EdidSha256,display.RegionId);
 
     internal DisplayInfo? Resolve(IReadOnlyList<DisplayInfo> displays)
     {
-        var exact=displays.FirstOrDefault(display=>display.Connector==Connector &&
+        if(RegionId is not null)return displays.FirstOrDefault(display=>display.RegionId==RegionId && display.Connector==Connector && StringComparer.OrdinalIgnoreCase.Equals(display.EdidSha256,Edid));
+        var exact=displays.FirstOrDefault(display=>display.RegionId is null && display.Connector==Connector &&
             StringComparer.OrdinalIgnoreCase.Equals(display.EdidSha256,Edid));
         if(exact is not null || string.IsNullOrEmpty(Edid))return exact;
-        var matches=displays.Where(display=>!display.SharedEdid&&StringComparer.OrdinalIgnoreCase.Equals(display.EdidSha256,Edid)).Take(2).ToArray();
+        var matches=displays.Where(display=>display.RegionId is null && !display.SharedEdid&&StringComparer.OrdinalIgnoreCase.Equals(display.EdidSha256,Edid)).Take(2).ToArray();
         return matches.Length==1?matches[0]:null;
     }
 }
@@ -27,13 +28,13 @@ sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool Resum
             .Where(o => o.Occupied || StringComparer.Ordinal.Equals(o.State, "in_use"))
             .Select(o => o.Connector)
             .ToHashSet(StringComparer.Ordinal);
-        var connected=(status.Displays??[]).Where(display=>display.Modes is {Length:>0} && !occupied.Contains(display.Connector)).ToArray();
-        if(Selected is null)return connected;
+        var connected=status.SelectableDisplays.Where(display=>display.Modes is {Length:>0} && !occupied.Contains(display.Connector)&&display.Connector!=status.Config?.Rotating).ToArray();
+        if(Selected is null)return connected.Where(display=>display.RegionId is null).ToArray();
         var selected=Selected.Select(selection=>selection.Resolve(connected)).OfType<DisplayInfo>().ToHashSet();
         return connected.Where(selected.Contains).ToArray();
     }
 
-    internal DisplaySplitPlan? RequestedSplit(BoxStatus status) => UseSplit&&status.SplitPlayback
+    internal DisplaySplitPlan? RequestedSplit(BoxStatus status) => UseSplit&&status.SplitPlayback&&!status.UsesPublishedLayout
         ? (ActiveSplitPlan is { } active ? [active] : SplitPlans ?? [])
             .FirstOrDefault(plan=>(plan.ColumnWeights.Length>1||plan.RowWeights.Length>1)&&
                 EligiblePhysical(status).Count(plan.Matches)==1) : null;
@@ -123,11 +124,27 @@ sealed class ReceiverPreferenceStore(string settings)
         var temporary = path + "." + Guid.NewGuid().ToString("N") + ".pending";
         try
         {
-            File.WriteAllText(temporary, JsonSerializer.Serialize(preferences));
+            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                JsonSerializer.Serialize(stream, preferences);
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(temporary, path, overwrite:true);
             _cache.TryRemove(path, out _);
         }
         finally { File.Delete(temporary); }
+    }
+
+    internal ReceiverPreferences ReadForExplicitConnection(BoxClient receiver)
+    {
+        try { return Read(receiver); }
+        catch (JsonException)
+        {
+            var path = PathFor(receiver);
+            File.Move(path, path + ".corrupt-" + Guid.NewGuid().ToString("N"));
+            _cache.TryRemove(path, out _);
+            return new();
+        }
     }
 
     internal void Remove(BoxClient receiver)
@@ -163,14 +180,18 @@ static class LaunchAtSignIn
         catch { return false; }
     }
 
-    internal static void Configure(bool enabled, string executable)
+    internal static void Configure(bool enabled, string executable, string? managedEntry = null)
     {
         if (enabled && (string.IsNullOrWhiteSpace(executable) || !Path.IsPathFullyQualified(executable)))
             return;
         try
         {
             using var key = Registry.CurrentUser.CreateSubKey(RunSubKey);
-            if (enabled) key.SetValue(ValueName, $"\"{executable}\" {Switch}");
+            if (enabled)
+            {
+                var entry = managedEntry is null ? "" : $" \"{managedEntry}\"";
+                key.SetValue(ValueName, $"\"{executable}\"{entry} {Switch}");
+            }
             else key.DeleteValue(ValueName, throwOnMissingValue: false);
         }
         catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException) { }
