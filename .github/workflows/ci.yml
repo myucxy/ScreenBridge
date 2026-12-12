@@ -126,11 +126,19 @@ jobs:
           go -C receiver test -count=1 -timeout 90s -run '^TestDesktopConfigurationInterop$' .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Build and verify the installed Avalonia controller
+      - name: Publish Avalonia and compile the Windows installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $env:VERSION = (Get-Content -LiteralPath VERSION -Raw).Trim()
-          ./scripts/Build-DesktopController.ps1 -Version $env:VERSION -InstallerOutput dist/windows
-          ./scripts/Test-DesktopInstaller.ps1 -Version $env:VERSION -InstallerOutput dist/windows
+          try { ./scripts/Build-DesktopController.ps1 -Version $env:VERSION -InstallerOutput dist/windows }
+          catch { Write-Host "::error file=scripts/Build-DesktopController.ps1,line=$($_.InvocationInfo.ScriptLineNumber)::$($_.Exception.Message)"; throw }
+
+      - name: Install package and verify shortcuts, dashboard and host session
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          try { ./scripts/Test-DesktopInstaller.ps1 -Version $version -InstallerOutput dist/windows }
+          catch { Write-Host "::error file=scripts/Test-DesktopInstaller.ps1,line=$($_.InvocationInfo.ScriptLineNumber)::$($_.Exception.Message)"; throw }

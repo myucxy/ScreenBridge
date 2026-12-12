@@ -70,7 +70,10 @@ if ($InstallerOutput) {
         $binary = Get-Item -LiteralPath (Join-Path $desktop $file)
         if ($binary.VersionInfo.ProductVersion.Split('+')[0] -ne $Version) { throw "Unexpected version for $file" }
     }
-    Run $iscc @("/DAppVersion=$Version", "/DAppDir=$desktop", "/DOutputDir=$out", (Join-Path $root 'host\installer\ScreenBridge.iss'))
+    $compilerLog = Join-Path $build 'installer-compiler.log'
+    $PSNativeCommandUseErrorActionPreference = $false
+    & $iscc '/Qp' "/DAppVersion=$Version" "/DAppDir=$desktop" "/DOutputDir=$out" (Join-Path $root 'host\installer\ScreenBridge.iss') 2>&1 | Tee-Object -FilePath $compilerLog
+    if ($LASTEXITCODE) { throw "Inno Setup failed: $((Get-Content -LiteralPath $compilerLog -Tail 4) -join ' ')" }
     if (!(Test-Path -LiteralPath "$out\ScreenBridge-$Version-Setup-x64.exe")) { throw 'Installer missing' }
 }
 Write-Output $desktop

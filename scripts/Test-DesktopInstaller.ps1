@@ -10,7 +10,7 @@ $install = Join-Path $env:RUNNER_TEMP 'ScreenBridge install test'
 $report = Join-Path $env:RUNNER_TEMP 'screenbridge-dashboard.txt'
 if (Test-Path -LiteralPath $install) { throw 'Unexpected pre-existing installation' }
 $p = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$install`" /TASKS=`"desktopicon,startmenuicon,!prepareenv,!autostart`"" -PassThru -WindowStyle Hidden
-if (!$p.WaitForExit(180000) -or $p.ExitCode -ne 0) { throw 'Controller setup failed' }
+if (!$p.WaitForExit(180000) -or $p.ExitCode -ne 0) { throw "Controller setup failed, code $($p.ExitCode)" }
 $ui = Join-Path $install 'ScreenBridge.exe'
 $backend = Join-Path $install 'WindowsHost\ScreenBridge.exe'
 foreach ($file in $ui,$backend,(Join-Path $install 'ScreenBridge.Desktop.dll')) {
@@ -25,7 +25,11 @@ foreach ($folder in 'DesktopDirectory','Programs') {
     if (!(Test-Path -LiteralPath $link) -or $shell.CreateShortcut($link).TargetPath -ne $ui) { throw "Incorrect shortcut in $folder" }
 }
 $p = Start-Process -FilePath $ui -ArgumentList "--zh --dashboard-smoke `"$report`"" -WorkingDirectory $install -PassThru -WindowStyle Hidden
-if (!$p.WaitForExit(90000) -or $p.ExitCode -ne 0 -or (Get-Content $report -Raw) -notlike 'PASS*') { throw 'Installed Avalonia dashboard failed' }
+if (!$p.WaitForExit(90000)) { throw 'Installed dashboard timed out' }
+if ($p.ExitCode -ne 0 -or (Get-Content $report -Raw) -notlike 'PASS*') {
+    $summary = if (Test-Path $report) { Get-Content $report -First 1 } else { 'No test report' }
+    throw "Installed dashboard failed ($($p.ExitCode)): $summary"
+}
 $start = [Diagnostics.ProcessStartInfo]::new($backend,'--desktop-session --en --test-profile')
 $start.WorkingDirectory = Split-Path -Parent $backend
 $start.UseShellExecute = $false

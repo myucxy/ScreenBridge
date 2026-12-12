@@ -840,7 +840,8 @@ sealed class StandbyWindow : Form
         var badge = !available ? T("接收服务", "Receiver service") : busy ? T("使用中", "In use") :
             paired ? T("已配对", "Paired") : T("首次连接", "First connection");
         var hint = !agent.Running ? T("请检查本机 TCP 47995 是否被占用。", "Check whether local TCP port 47995 is already in use.") :
-            lan ? T("在 Windows 添加此接收端，输入右侧配对码。多显示器支持多主机共享。", "Add this receiver in ScreenBridge on Windows. Multiple displays support per-display sharing.") :
+            lan && paired ? T("在 Windows 控制端选择显示器或空闲分区，点击连接。", "Select a display or a free region in ScreenBridge on Windows, then click Connect.") :
+            lan ? T("在 Windows 控制端添加此接收端，输入右侧配对码。", "Add this receiver in ScreenBridge on Windows and enter the code on the right.") :
             T("本机联调模式仅允许本机连接。", "Loopback testing accepts connections from this computer only.");
         Box(0, 207, 7, 7, Accent);
         TextAt(badge, 18, 195, 680, 32, 19, Accent, FontStyle.Bold);

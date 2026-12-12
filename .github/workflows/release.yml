@@ -177,15 +177,23 @@ jobs:
           $env:SCREENBRIDGE_DESKTOP_INTEROP_TEST = (Resolve-Path -LiteralPath 'work/ci-tests/ScreenBridge.Tests.exe').Path
           go -C receiver test -count=1 -timeout 90s -run '^TestDesktopConfigurationInterop$' .
 
-      - name: Build and verify the installed Avalonia controller
+      - name: Publish Avalonia and compile the Windows installer
         shell: pwsh
         env:
           VERSION: ${{ needs.resolve-and-tag.outputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ./scripts/Build-DesktopController.ps1 -Version $env:VERSION -InstallerOutput dist/windows
-          ./scripts/Test-DesktopInstaller.ps1 -Version $env:VERSION -InstallerOutput dist/windows
+          try { ./scripts/Build-DesktopController.ps1 -Version $env:VERSION -InstallerOutput dist/windows }
+          catch { Write-Host "::error file=scripts/Build-DesktopController.ps1,line=$($_.InvocationInfo.ScriptLineNumber)::$($_.Exception.Message)"; throw }
+
+      - name: Install package and verify shortcuts, dashboard and host session
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath VERSION -Raw).Trim()
+          try { ./scripts/Test-DesktopInstaller.ps1 -Version $version -InstallerOutput dist/windows }
+          catch { Write-Host "::error file=scripts/Test-DesktopInstaller.ps1,line=$($_.InvocationInfo.ScriptLineNumber)::$($_.Exception.Message)"; throw }
 
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
