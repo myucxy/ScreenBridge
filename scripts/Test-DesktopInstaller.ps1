@@ -33,7 +33,10 @@ foreach ($folder in 'DesktopDirectory','Programs') {
         $badLinks += "$folder exists=$(Test-Path -LiteralPath $link) target=$target expected=$ui $details"
     }
 }
-$p = Start-Process -FilePath $ui -ArgumentList "--zh --dashboard-smoke `"$report`"" -WorkingDirectory $install -PassThru -WindowStyle Hidden
+foreach ($problem in $badLinks) { Write-Host "::error file=scripts/Test-DesktopInstaller.ps1::$problem" }
+# Hosted Windows runners can expose a 1024-pixel desktop. Request the deterministic
+# 760 x 570 layout and let the same UI tests assert the compact controls are active.
+$p = Start-Process -FilePath $ui -ArgumentList "--zh --dashboard-smoke `"$report`" --narrow" -WorkingDirectory $install -PassThru -WindowStyle Hidden
 if (!$p.WaitForExit(90000)) { throw 'Installed dashboard timed out' }
 if ($p.ExitCode -ne 0 -or (Get-Content $report -Raw) -notlike 'PASS*') {
     $summary = if (Test-Path $report) { Get-Content $report -First 1 } else { 'No test report' }
