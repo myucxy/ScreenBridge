@@ -1,46 +1,60 @@
 # 屏桥 ScreenBridge
 
-把 Debian 13 电脑（当前以 Dell Wyse 3040 为主要测试与适配机型）、备用 Windows 电脑或 Android 设备变成 Windows 的局域网扩展屏。在 Windows 发送端完成六位码配对、跨设备统一选屏和连接，支持多台电脑并发共享同一多屏接收端、单屏独立息屏、保存默认方案、可缩放扩展屏布局和登录后恢复连接，界面提供简体中文与 English。
+把同一局域网里的电脑、手机或平板用作 Windows 的扩展屏。你可以把聊天窗口拖到手机上，也可以把一块大屏拆成几个区域，让两台电脑各用一部分。
 
-## 下载与平台支持
+[下载最新正式版](https://github.com/myucxy/ScreenBridge/releases/latest) · [全部版本](https://github.com/myucxy/ScreenBridge/releases) · [快速开始](#快速开始) · [分屏与多台电脑共享](#分屏与多台电脑共享)
 
-在主电脑安装 Windows **发送端**，在用于显示画面的设备上选择对应的**接收端**。所有安装包和签名校验清单都可在发布页的 Assets 下载。[下载最新正式版](https://github.com/myucxy/ScreenBridge/releases/latest)
+![屏桥 0.5.0 Windows 控制端，三台接收端同时提供四路扩展屏](docs/screenshots/windows-dashboard.png)
 
-| 用途 | 发布附件 | 要求与能力 |
+## 下载哪个文件
+
+在需要扩展桌面的主电脑上安装**控制端**。在用来显示画面的设备上运行**接收端**。如果两台都是 Windows，按各自用途选择不同的文件。
+
+| 用途 | Release 附件 | 系统要求 |
 | --- | --- | --- |
-| Windows 发送端 | `ScreenBridge-<版本>-Setup-x64.exe` | Windows 10 22H2 或 Windows 11，x64。内置 Sunshine 与虚拟显示驱动，支持关闭到托盘与静默自更新。 |
-| Debian 13 通用接收端 | `screenbridge-receiver_<版本>-1_amd64.deb` | Debian 13 amd64（Xorg）。自动探测 GPU 硬解与直触屏，支持多主机按屏共享、单屏独立息屏、电源键唤醒与 5 秒电源菜单 OSD、右下角点击升级、AirPlay / DLNA 空闲优先投屏。 |
-| Windows 接收端 | `ScreenBridge-Receiver-<版本>-Windows-x64-Preview.exe` | Windows 10/11 x64。直接运行，支持多显示器并发共享、单屏纯黑休眠、HEVC / 4:4:4 协商、右下角一键重启升级、`Ctrl+Alt+Shift+P` 电源菜单 OSD 与触控回传。 |
-| Android 接收端 | `ScreenBridge-Receiver-<版本>-Android-arm64.apk` | Android 9 或以上，ARM64。支持最高 1080p 60 Hz 单屏 H.264 播放、横竖屏锁定与持久 TLS 触控流。 |
-
-平台专项说明见 [Debian / Wyse 接收端](receiver/README.md)、[Windows 接收端](receiver/windows/README.md) 和 [Android 接收端](receiver/android/README.md)。
+| Windows 控制端 | `ScreenBridge-<版本>-Setup-x64.exe` | Windows 10 22H2 或 Windows 11 x64。一体安装包包含桌面界面、运行时、Sunshine 和虚拟显示驱动。 |
+| [Windows 接收端](receiver/windows/README.md) | `ScreenBridge-Receiver-<版本>-Windows-x64-Preview.exe` | Windows 10/11 x64，便携预览版，直接运行。 |
+| [Android 接收端](receiver/android/README.md) | `ScreenBridge-Receiver-<版本>-Android-arm64.apk` | Android 9 及以上，ARM64。支持方向锁定、分区播放和触控回传。 |
+| [Debian 接收端](receiver/README.md) | `screenbridge-receiver_<版本>-1_amd64.deb` | Debian 13 amd64，Xorg 会话，包括 Dell Wyse 3040。 |
 
 ## 快速开始
 
-1. **启动接收端。** 让设备接入可互访的同一局域网。在备用 Windows 电脑运行接收端 EXE，在 Android 安装并打开 APK，在 Debian 13 安装 `.deb` 后进入屏桥 Xorg 会话。等屏幕显示 IP 和六位配对码。
-2. **安装发送端。** 运行 `ScreenBridge-<版本>-Setup-x64.exe` 安装向导并按提示准备串流环境；首次安装驱动时按 Windows 提示授权。
-3. **添加并连接。** 在发送端点击「添加接收端」，手输等待页上的 IP，或点「扫描局域网」选择设备。点「匹配」，输入当前六位码并确认。勾选想用的显示器，再点连接。配对成功后，同一台 Windows 电脑日常连接可以沿用已保存的配对。
-4. **多主机共享、排列或断开。** 多台已配对 Windows 电脑可同时连接同一多屏接收端的不同显示器（已占用屏幕显示「其他主机使用中」并自动隔离）。在「显示布局」支持滚轮缩放与拖拽排列；点击窗口 `×` 隐藏至托盘后台运行；点「全部断开」仅断开本机当前已连显示器并保留默认方案，不影响其他电脑。
+1. **打开接收端。** 两台设备接入可互访的局域网。接收端等待页会显示 IP、六位配对码和已连接的显示器。Android 请保持应用在前台。
+2. **安装 Windows 控制端。** 首次安装时选择准备串流环境，按 Windows 提示授权。接收端无需安装虚拟显示驱动。
+3. **配对。** 在控制端点击「添加接收端」，手动输入 IP 或点「扫描局域网」。选择目标设备，输入等待页上的六位码。日常连接会沿用已保存的配对。
+4. **选屏连接。** 勾选需要的显示器或分区，保存默认方案并点击连接。进入「显示布局」拖动屏幕，使鼠标移动方向与实际摆放一致。
+5. **下次自动恢复。** 在「本机连接方案」中勾选「登录 Windows 后自动连接」。需要接收端随主机休眠时，再勾选「跟随 Windows 熄屏和唤醒」。
 
-## 界面示例
+![Windows 接收端等待页，展示示例 IP、六位配对码、两块显示器和快捷键](docs/screenshots/windows-standby.jpg)
 
-**Windows 发送端** · 跨设备统一选屏、保存连接方案与显示布局管理。
+图中使用示例设备和配对码。请以自己的接收端当前显示的内容为准。Windows 接收端按 `Ctrl + Alt + Shift + M` 最小化，按 `Ctrl + Alt + Shift + Q` 退出。
 
-![Windows 发送端的选屏和连接方案界面](docs/screenshots/windows-dashboard.png)
+## 分屏与多台电脑共享
 
-**接收端等待页** · 配对时使用设备当前显示的 IP 和六位码（图中为示例数据）。
+在左侧选中接收端，进入「接收端设置」，选择要拆分的物理屏。可以选择左右、上下、九宫格或自定义网格。输入行列比例或拖动分隔线，就能预览每个区域的分辨率。勾选要启用的区域后点击「应用」。
 
-![接收端等待页，显示 IP、六位配对码、各屏实际输出与版本/升级入口](docs/screenshots/receiver-standby.png)
+![接收端设置中的自定义四分屏，1920 × 1080 屏幕均分为四个 960 × 540 区域](docs/screenshots/windows-split.png)
+
+**共享布局由接收端保存，每台电脑单独保存自己的选屏方案。** 例如，电脑 A 连接上区后，电脑 B 可以直接连接空闲的下区。如果布局调整会影响正在使用的区域，需按提示由受影响的使用方确认。点击某个分区的「释放」只结束本机对它的使用。
+
+![同一接收端的上区由本机使用，下区显示其他电脑使用中](docs/screenshots/windows-shared.png)
+
+可划分的区域数和能同时播放的路数取决于不同条件。控制端会显示同时播放的上限。Android 当前最多两路，合计 20 Mbps。能否达到目标分辨率和帧率还取决于接收端解码能力、主机编码能力及网络。
 
 ## 常见问题
 
-- **找不到接收端** · 先确认设备在同一局域网且可互访。Android 保持接收端在前台，Windows 接收机确认专用网络允许入站 TCP `47995`。
-- **配对码过期或显示器使用中** · 以等待页上的当前码为准。Debian 与 Win64 接收端支持多台电脑同时使用不同显示器；单台电脑无法抢占另一台电脑正在使用的屏幕，Android 接收端保持单屏独占。
-- **物理电源键与息屏交互** · Debian 接收端直接监听设备物理电源键（不放置桌面电源按钮）：息屏时按一下物理电源键立即亮屏唤醒；亮屏时按一下呼出 5 秒「重启 / 关机 / 取消」OSD 菜单（默认安全高亮「取消」，单按切换、连按两下或长按确认，5 秒无操作自动关闭）。Win64 接收端保持简洁待机页（无桌面电源按钮），可通过全局快捷键 `Ctrl+Alt+Shift+P` 呼出同款菜单。
-- **触控回传** · 支持 Debian 直触屏自动适配、Win64 与 Android 接收端（含持久 TLS 触控流）。连接扩展屏后，可在发送端「设置 → 设备与诊断」开启「允许当前接收端触控」。
-- **如何升级** · Windows 发送端和 Debian 接收端可在发送端「设置 → 软件更新」一键升级；Debian 与 Win64 接收端亦可在待机页右下角直接点击新版提示完成校验与升级；Android 接收端在等待页点击下载后确认安装。 [Android 升级说明](receiver/android/README.md#github-正式版)
+**只想复制主屏怎么办？** 在「设置与偏好 → 本机串流」选择复制主屏。复制模式连接当前设备，扩展模式使用勾选方案。
 
-## 开发与开源组件
+**找不到设备怎么办？** 确认两端网络互通，按等待页 IP 手动添加。Windows 接收端需要允许可信专用网络访问 TCP `47995`。扫描只在点击按钮时开始。
 
-- [设计文档](docs/design-v1.2.md)提供协议和架构说明。[构建脚本](scripts/Build-ScreenBridge.ps1)提供本地验证与打包入口。[发布记录](https://github.com/myucxy/ScreenBridge/releases)提供版本变更和校验说明。
-- 视频采集和播放使用 Sunshine、Moonlight Qt 与 Moonlight Android，虚拟屏使用 Virtual Display Driver。许可证见各上游项目。 [Sunshine](https://github.com/LizardByte/Sunshine) · [Moonlight Qt](https://github.com/moonlight-stream/moonlight-qt) · [Moonlight Android](https://github.com/moonlight-stream/moonlight-android) · [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
+**虚拟屏被禁用，或主界面跑到看不见的屏幕上怎么办？** 点击连接可请求 Windows 启用随包驱动。若实体屏仍不是主屏，进入 Windows「设置 → 系统 → 屏幕」，选中实体屏并设为主显示器。选中窗口后可用 `Win + Shift + ← / →` 把它移回当前显示器。
+
+**如何开启触控？** 在「设置与偏好 → 设备与诊断」选择目标接收端，点「允许当前接收端触控」并确认。Android 支持分区触控。Windows 和 Debian 的分区触控能力以接收端提示为准。
+
+**如何升级？** 在控制端「设置与偏好 → 软件更新」检查版本。Android 接收端下载后按系统提示确认安装。Windows 便携接收端使用等待页的更新入口。使用新版分屏和共享功能时，建议同时升级控制端与接收端。
+
+## 构建与开源组件
+
+[设计文档](docs/design-v1.2.md) · [构建脚本](scripts/Build-ScreenBridge.ps1) · [发布记录和校验清单](https://github.com/myucxy/ScreenBridge/releases)
+
+桌面界面使用 [Avalonia](https://github.com/AvaloniaUI/Avalonia)。采集、播放和虚拟显示依赖 [Sunshine](https://github.com/LizardByte/Sunshine)、[Moonlight Qt](https://github.com/moonlight-stream/moonlight-qt)、[Moonlight Android](https://github.com/moonlight-stream/moonlight-android) 和 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)。许可证和源代码见各上游项目。

@@ -6,43 +6,49 @@
 
 ### 本版变更
 
-- Debian 13/Xorg 和 Win64 全屏接收端新增分区播放预览。一块物理屏最多显示两块独立的 Windows 扩展屏。Debian 随包提供支持区域定位的 Moonlight 播放器，Win64 按物理像素限制每路播放器窗口的位置和尺寸。
-- Windows 控制端按接收端能力验证所选区域的尺寸、帧率和资源预算。继续支持自定义比例、实时预览、九宫格合并和单独保存草稿。
-- Android 延续双区播放和分区触控。Debian 和 Win64 分区模式本版提供视频播放，整屏触控继续走原有路径。
+- Windows 控制端改用 Avalonia 界面。在一个窗口管理多台接收端、勾选显示器、保存默认方案和排列扩展屏。添加接收端时可手动输入 IP 或按需扫描，已匹配的设备会显示状态。
+- 「接收端设置」整合显示方向、熄屏和分屏。支持自定义行列比例、拖动分隔线、合并矩形区域和预览分辨率。
+- 已配对的电脑可以分别连接同一物理屏的空闲分区。接收端同步共享配置，影响现有连接的改动需要使用方确认。
+- 接收端根据实际显示模式和解码能力检查分区负载，分别提示可用通道、像素负载或码率限制。Debian 播放器增加首帧报告。Windows 在启用虚拟屏和切换显示模式后复查实体主屏及采集目标。
 
 ### 下载与升级
 
-- `ScreenBridge-@VERSION@-Setup-x64.exe` 用于 Windows x64 主控端，包含采集组件和虚拟显示驱动。
-- `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe` 是 Win64 便携接收端。
-- `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` 用于 Android 9 及以上的 ARM64 设备。
-- `@DEBIAN_ASSET@` 用于 Debian 13 amd64 接收端，包括 Wyse 3040。
+| 文件 | 用途 |
+| --- | --- |
+| `ScreenBridge-@VERSION@-Setup-x64.exe` | Windows 10 22H2 / 11 x64 控制端一体安装包，含界面、后台、采集组件和虚拟显示驱动。 |
+| `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe` | Windows 10/11 x64 便携接收端，仍为预览版。 |
+| `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` | Android 9 及以上 ARM64 接收端，同应用 ID 和发行签名的旧版可覆盖安装。 |
+| `@DEBIAN_ASSET@` | Debian 13 amd64 / Xorg 接收端，适用于 Wyse 3040 等设备。 |
 
-这是预发布版，可从本页手动下载安装。请使用本版 Windows 控制端与对应接收端测试桌面双区串流。已经通过双区联测的小米 6 调试包可以继续使用。发行版 Android APK 可覆盖同一应用 ID、同发行证书的早期版本。
+建议控制端与接收端一起升级。先断开串流并退出旧控制端，使用原目录安装，保留配对和方案。首次使用扩展或重新启用已禁用的驱动时，请按 Windows 提示授权。参见[使用说明与界面截图](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md)。
 
-### 验证范围
+### 验证范围和已知限制
 
-本地回归验证覆盖布局几何、分区路由、资源准入和窗口放置确认。此前小米 6 已验证双区串流、分区触控路由、单区停止和切回整屏。Debian 和 Win64 的实机双区串流、稳定帧率、锁屏恢复与 Windows 自定义虚拟屏模式仍待验收。
+开发阶段实测一台 Windows 同时连接两台 Android 和一台 Debian，共四路。双主机已验证分区申请、释放和布局请求。两台 Windows 在同一手机上长时间同时播放，以及部分双显卡设备上的主屏恢复，仍待更多实机验证。Android 当前最多两路，合计 20 Mbps。配置帧率不代表实际持续帧率。
 
 ## English
 
 ### Changes
 
-- Debian 13/Xorg and full-screen Win64 receivers add a split-playback preview. One physical panel can show up to two independent Windows extended displays. The Debian package includes a region-capable Moonlight player. The Win64 receiver bounds each player window in physical pixels.
-- The Windows controller checks the selected regions against the receiver's size, frame-rate, and resource limits. Custom ratios, live preview, rectangular merges on a 3 × 3 grid, and separately saved drafts remain available.
-- Android retains dual-region playback and per-region touch. Debian and Win64 split mode provides video playback. Full-screen touch continues to use the existing path.
+- The Avalonia Windows controller brings receivers, display selection, saved plans and screen arrangement into one window. Enter an IP address or scan on demand. Previously paired devices are marked in the results.
+- Receiver settings now combine orientation, sleep and screen splitting. Set custom row and column weights, drag dividers, merge rectangles and preview the resulting resolutions.
+- Paired PCs can connect to free regions of the same panel independently. The receiver synchronizes shared settings and asks affected users to approve disruptive changes.
+- Receivers check actual display modes and decoder capacity, with separate messages for stream slots, pixel load and bitrate. The Debian player reports the first frame. Windows rechecks the physical primary and capture target after virtual display activation and mode changes.
 
 ### Downloads and upgrades
 
-- `ScreenBridge-@VERSION@-Setup-x64.exe` installs the Windows x64 host and bundles the capture component and virtual display driver.
-- `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe` is the portable Win64 receiver.
-- `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` supports ARM64 devices running Android 9 or later.
-- `@DEBIAN_ASSET@` is the Debian 13 amd64 receiver package, including support for the Wyse 3040.
+| File | Purpose |
+| --- | --- |
+| `ScreenBridge-@VERSION@-Setup-x64.exe` | All-in-one controller for Windows 10 22H2 / 11 x64 with the UI, Windows backend, capture component and virtual display driver. |
+| `ScreenBridge-Receiver-@VERSION@-Windows-x64-Preview.exe` | Portable Windows 10/11 x64 receiver, still in preview. |
+| `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` | Android 9 or later on ARM64. Updates older builds with the same application ID and release signature. |
+| `@DEBIAN_ASSET@` | Debian 13 amd64 / Xorg receiver for devices including Wyse 3040. |
 
-Download and install this prerelease manually from this page. Use the Windows controller and matching receiver from this release to test desktop split playback. The previously tested Mi 6 debug APK remains usable. The Android release APK can upgrade earlier builds with the same application ID and release certificate.
+Upgrade the controller and receivers together. Disconnect streams and exit the old controller before installing in the same directory to keep pairings and plans. Windows may ask for permission the first time you extend the desktop or enable a disabled adapter. See the [guide and screenshots](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md).
 
-### Verification scope
+### Verification and limitations
 
-Local regression checks cover layout geometry, region routing, resource admission, and window-placement acknowledgement. Previous Mi 6 testing covered dual-region streaming, per-region touch routing, stopping one region, and returning to full-screen playback. Debian and Win64 still need device testing for dual-region playback, sustained frame rates, lock-screen recovery, and custom Windows virtual display modes.
+Development testing included four simultaneous streams from one Windows PC to two Android devices and one Debian receiver. Two PCs exercised region claims, releases and layout requests. Sustained playback from two Windows PCs on one phone and primary display recovery on some dual-GPU laptops still need more device testing. Android currently supports up to two streams sharing 20 Mbps. Configured frame rates are targets.
 
 ## 校验与上游源码 · Verification and upstream source
 

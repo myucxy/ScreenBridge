@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>屏桥 · 控制端交互提案</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:dark;--bg:#0a1425;--panel:#112239;--line:#293d56;--ink:#f0f6ff;--mute:#acc0d5;--mint:#76ead4;--amber:#ffce8e;--bad:#ffadab;--blue:#a9ceff}
+body{margin:0;background:#071120;color:var(--ink);font:14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums}button,input{font:inherit}button{background:#1c324b;border:1px solid #324c68;color:inherit;cursor:pointer;border-radius:8px;padding:7px 12px;line-height:1.55;transition:background .12s,border-color .12s}button:hover:not(:disabled){background:#284662;border-color:#6085a3}button:disabled{opacity:.45;cursor:default}button:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:2px}button.primary{background:var(--mint);border-color:var(--mint);color:#07262a;font-weight:650}button.primary:hover:not(:disabled){background:#a6f7e7}button.sub{background:transparent;border-color:transparent;color:var(--mute);padding:6px 9px}button.danger{color:var(--bad);background:#392736;border-color:#754152}button.quiet{background:transparent;border:0;padding:4px;color:var(--blue)}button[aria-pressed=true]{background:#1f414d;color:var(--mint);border-color:#38696e}button.small{padding:5px 10px;font-size:13px}svg{width:19px;height:19px;vertical-align:middle;flex:none}h1,h2,h3,p{margin:0}h1{font-size:25px;line-height:1.35;letter-spacing:-.5px}h2{font-size:16px}h3{font-size:14px}small,.dim{color:var(--mute);font-size:13px}strong{font-weight:600}.good{color:var(--mint)}.warn{color:var(--amber)}.bad{color:var(--bad)}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.between{justify-content:space-between}.grow{flex:1;min-width:0}.stack{display:grid;gap:10px}.stack>*{min-width:0}input[type=checkbox]{accent-color:var(--mint);width:18px;height:18px;cursor:pointer;margin:0}input[type=text]{padding:9px 10px;border-radius:7px;border:1px solid #587692;background:var(--bg);color:var(--ink);width:100%}
+.stage{max-width:1260px;margin:0 auto;padding:20px 24px}.demo{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:15px;color:var(--mute);font-size:13px}.demo strong{color:var(--ink)}.demo button{font-size:13px}.tag{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:500;border-radius:6px;padding:3px 7px;color:var(--mint);background:#193e44;white-space:nowrap}.tag.warn{background:#423428;color:var(--amber)}.tag.off{background:#24364b;color:var(--mute)}.dot{width:7px;height:7px;background:currentColor;border-radius:50%;display:inline-block;flex:none}.window{overflow:hidden;border:1px solid #304861;border-radius:16px;box-shadow:0 22px 55px #0003;display:grid;grid-template-columns:192px minmax(0,1fr);min-height:640px;background:var(--bg)}nav{background:#0f1e32;padding:23px 12px 16px;border-right:1px solid var(--line);display:flex;flex-direction:column;gap:6px}.brand{padding:0 8px;display:flex;align-items:center;gap:11px;margin-bottom:19px}.brand svg{width:33px;height:33px;color:var(--mint)}.brand strong{display:block;font-size:20px;line-height:1.25}.brand small{font-size:11px;letter-spacing:.4px}.navlist{display:grid;gap:6px}nav button{background:none;display:flex;gap:10px;align-items:center;text-align:left;padding:10px 11px;border-color:transparent;width:100%}nav button[aria-pressed=true]{background:#19394a;border-color:#255366}nav button small{display:block;font-size:12px;margin-top:3px}.device-nav{align-items:flex-start}.device-nav svg{margin-top:3px}.group{font-size:12px;color:var(--mute);padding:19px 9px 6px}.foot{border-top:1px solid var(--line);margin-top:auto;padding-top:12px}.foot small{display:block;margin:8px 11px 0}main{padding:24px;min-width:0}.heading{min-height:67px;margin-bottom:16px}.heading p{margin-top:5px}.columns{display:grid;grid-template-columns:minmax(0,1fr) 278px;gap:16px;align-items:start}.panel{background:var(--panel);border:1px solid var(--line);border-radius:13px;min-width:0}.panel-top{padding:14px 16px}.line{height:1px;background:var(--line);margin:14px 0}.filters{display:flex;gap:3px;flex-wrap:wrap;padding:0 13px 13px}.filters button{background:none;border-color:transparent;color:var(--mute);padding:5px 9px;font-size:13px}.filters button[aria-pressed=true]{background:#223e56;color:#fff;border-color:#395873}.device{border-top:1px solid var(--line)}.device.checked{background:#142b43}.device:last-child{border-radius:0 0 12px 12px}.device-head{display:flex;align-items:center;gap:12px;padding:16px}.device-head .row{gap:6px}.device-head .name{font-size:15px;color:#fff}.device-head small{display:block;margin-top:4px}.device-head .secondary{font-size:12px;color:var(--mute)}.device-head .metric{margin-top:4px;display:block;font-size:13px}.display-icon{display:grid;place-items:center;background:#1c3852;color:#b5d6ed;width:38px;height:44px;border-radius:9px;flex:none}.display-icon svg{width:22px;height:22px}.route{display:flex;gap:10px;align-items:center;padding:9px 12px 9px 18px;border-left:1px solid #41617f;margin:0 15px 0 53px;position:relative}.route:before{content:'';width:11px;height:1px;background:#41617f;position:absolute;left:0}.route small{font-size:12px}.routes{padding-bottom:12px}.route-name{min-width:36px}.details{margin:0 15px 14px;padding:12px 14px;border-radius:9px;background:#0c1d31}.details .row{font-size:13px;padding:3px 0}.error{margin:0 15px 14px;padding:11px 13px;background:#392f2a;border:1px solid #604832;color:var(--amber);border-radius:9px;font-size:13px}.notice{padding:12px 2px;font-size:13px;color:var(--mute)}.empty{padding:48px 18px;text-align:center;border-top:1px solid var(--line)}.empty p{margin:7px auto 16px}.plan{padding:17px;position:sticky;top:12px}.stat{display:flex;align-items:baseline;gap:6px;margin-top:12px}.stat strong{font-size:34px;font-weight:600;line-height:1.3}.meter{display:flex;gap:5px;margin:12px 0 15px}.meter i{display:block;height:5px;border-radius:4px;background:#2b415b;flex:1}.meter .on{background:var(--mint)}.meter .err{background:var(--amber)}.plan-item{padding:5px 0;font-size:13px}.actions{display:grid;gap:8px;margin-top:15px}.actions button{width:100%}.impact{background:#0b1d31;padding:11px;border-radius:8px;font-size:13px;line-height:1.8}.impact strong{display:block;margin-bottom:4px}.end{display:flex;justify-content:space-between;gap:16px;margin:18px 1px;color:var(--mute);font-size:12px;flex-wrap:wrap}.demo-note{margin:14px 0 0;font-size:13px;color:var(--mute)}#toast{min-height:25px;color:var(--mint);font-size:13px;margin-top:10px}.scope{color:var(--blue);font-size:12px;background:#19314b;border-radius:5px;padding:3px 6px}dialog{width:min(480px,93vw);max-height:92vh;background:#112239;border:1px solid #405b77;border-radius:15px;color:var(--ink);padding:22px;box-shadow:0 25px 65px #0006}dialog::backdrop{background:#040b16ba}dialog h2{font-size:19px}dialog p{margin:12px 0;line-height:1.7}dialog footer{display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-top:19px}dialog.wide{width:min(700px,95vw)}.map{background:#08172a;padding:16px 10px;border-radius:12px;margin:15px 0}.tiles{display:grid;gap:4px;grid-template-columns:1fr 1.78fr 1fr;grid-template-rows:repeat(18,1fr);aspect-ratio:1.9;max-width:520px;margin:auto}.tile{display:grid;place-content:center;line-height:1.4;min-height:0;padding:0 3px;background:#153946;border-color:#426677;position:relative;text-align:center}.tile b{font-size:21px;line-height:1.15}.tile small{font-size:12px}.tile.local{background:#253a55}.tile[aria-pressed=true]{outline:2px solid var(--mint);outline-offset:-2px}.legend{display:flex;gap:6px;flex-wrap:wrap}.legend button{font-size:13px;padding:6px 9px}button.back{display:none}.reminder{color:var(--mute);font-size:12px;margin:8px 0 0}.hidden{display:none!important}
+@media(max-width:1120px){.stage{padding:14px}main{padding:16px}.window{grid-template-columns:174px minmax(0,1fr)}.columns{grid-template-columns:minmax(0,1fr) 248px;gap:12px}.device-head{gap:9px;padding:14px 12px}.display-icon{display:none}.panel-top{padding:12px}.route{margin-left:22px;padding-right:0}.plan{padding:14px}}
+@media(max-width:980px){.columns{grid-template-columns:1fr}.plan{position:static}.plan-body{display:grid;grid-template-columns:1fr 1fr;gap:18px}.plan-body .line{display:none}.actions{margin-top:12px}.display-icon{display:grid}.window{min-height:560px}.heading{margin-bottom:12px}.route{margin-left:42px}}
+@media(max-width:800px){.window{display:block}nav{padding:12px 15px;display:block;border-right:0;border-bottom:1px solid var(--line)}.brand{display:none}.group,.foot{display:none}.navlist{display:flex;flex-wrap:wrap}.navlist button{width:auto;padding:6px 9px;font-size:13px}.navlist button small,.navlist button svg{display:none}.stage{padding:10px}.device-head{gap:10px}.demo{margin:5px 0 12px}.demo .row{gap:5px}h1{font-size:22px}.heading{gap:12px}.device-nav .grow{flex:none}}
+@media(max-width:560px){main{padding:12px}.plan-body{display:block}.panel-top{gap:6px}.device-head{display:grid;grid-template-columns:19px 1fr auto;align-items:center;gap:5px 10px}.device-head .display-icon{display:none}.device-head .right{grid-column:2}.device-head .right .metric{display:inline;margin-left:7px}.device-head .detail-btn{grid-column:3;grid-row:1/3}.route{margin-left:20px;gap:6px;flex-wrap:wrap}.route .dim{font-size:12px}.route .grow{min-width:85px}.route .tag{font-size:11px}.demo button{font-size:12px;padding:5px 7px}.tag{font-size:12px}.plan-body .line{display:block}.tile small{display:none}.tile b{font-size:16px}.heading p{font-size:12px}.panel-top .row{gap:3px}.heading .row{gap:4px}.device-head .name{font-size:14px}.device-head small{font-size:12px}.filters{padding:0 7px 10px;gap:0}.filters button{padding:4px 6px}.scope{padding:2px 4px}dialog{padding:15px}}
+.compact-plan{display:none}.toast:empty{display:none} .navlist button .grow{flex:1}#plan>div:first-child{flex-wrap:nowrap}
+@media(max-width:1079px){.columns{grid-template-columns:1fr}.window{min-height:0;overflow:visible}main{display:flex;flex-direction:column}.plan{position:sticky;top:auto;bottom:8px;box-shadow:0 -10px 30px #0711205c;z-index:1;max-height:min(72vh,480px);overflow:auto}.compact-plan{display:flex;gap:10px;align-items:center;flex-wrap:wrap;justify-content:space-between}.compact-plan strong{display:block}.compact-plan small{font-size:12px}.plan:not(.expanded) .full-plan{display:none}.plan.expanded .compact-plan{margin-bottom:12px}.plan.expanded .compact-plan .primary{display:none}.plan.expanded .full-plan{border-top:1px solid var(--line);padding-top:12px}.plan.expanded .plan-body{display:grid;grid-template-columns:1fr 1fr;gap:16px}.plan-body .line{display:none}.end{margin-bottom:0}.plan:empty{display:none}.navlist button .grow{flex:none}nav{border-radius:15px 0 0 15px}.device-head{padding:12px 15px}.route{padding-block:6px}.notice{padding-block:8px}.heading{min-height:auto;margin-bottom:14px}.demo{margin-bottom:10px}#toast{order:-1;min-height:0;margin:0 0 8px}#toast:empty{display:none}html{scroll-padding-bottom:115px}}
+@media(max-width:800px){nav{border-radius:15px 15px 0 0}.compact-plan{gap:6px}.plan{padding:12px}.group,.brand{display:none}.navlist button .grow{flex:none}.foot{display:block;margin:0;padding:0;border:0}.foot button{width:auto;font-size:13px;padding:5px 9px}.foot small{display:none}nav{display:flex;flex-direction:row;flex-wrap:wrap;gap:4px}}
+@media(max-width:620px){.plan.expanded .plan-body{display:block}.plan-body .line{display:block}.plan{padding:10px}.compact-plan .primary{padding:7px 10px}.compact-plan .grow{min-width:105px}.compact-plan small{display:block}.compact-plan .sub{padding:4px}.plan.expanded{max-height:76vh}.device-head{padding:12px}.demo-note{padding-bottom:5px}}
+</style>
+</head>
+<body>
+<svg aria-hidden="true" style="display:none"><defs>
+<symbol id="desktop" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="14" rx="2"/><path d="M12 18v3m-5 0h10"/></symbol>
+<symbol id="phone" viewBox="0 0 24 24"><rect x="5" y="2" width="14" height="20" rx="3"/><path d="M10 19h4"/></symbol>
+<symbol id="layout" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M11 4v16m0-9h11"/></symbol>
+<symbol id="logo" viewBox="0 0 32 32"><rect x="2" y="4" width="21" height="16" rx="3"/><rect x="12" y="12" width="18" height="15" rx="3" fill="#0f1e32"/><path d="M6 25h3m7-8h9"/></symbol>
+</defs></svg>
+<div class="stage">
+ <div class="demo"><span><strong>屏桥设计评审</strong>　交互演示 · 仅使用模拟数据</span><div id="scenarios" class="row" aria-label="切换演示场景"></div></div>
+ <div class="window"><nav id="nav" aria-label="接收端导航"></nav><main><div id="heading"></div><div class="columns"><section><div class="panel" id="list"></div><div id="note" class="notice"></div></section><aside id="plan" class="panel plan"></aside></div><div id="toast" role="status"></div><div class="end"><span>本机 · Windows　/　扩展桌面</span><span>演示模式 · 不会更改实际连接</span></div></main></div>
+ <p class="demo-note">试一试　选择「一路失败」只重试下区，或选择「调整方案」先仅保存，再应用。点左侧设备可查看单台操作。切换场景会重置模拟数据。</p>
+ <p class="demo-note"><a style="color:var(--mint)" href="ScreenBridge-Shared-Regions.html">新场景 · 两台电脑共用一块屏幕、远程旋转与配置同步 →</a></p>
+</div>
+<dialog id="modal" aria-labelledby="modal-title"></dialog>
+<script>
+const byId=id=>document.getElementById(id);
+const symbol=name=>`<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><use href="#${name}"/></svg>`;
+const devices=[
+ {name:'小米 6',ip:'192.0.2.38',platform:'Android',size:'1080 × 1920',port:'内置屏',icon:'phone',routes:[0,1]},
+ {name:'桌面副屏',ip:'192.0.2.39',platform:'Debian',size:'1920 × 1080',port:'DP1',icon:'desktop',routes:[2]},
+ {name:'红米',ip:'192.0.2.40',platform:'Android',size:'1080 × 2160',port:'内置屏',icon:'phone',routes:[3]}];
+const names=['小米 6 · 上区','小米 6 · 下区','桌面副屏 · DP1','红米 · 整屏'];
+const modes=['1080 × 960','1080 × 960','1920 × 1080','1080 × 2160'];
+const sceneNames=['全部正常','一路失败','调整方案','首次使用'];
+const ui={};let pending;
+const modal=byId('modal');
+function reset(scene){
+ clearTimeout(pending);modal.close();Object.assign(ui,{scene,scope:-1,filter:0,expanded:-1,planOpen:false,count:scene===3?0:3,waiting:false,live:[true,scene!==1,true,true],failed:scene===1?1:-1,selected:[true,true,scene!==2],saved:[true,true,true]});
+ if(!ui.count){ui.live.fill(false);ui.selected.fill(false);ui.saved.fill(false)}render();
+}
+const activeDevices=()=>devices.slice(0,ui.count);
+const selectedRoutes=selection=>activeDevices().flatMap((device,index)=>selection[index]?device.routes:[]);
+const playing=()=>names.map((_,index)=>index).filter(index=>ui.live[index]);
+const hasFailure=device=>device.routes.includes(ui.failed);
+const liveCount=device=>device.routes.filter(index=>ui.live[index]).length;
+const scoped=()=>activeDevices().filter(device=>ui.scope<0||device===devices[ui.scope]);
+const displayed=()=>scoped().filter(device=>[true,liveCount(device)>0,hasFailure(device)][ui.filter]);
+const badge=(text,style='')=>`<span class="tag ${style}"><i class="dot"></i>${text}</span>`;
+const status=device=>hasFailure(device)?badge(`${liveCount(device)}/${device.routes.length} 路 · 异常`,'warn'):liveCount(device)?badge(device.routes.length===2?'已连接 2/2 区':'已连接'):badge('待连接','off');
+const isDirty=()=>ui.selected.some((item,index)=>item!==ui.saved[index]);
+const button=(action,label,style='',extra='')=>`<button class="${style}" data-act="${action}" ${extra}>${label}</button>`;
+const pressed=value=>`aria-pressed="${value}"`;
+const disabled=value=>value?'disabled':'';
+function changes(){const wanted=selectedRoutes(ui.selected),running=playing();return{wanted,add:wanted.filter(id=>!ui.live[id]),drop:running.filter(id=>!wanted.includes(id)),keep:running.filter(id=>wanted.includes(id))}}
+function render(message=''){
+ const focused=document.activeElement?.dataset?.act;
+ const all=activeDevices(), visible=displayed(), device=devices[ui.scope], running=playing();
+ const {wanted,add,drop,keep}=changes();const dirty=isDirty();
+ byId('scenarios').innerHTML=sceneNames.map((name,index)=>button('scene:'+index,name,'small',pressed(ui.scene===index))).join('');
+ byId('nav').innerHTML=`<div class="brand">${symbol('logo')}<div><strong>屏桥</strong><small>ScreenBridge</small></div></div><div class="navlist">${button('scope:-1',symbol('desktop')+'全部显示器','',pressed(!device))}${button('layout',symbol('layout')+'显示布局')}<div class="group">已添加接收端　${all.length}</div>${all.map((item,index)=>button('scope:'+index,`${symbol(item.icon)}<div class="grow"><strong>${item.name}</strong><small>${item.ip}</small><small class="${hasFailure(item)?'warn':liveCount(item)?'good':''}">${hasFailure(item)?'1 路需处理':liveCount(item)?`已连接 ${liveCount(item)} 路`:'在线 · 未连接'}</small></div>`,'device-nav',pressed(index===ui.scope))).join('')}</div><div class="foot">${button('settings','设置与偏好')}<small>本机 · 控制端</small></div>`;
+ byId('heading').innerHTML=`<div class="row between heading"><div><h1>${device?device.name:'全部显示器'}</h1><p class="dim">${device?`${device.platform} · ${device.ip} · 已连接 ${liveCount(device)}/${device.routes.length} 路`:`${all.length} 台在线　·　${all.length} 块远端实体屏　·　${running.length} 路已连接`}</p></div><div class="row">${device?button('scope:-1','查看全部','sub')+button('details:'+ui.scope,'设备详情')+button('device:'+ui.scope,liveCount(device)?`断开此设备 · ${liveCount(device)} 路`:'连接此设备','',disabled(ui.waiting)):all.length?button('refresh','刷新','sub')+button('add','＋ 添加接收端'):''}</div></div>`;
+ const filtered=scoped();const hidden=selectedRoutes(ui.selected).filter(id=>!visible.some(item=>item.routes.includes(id))).length;
+ byId('list').innerHTML=all.length?`<div class="row between panel-top"><h2>${device?'此设备的显示器':'远端显示器'}</h2><div class="row">${button('select','全选本页','quiet small',disabled(!visible.length||ui.waiting||visible.every(item=>ui.selected[devices.indexOf(item)])))}${button('clear','取消本页勾选','quiet small',disabled(!visible.length||ui.waiting||visible.every(item=>!ui.selected[devices.indexOf(item)])))}</div></div><div class="filters">${['全部','已连接','需处理'].map((label,index)=>button('filter:'+index,`${label} ${[filtered.length,filtered.filter(item=>liveCount(item)).length,filtered.filter(hasFailure).length][index]}`,'',pressed(ui.filter===index))).join('')}</div>${visible.map(renderDevice).join('')||`<div class="empty"><h2>${ui.filter===2?'当前没有需要处理的显示器':'没有已连接的显示器'}</h2><p class="dim">筛选不会改变当前连接和默认方案。</p>${button('filter:0','查看所有状态')}</div>`}`:`<div class="empty"><h2>把另一块屏幕接到这台电脑</h2><p class="dim">打开接收端，让两台设备接入同一局域网。</p>${button('add','＋ 添加接收端','primary')}</div>`;
+ byId('note').innerHTML=all.length?`${hidden?`<div class="row between"><span>另有 ${hidden} 路已选，未在本页显示</span>${button('scope:-1','查看全部','quiet')}</div>`:''}勾选只修改方案，应用后才会改变当前连接。`:'';
+ let main='layout',label='排列屏幕';
+ if(dirty){main='apply';label=ui.failed>=0?'查看更改':'保存并应用更改'}
+ else if(ui.failed>=0){main='retry';label='重试失败的 1 路'}
+ else if(add.length||drop.length){main='apply';label=!running.length?`连接 ${wanted.length} 路`:'应用已保存方案'}
+ else if(!wanted.length){main='choose';label='选择显示器'}
+ if(ui.waiting)label='正在等待首帧…';
+ const pendingChange=dirty||drop.length||add.some(index=>index!==ui.failed);
+ const summary=pendingChange?`<div class="impact"><strong>${dirty?'待应用更改':'默认方案与运行状态不同'}</strong><span class="good">新增 ${add.length} 路</span>　保留 ${keep.length} 路　<span class="${drop.length?'warn':''}">断开 ${drop.length} 路</span>${drop.length?`<div class="warn">将断开 ${drop.map(id=>names[id]).join('、')}</div>`:''}</div>`:`<div class="impact">${ui.failed>=0?'重试只影响小米 6 下区，其他画面保持连接。':'当前连接与默认方案一致。'}</div>`;
+ byId('plan').innerHTML=all.length?`<div class="row between"><h2>连接方案</h2><span class="scope">全部设备</span></div><div class="plan-body"><div><div class="stat"><strong class="${ui.failed>=0?'warn':'good'}">${running.length}</strong> 路已连接 ${ui.failed>=0?'<span class="warn">· 1 路需处理</span>':''}</div><div class="meter">${names.map((_,id)=>`<i class="${ui.live[id]?'on':ui.failed===id?'err':''}"></i>`).join('')}</div>${all.map((item,index)=>`<div class="row between plan-item"><span>${item.name}</span><span class="${hasFailure(item)?'warn':'dim'}">${ui.selected[index]?`已选 ${item.routes.length} 路`:'未选'} · 已连 ${liveCount(item)} 路</span></div>`).join('')}<div class="line"></div><div class="row between"><strong>已选 ${wanted.length} 路</strong><small class="${dirty?'warn':''}">${dirty?'未保存':`默认 ${selectedRoutes(ui.saved).length} 路 · 已保存`}</small></div></div><div><div style="height:12px"></div>${summary}<div class="actions">${button(main,label,'primary',disabled(ui.waiting))}${dirty?button('save','仅保存默认方案','',disabled(ui.waiting))+button('discard','撤销本次勾选','sub',disabled(ui.waiting)):''}${running.length?button('stop',`断开本机全部 ${running.length} 路`,'sub',disabled(ui.waiting)):''}</div></div></div>`:`<h2>连接方案</h2><p class="dim" style="margin-top:10px">添加后勾选要使用的屏幕。保存为默认方案后，下次可以直接连接。</p>`;
+ const planPanel=byId('plan');planPanel.classList.toggle('expanded',ui.planOpen);
+ if(all.length){
+  const full=document.createElement('div');full.className='full-plan';full.id='full-plan';full.append(...planPanel.childNodes);planPanel.append(full);
+  const compact=document.createElement('div');compact.className='compact-plan';
+  compact.innerHTML=`<div class="grow"><strong>全部设备 · 已连 ${running.length} 路</strong><small>${pendingChange?`新增 ${add.length} 路 · 断开 ${drop.length} 路`:ui.failed>=0?'1 路需处理':`已选 ${wanted.length} 路 · 已保存`}</small></div>${button('toggle-plan',ui.planOpen?'收起方案':'展开方案','sub small',`aria-controls="full-plan" aria-expanded="${ui.planOpen}"`)}${button(main,label,'primary',disabled(ui.waiting))}`;
+  planPanel.prepend(compact);
+ }
+ byId('toast').textContent=message;
+ if(focused)Array.from(document.querySelectorAll(`[data-act="${focused}"]`)).find(element=>element.getClientRects().length&&!element.disabled)?.focus({preventScroll:true});
+}
+function renderDevice(item){
+ const index=devices.indexOf(item),opened=ui.expanded===index,split=item.routes.length===2;
+ const info=item.routes.map(id=>`<div class="row between"><strong>${names[id]}</strong><span class="dim">${ui.live[id]?`虚拟屏与串流均为 ${modes[id]} · 60 Hz`:'尚未确认画面'}</span></div>`).join('');
+ return `<article class="device ${ui.selected[index]?'checked':''}"><div class="device-head"><input type="checkbox" data-act="pick:${index}" aria-label="勾选${item.name}${split?'两个分区':''}" ${ui.selected[index]?'checked':''} ${disabled(ui.waiting)}><div class="display-icon">${symbol(item.icon)}</div><div class="grow"><div class="row"><strong class="name">${item.name}</strong><span class="secondary">${split?'上下双区':item.port}</span></div><small>${item.platform} · ${item.ip}</small></div><div class="right">${status(item)}<span class="dim metric">${item.size} · 60 Hz</span></div>${button('expand:'+index,opened?'收起':'详情','small detail-btn',`aria-label="${opened?'收起':'查看'}${item.name}详情" aria-expanded="${opened}"`)}</div>${split?`<div class="routes">${item.routes.map(id=>`<div class="route"><strong class="route-name">${id?'下区':'上区'}</strong><span class="dim grow">${modes[id]}</span>${ui.live[id]?badge('已连接'):ui.failed===id?badge(ui.waiting?'正在重试':'连接失败','warn'):badge('未连接','off')}</div>`).join('')}</div>`:''}${hasFailure(item)?`<div class="error row between"><span>下区未收到首帧，上区正常。</span>${button('retry','仅重试下区','small',disabled(ui.waiting))}</div>`:''}${opened?`<div class="details"><div class="row between"><strong>原生与实际输出</strong><span>${item.size} · 60 Hz</span></div>${info}<div class="row between">${button('scope:'+index,'查看设备','quiet')}${button('device:'+index,liveCount(item)?'断开此设备':'连接此设备','small',disabled(ui.waiting))}</div></div>`:''}</article>`;
+}
+function show(title,body,footer='',wide=false){
+ modal.className=wide?'wide':'';modal.innerHTML=`<div class="row between"><h2 id="modal-title">${title}</h2>${button('close','关闭','sub small')}</div>${body}${footer?`<footer>${button('close','取消','sub')}${footer}</footer>`:''}`;if(!modal.open)modal.showModal();
+}
+function layout(selected=0){
+ const tiles=[['本机主屏','2 / 2 / 11 / 3','1920 × 1080'],['上区','3 / 1 / 11 / 2',modes[0]],['下区','11 / 1 / 19 / 2',modes[1]],['副屏','11 / 2 / 19 / 3',modes[2]],['红米','2 / 3 / 19 / 4',modes[3]]];
+ const options=tiles.map((item,index)=>({item,index})).filter(({index})=>index===0||ui.live[index-1]);
+ show('显示布局',`<p class="dim">布局示意 · 点击编号，查看对应设备与区域。</p><div class="map"><div class="tiles">${options.map(({item,index})=>button('tile:'+index,`<b>${index+1}</b><small>${item[0]}</small>`,`tile ${index===0?'local':''}`,`style="grid-area:${item[1]}" ${pressed(index===selected)}`)).join('')}</div></div><div class="legend">${options.map(({item,index})=>button('tile:'+index,`${index+1} · ${index===0?item[0]:names[index-1]}`,'',pressed(index===selected))).join('')}</div><p>${selected+1} · ${selected===0?tiles[0][0]:names[selected-1]}　${tiles[selected][2]} · 60 Hz</p><small>此处演示编号与图例联动，未接入 Windows 排列。</small>`,'',true);
+}
+function changeLive(added,removed,message){
+ modal.close();ui.waiting=true;render('正在准备所选输出，其他屏幕继续工作。');pending=setTimeout(()=>{removed.forEach(id=>ui.live[id]=false);added.forEach(id=>ui.live[id]=true);if(added.includes(ui.failed)||removed.includes(ui.failed))ui.failed=-1;ui.waiting=false;render(message)},650);
+}
+function apply(){const {add,drop}=changes();ui.saved=[...ui.selected];if(!ui.saved[0])ui.failed=-1;changeLive(add,drop,'已应用方案，保留了未变化的连接。')}
+function addScreen(){show('添加接收端',`<p class="dim">在真实产品中输入接收端等待页的地址。此处只接受演示地址，不访问网络。</p><label>接收端 IP<input id="ip" type="text" autocomplete="off" placeholder="192.0.2.38"></label><p id="ip-error" role="alert" class="warn"></p>`,button('scan','模拟扫描')+button('next','下一步','primary'));byId('ip').focus()}
+function pair(index){if(index<ui.count){modal.close();ui.scope=index;ui.filter=0;render('已添加该设备，已直接打开。');return}show('配对 '+devices[index].name,`<p>模拟接收端已响应，地址 ${devices[index].ip}。</p><div class="row" aria-label="演示码">${['0','2','4','6','8','0'].map(digit=>`<strong style="font-size:21px;border-radius:8px;padding:8px 12px;background:#1e3651">${digit}</strong>`).join('')}</div><p class="dim">仅展示六位码的确认步骤，不读取真实配对码。</p>`,button('paired:'+index,'模拟完成配对','primary'))}
+document.addEventListener('click',event=>{
+ const control=event.target.closest('[data-act]');if(!control||control.disabled)return;
+ const [action,raw]=control.dataset.act.split(':'),index=Number(raw);const {add,drop,keep}=changes();
+ switch(action){
+ case 'scene':reset(index);break;
+ case 'toggle-plan':ui.planOpen=!ui.planOpen;render();byId('plan').scrollTop=0;break;
+ case 'scope':ui.scope=index;ui.filter=0;ui.expanded=-1;render();break;
+ case 'filter':ui.filter=index;render();break;
+ case 'pick':ui.selected[index]=control.checked;render();break;
+ case 'select':case 'clear':displayed().forEach(device=>ui.selected[devices.indexOf(device)]=action==='select');render('只更改了本页可见的选择。');break;
+ case 'expand':ui.expanded=ui.expanded===index?-1:index;render();break;
+ case 'details':ui.filter=0;ui.expanded=index;render();break;
+ case 'save':ui.saved=[...ui.selected];render('默认方案已保存，当前连接保持不变。');break;
+ case 'discard':ui.selected=[...ui.saved];render('已撤销本次勾选。');break;
+ case 'apply':if(drop.length||ui.failed>=0)show('确认连接变化',`<p>保留 ${keep.length} 路，新增 ${add.length} 路，断开 ${drop.length} 路。</p>${drop.length?`<p class="warn">将断开 ${drop.map(id=>names[id]).join('、')}</p>`:''}${add.length?`<p>将连接 ${add.map(id=>names[id]).join('、')}</p>`:''}<small>${isDirty()?'同时保存为默认方案。':'已保存的方案不变。'}</small>`,button('confirm-apply',isDirty()?'保存并应用':'确认应用','primary'));else apply();break;
+ case 'confirm-apply':apply();break;
+ case 'retry':if(ui.failed>=0)changeLive([ui.failed],[],'下区首帧已确认，其他连接和勾选未更改。');break;
+ case 'device':{const item=devices[index];const running=item.routes.filter(id=>ui.live[id]);if(!running.length)changeLive(item.routes,[],`已连接${item.name}，默认方案保持不变。`);else show('断开'+item.name+'？',`<p>本次断开 ${running.map(id=>names[id]).join('、')}。</p><small>其他设备继续工作，默认方案和配对记录会保留。</small>`,button('stop-device:'+index,`断开此设备 · ${running.length} 路`,'danger'));break}
+ case 'stop-device':changeLive([],devices[index].routes,`已断开${devices[index].name}，其他设备不受影响。`);break;
+ case 'stop':show('断开本机全部连接？',`<p>${playing().map(id=>names[id]).join('、')}</p><small>将结束本机正在使用的 ${playing().length} 路扩展。保留配对及已保存方案。</small>`,button('confirm-stop','确认全部断开','danger'));break;
+ case 'confirm-stop':ui.failed=-1;changeLive([],playing(),'已断开，原默认方案已保留。');break;
+ case 'layout':layout();break;
+ case 'tile':layout(index);modal.querySelector(`.tile[data-act="tile:${index}"]`)?.focus();break;
+ case 'settings':show('设置与偏好',`<p>常规</p><small>界面语言、登录时启动、快捷方式、关闭到托盘</small><p>本机串流</p><small>均衡 · 更改后对本机下次连接生效</small><p>设备与诊断</p><small>${ui.scope<0?'先选择要操作的接收端':devices[ui.scope].name+' · '+devices[ui.scope].ip}　/　电源、触控、显示方式</small><p>软件更新</p><small>分别显示控制端和各接收端的更新。本页仅演示信息分组。</small>`);break;
+ case 'refresh':render('已更新演示状态，连接与勾选不变。');break;
+ case 'choose':ui.filter=0;ui.scope=-1;render('勾选要使用的实体屏或分区。');document.querySelector('input[type=checkbox]')?.focus();break;
+ case 'add':addScreen();break;
+ case 'scan':show('演示扫描结果',`<p class="dim">仅展示模拟设备。</p><div class="stack">${devices.slice(0,Math.min(ui.count+1,devices.length)).map((device,id)=>button('pair:'+id,`${device.name} · ${device.ip}　${id<ui.count?'已添加 · 查看':'配对'}`)).join('')}</div>`,button('add','手动输入'));break;
+ case 'next':{const address=byId('ip').value.trim(),target=devices.findIndex(item=>item.ip===address);if(target<0||target>ui.count){byId('ip-error').textContent='请输入演示地址 192.0.2.38，或选择模拟扫描。';byId('ip').focus()}else pair(target);break}
+ case 'pair':pair(index);break;
+ case 'paired':ui.count=index+1;ui.scope=index;ui.filter=0;modal.close();render('已添加，勾选后即可连接。');break;
+ case 'close':modal.close();break;
+ }
+});
+modal.addEventListener('keydown',event=>{if(event.key==='Enter'&&event.target.id==='ip'){event.preventDefault();modal.querySelector('[data-act=next]').click()}});
+reset(0);
+</script>
+</body>
+</html>

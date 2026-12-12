@@ -1,12 +1,12 @@
 # 屏桥 Windows 接收端预览
 
-这是独立的 Windows 10/11 x64 接收应用。预览支持等待页、Windows 显示器枚举、屏桥六位码配对和整机独占租约。含已校验 Moonlight Qt 6.2.0 的构建可以联调单屏 H.264 硬解播放。
+这是独立的 Windows 10/11 x64 接收应用。预览版支持六位码配对、多显示器和全屏分区播放。多台已配对的电脑可分别连接空闲显示器或共享分区。
 
 ```powershell
 .\scripts\Build-ScreenBridge.ps1 -Target WindowsReceiver
 ```
 
-在 GitHub Release 或构建目录 `work/builds/<时间>/windows-receiver/` 找到 `ScreenBridge-Receiver-<版本>-Windows-x64-Preview.exe`。直接运行会全屏显示与 Wyse 一致的等待页，并在 TCP `47995` 等待局域网发送端。另一台 Windows 电脑打开屏桥发送端，填写等待页的 IPv4 和右侧六位码。内置播放器校验通过时，一块活动主显示器可联调单屏扩展。接收机无需安装虚拟显示驱动。
+在 GitHub Release 或构建目录 `work/builds/<时间>/windows-receiver/` 找到 `ScreenBridge-Receiver-<版本>-Windows-x64-Preview.exe`。直接运行会全屏显示与 Wyse 一致的等待页，并在 TCP `47995` 等待局域网发送端。另一台 Windows 电脑打开屏桥发送端，填写等待页的 IPv4 和右侧六位码。在控制端勾选要使用的显示器或空闲分区，点击连接。接收机无需安装虚拟显示驱动。
 
 ```powershell
 .\ScreenBridge-Receiver-<版本>-Windows-x64-Preview.exe

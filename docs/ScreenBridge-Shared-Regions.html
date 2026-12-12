@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>屏桥 · 分区共享与配置同步</title>
+<style>
+*{box-sizing:border-box} :root{color-scheme:dark;--bg:#091425;--panel:#112239;--soft:#162e49;--line:#2a445f;--ink:#edf5ff;--muted:#adc2da;--a:#76ead4;--b:#a5c4ff;--warn:#ffce89}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 'Segoe UI','Microsoft YaHei UI',sans-serif;font-variant-numeric:tabular-nums}main{max-width:1270px;margin:auto;padding:24px}h1,h2,h3,p{margin:0}h1{font-size:24px;letter-spacing:.3px}h2{font-size:17px}h3{font-size:14px}small,.muted{font-size:13px;color:var(--muted)}.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}.apart{justify-content:space-between}.compact{gap:5px}a{color:var(--a);text-decoration:none}a:hover{text-decoration:underline}.eyebrow{font-size:12px;color:var(--a);letter-spacing:1.2px;margin-bottom:6px}.tag{display:inline-flex;align-items:center;border:1px solid var(--line);border-radius:6px;font-size:12px;padding:3px 7px;color:var(--muted);white-space:nowrap}.ok{color:var(--a)}.warn{color:var(--warn)}button,select,input{font:inherit;color:inherit;line-height:1.4;background:#1c3450;border:1px solid #37516e;border-radius:8px;padding:8px 11px;max-width:100%}button,select{cursor:pointer}button:hover:not(:disabled){background:#294866;border-color:#7098be}button:focus-visible,select:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid var(--b);outline-offset:3px}button:disabled{opacity:.5;cursor:default}button.primary{background:var(--accent,var(--a));color:#0b2433;border:0;font-weight:650}button.primary:hover:not(:disabled){background:#cbf6fa}button.ghost{background:transparent;color:var(--muted);font-size:13px;padding:6px 10px}button.mini{padding:5px 10px;font-size:13px}button:disabled.primary{background:#2d4860;color:#dfeaff}.callout{padding:11px 15px;border-radius:10px;margin:16px 0;background:#11263b;color:#cfdef1;border-left:3px solid #4c9aaf}.callout strong{color:var(--a)}.board{display:grid;grid-template-columns:minmax(0,1fr) minmax(255px,.85fr) minmax(0,1fr);gap:16px;align-items:start}.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;min-width:0;padding:18px}.id{font-weight:700;width:31px;height:31px;background:var(--accent);color:#0b2433;border-radius:9px;display:grid;place-items:center;font-size:16px}.host h2{font-size:16px}.host[data-host=A]{--accent:var(--a)}.host[data-host=B]{--accent:var(--b)}.host strong{color:var(--accent)}.host-summary{margin:15px 0 13px}.host-summary .name{font-size:18px;font-weight:600;overflow-wrap:anywhere}.host-summary p{margin-top:3px}.rules{margin-top:16px;display:grid;gap:9px}.slot{background:#0c1d30;border:1px solid var(--line);border-radius:9px;padding:12px;display:flex;align-items:center;gap:10px;min-height:76px}.slot.mine{border-color:color-mix(in srgb,var(--accent) 48%,#142941);background:color-mix(in srgb,var(--accent) 6%,#0c1d30)}.slot div{flex:1}.slot button{flex-shrink:0}.slot small{display:block;margin-top:2px}.group-title{display:flex;align-items:center;justify-content:space-between;margin-bottom:8px}.group-title small{font-size:12px}.line{height:1px;background:var(--line);margin:15px 0}.config{display:grid;gap:11px}.config label{display:grid;gap:5px;font-size:13px;color:var(--muted)}.config select,.config input{width:100%;min-width:0;background:#0b1c30;color:var(--ink);font-size:14px}.config .fields{display:grid;grid-template-columns:1fr 106px;gap:8px}.hint{margin-top:5px;font-size:12px;color:var(--muted)}.config .conflict{padding:10px;background:#3b3025;border-radius:8px;color:var(--warn);font-size:13px}.conflict .row{margin-top:7px}.center{text-align:center;background:#0e1d31}.center h2{overflow-wrap:anywhere}.center .eyebrow{color:var(--muted);margin-bottom:3px}.screen-holder{height:310px;display:grid;place-items:center;margin:15px auto;border:1px solid #223a56;background:#081526;border-radius:12px;padding:12px}.screen{display:grid;gap:3px;border:3px solid #536b88;border-radius:11px;padding:4px;background:#0c1a2a;width:min(100%,150px);aspect-ratio:9/16;grid-template-rows:1fr 1fr}.screen.horizontal{width:100%;max-width:310px;aspect-ratio:16/9;grid-template-rows:1fr;grid-template-columns:1fr 1fr}.region{border-radius:5px;display:flex;flex-flow:column;align-items:center;justify-content:center;gap:2px;background:#1a2b40;color:var(--muted);min-width:0;font-size:12px;line-height:1.45}.region strong{font-size:16px}.region.A{color:var(--a);background:#143c42}.region.B{color:var(--b);background:#1c365e}.region span{font-size:11px;white-space:nowrap}.region.sleep{background:#050911;color:#a0adbd}.center .caption{font-size:12px;color:var(--muted);margin:9px 0}.rotation{display:grid;gap:9px}.rotation select{width:100%}.rotation p{font-size:13px}.timeline{margin-top:14px;min-height:49px;padding:12px 14px;background:#10283b;border:1px solid #29465f;border-radius:10px;overflow-wrap:anywhere}.observer{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-top:16px;padding:14px 18px}.observer .id{--accent:#d1c3ff}.observer .readout{flex:1;min-width:175px;overflow-wrap:anywhere}.observer .muted{display:block}.notes{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:18px;margin-top:20px}.notes li::marker{color:var(--a)}.notes div{padding:10px 4px}.notes p{color:var(--muted);font-size:13px;margin-top:5px}.top{margin-bottom:12px}#sender{padding:5px 9px;font-size:13px}.nowrap{white-space:nowrap}footer{margin-top:18px;border-top:1px solid var(--line);padding:14px 0;font-size:12px;color:var(--muted)}
+@media(max-width:1050px){main{padding:16px}.board{gap:10px;grid-template-columns:minmax(0,1fr) minmax(234px,.88fr) minmax(0,1fr)}.card{padding:13px}.config .fields{grid-template-columns:1fr}.slot{padding:10px;gap:5px}.slot button{padding:5px 7px}.horizontal .region strong{font-size:14px}.horizontal .region span{font-size:10px}.screen-holder{padding:7px}.slot .row{gap:3px}}
+@media(max-width:860px){.board{grid-template-columns:1fr 1fr}.center{grid-column:1/-1;grid-row:1;display:grid;grid-template-columns:1fr 1fr;align-items:center;column-gap:18px}.screen-holder{height:212px;width:100%;margin:8px auto;grid-column:1;grid-row:2/5}.screen:not(.horizontal){width:105px}.rotation{grid-column:2;grid-row:1/5}.center .caption{display:none}.center .screen-head{grid-column:1}.region strong{font-size:14px}.notes{grid-template-columns:1fr;gap:0}.notes div{padding:6px 3px}.observer{gap:9px}.host .group-title{flex-wrap:wrap;gap:4px}}
+@media(max-width:575px){main{padding:12px}h1{font-size:20px}.board,.center{display:flex;flex-direction:column;align-items:stretch}.center{order:-1}.observer .readout{flex-basis:100%}.config .fields{grid-template-columns:1fr 105px}.callout{margin:12px 0}.top{gap:10px}.card{padding:14px}.screen.horizontal{max-width:295px}.timeline{font-size:13px}}
+</style>
+</head>
+<body>
+<main>
+ <header class="row apart top"><div><div class="eyebrow">屏桥　/　交互提案</div><h1>一块屏幕，两台电脑独立扩展</h1></div><div class="row"><a href="ScreenBridge-Desktop-Proposal.html">返回首页原型</a><button class="ghost" id="reset">重置演示</button></div></header>
+ <div class="callout"><strong>试一试</strong>　修改任一电脑的接收端名称或熄屏时间。让电脑 C 离线再上线；释放电脑 B 的下区后，用电脑 A 试转整屏。</div>
+ <div class="board">
+  <section class="card host" id="A" data-host="A" aria-label="电脑 A"></section>
+  <section class="card center" aria-label="接收端预览"><div class="screen-head"><div class="eyebrow">接收端 · 已开放分区共享</div><h2 id="device-name"></h2><p class="muted" id="dimensions"></p></div>
+   <div class="screen-holder"><div id="screen" class="screen"></div></div>
+   <div class="caption">颜色代表使用者，实际待机区遮黑</div>
+   <div class="rotation"><div class="row apart"><h3>整屏方向</h3><select id="sender" aria-label="发起旋转的控制端"><option value="A">电脑 A 发起</option><option value="B">电脑 B 发起</option></select></div>
+   <select id="angle" aria-label="预览方向"><option value="0">纵向 · 0°</option><option value="90">横向 · 顺时针 90°</option><option value="180">纵向翻转 · 180°</option><option value="270">横向翻转 · 270°</option></select>
+   <p class="muted" id="geometry"></p><p id="why"></p><div id="rotate-actions" class="row" style="justify-content:center"></div></div>
+  </section>
+  <section class="card host" id="B" data-host="B" aria-label="电脑 B"></section>
+ </div>
+ <div class="card observer"><div class="id">C</div><div><h3>电脑 C · 仅观察</h3><small id="network"></small></div><div class="readout" id="readout"></div><button id="toggle-network" class="ghost"></button></div>
+ <div id="message" class="timeline" role="status" aria-live="polite"></div>
+ <div class="notes"><div><h3>01　使用权按区划分</h3><p>连接、待机和释放只作用于本机的目标区域。别人正在使用的区域不能抢占，物理背光由接收端统一管理。</p></div><div><h3>02　配置在接收端保存</h3><p>改名称和闲置熄屏不会重启视频。两台电脑先分别修改名称，再依次保存，可看到旧草稿的冲突处理。</p></div><div><h3>03　旋转影响整块屏幕</h3><p>切换方向可先看尺寸。其他电脑占用时只允许预览。试转后 15 秒内未保留会恢复原方向。</p></div></div>
+ <footer>交互模拟 · 同页模拟两台 Windows 控制端和一台托盘观察端，所有操作仅更改本页内存。示例使用自然方向为纵向的 1080 × 1920 屏幕。刷新页面会重置演示。</footer>
+</main>
+<script>
+const el=id=>document.getElementById(id);
+const state={};let clock;
+const escapeText=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;');
+const orientation=angle=>({0:'纵向',90:'横向',180:'纵向翻转',270:'横向翻转'})[angle];
+const landscape=angle=>angle===90||angle===270;
+const labels=angle=>landscape(angle)?['左区','右区']:['上区','下区'];
+const order=angle=>angle===90||angle===180?[1,0]:[0,1];
+const regionMode=angle=>landscape(angle)?'960 × 1080':'1080 × 960';
+const panelMode=angle=>landscape(angle)?'1920 × 1080':'1080 × 1920';
+const config=()=>({name:state.name,idle:state.idle,angle:state.angle,version:state.version});
+function reset(){
+ clearInterval(clock);Object.assign(state,{name:'会议室副屏',idle:2,angle:0,version:17,owners:['A','B'],sleep:[false,false],drafts:{},online:true,trial:null});
+ el('sender').value='A';el('angle').value='90';update('已连接 2 路。电脑 A 使用上区，电脑 B 使用下区。两台电脑各有 1 块扩展屏。');
+}
+function hostView(host,angle){
+ const draft=state.drafts[host],conflict=draft&&draft.version!==state.version,base=draft||config();
+ const mine=state.owners.filter(owner=>owner===host).length;
+ const records=order(angle).map((slot,index)=>{
+   const owner=state.owners[slot],own=owner===host,blocked=owner&&!own;
+   const description=own?(state.sleep[slot]?'本机待机保留':'本机已连接'):blocked?'其他电脑使用中':'空闲 · 可连接';
+   const action=(cmd,text,primary=false)=>`<button class="mini ${primary?'primary':'ghost'}" data-action="${cmd}" data-slot="${slot}" aria-label="电脑 ${host} ${text}${labels(angle)[index]}" ${state.trial?'disabled':''}>${text}</button>`;
+   return `<div class="slot ${own?'mine':''}"><div><h3>${labels(angle)[index]}　<small>${regionMode(angle)}</small></h3><small class="${own?'ok':''}">${description}</small></div>${own?`<div class="row compact" style="flex:none">${action('sleep',state.sleep[slot]?'唤醒':'待机')}${action('release','释放')}</div>`:blocked?'<span class="tag">占用</span>':action('claim','连接',true)}</div>`;
+ }).join('');
+ const conflictBox=conflict?`<div class="conflict">设置已更新至 v${state.version}。你的草稿来自 v${draft.version}，尚未覆盖新值。<div class="row"><button class="mini" data-action="latest">使用最新设置</button><button class="mini" data-action="rebase">基于新版编辑</button></div></div>`:'';
+ el(host).innerHTML=`<div class="row apart"><div class="row"><div class="id">${host}</div><h2>电脑 ${host}</h2></div><span class="tag">已同步 v${state.version}</span></div>
+ <div class="host-summary"><div class="name">${escapeText(state.name)}</div><p class="muted">${orientation(state.angle)} · ${state.idle} 分钟闲置熄屏</p></div>
+ <div class="group-title"><h3>本机的扩展屏</h3><strong>持有 ${mine} 路</strong></div><div class="rules">${records}</div>
+ <div class="line"></div><div class="group-title"><h3>接收端设置</h3><small>所有配对电脑同步</small></div>
+ <div class="config"><div class="fields"><label>设备名称<input type="text" id="name-${host}" autocomplete="off" maxlength="24" value="${escapeText(base.name)}"></label><label>闲置熄屏<select id="idle-${host}">${[2,5,10,30].map(value=>`<option value="${value}" ${value===base.idle?'selected':''}>${value} 分钟</option>`).join('')}</select></label></div>
+ ${conflictBox}<button class="primary" data-action="save" ${!draft||conflict||!base.name.trim()?'disabled':''}>保存到接收端</button></div>
+ <p class="hint">保存后同步名称与待机设置，本机选区保持独立。</p>`;
+}
+function update(message){
+ if(state.online)state.cache=config();const angle=state.trial?.angle??state.angle;
+ for(const host of ['A','B'])hostView(host,angle);
+ el('device-name').textContent=state.name;el('dimensions').textContent=`${state.trial?'试用 · ':''}${orientation(angle)} · ${panelMode(angle)} · v${state.version}`;
+ el('screen').className='screen'+(landscape(angle)?' horizontal':'');
+ el('screen').innerHTML=order(angle).map((slot,index)=>`<div class="region ${state.owners[slot]||''} ${state.sleep[slot]?'sleep':''}">${labels(angle)[index]}<strong>${state.owners[slot]?'电脑 '+state.owners[slot]:'空闲'}</strong><span>${state.sleep[slot]?'待机遮黑':regionMode(angle)}</span></div>`).join('');
+ el('network').textContent=state.online?'托盘在线 · 没有投屏':'离线 · 显示缓存';el('network').className=state.online?'ok':'warn';
+ el('readout').innerHTML=`<strong>${escapeText(state.cache.name)}　v${state.cache.version}</strong><span class="muted">${orientation(state.cache.angle)} · ${panelMode(state.cache.angle)} · ${state.cache.idle} 分钟闲置熄屏</span>`;
+ el('toggle-network').textContent=state.online?'让 C 离线':'让 C 重新上线';el('message').textContent=message;rotationView();
+}
+function rotationView(){
+ const proposed=Number(el('angle').value),host=el('sender').value,other=state.owners.some(owner=>owner&&owner!==host),same=proposed===state.angle;
+ el('sender').disabled=el('angle').disabled=!!state.trial;
+ const first=labels(state.angle)[order(state.angle).indexOf(0)],next=labels(proposed)[order(proposed).indexOf(0)];
+ el('geometry').textContent=`预览 ${panelMode(proposed)}，每区 ${regionMode(proposed)}。${same?'方向与当前一致。':`原${first}将变为${next}。`}`;
+ el('why').className=other||state.trial?'warn':'muted';
+ if(state.trial){el('why').textContent=`试用中 · ${Math.max(0,Math.ceil((state.trial.until-Date.now())/1000))} 秒后恢复`;el('rotate-actions').innerHTML='<button class="ghost" data-action="cancel">恢复原方向</button><button class="primary" data-action="confirm">保留方向</button>';return}
+ const count=state.owners.filter(owner=>owner===host).length;
+ el('why').textContent=other?'其他电脑正在使用分区，释放后才能旋转。':count?`将短暂重连本机 ${count} 路，确认后同步。`:'当前整屏空闲，可试用新方向。';
+ el('rotate-actions').innerHTML=`<button data-action="trial" class="primary" ${other||same?'disabled':''}>试转整屏</button>`;
+}
+function edit(event){
+ const host=event.target.closest('.host')?.id;if(!host)return;
+ const draft=state.drafts[host]??={...config(),origin:config()};draft.name=el('name-'+host).value;draft.idle=Number(el('idle-'+host).value);
+ el(host).querySelector('[data-action="save"]').disabled=!draft.name.trim()||draft.version!==state.version||(draft.name===state.name&&draft.idle===state.idle);
+}
+function endTrial(keep){
+ if(!state.trial)return;clearInterval(clock);const trial=state.trial;state.trial=null;
+ if(keep&&Date.now()<trial.until){state.angle=trial.angle;state.version++;update('方向已确认。所有在线控制端同步新方向和分区尺寸，区域身份保持不变。')}
+ else{el('angle').value=String(state.angle);update('已恢复原方向和分区映射，没有把试用中的方向保存为共享设置。')}
+}
+document.addEventListener('input',edit);
+el('angle').addEventListener('change',rotationView);el('sender').addEventListener('change',rotationView);
+el('reset').addEventListener('click',reset);
+el('toggle-network').addEventListener('click',()=>{state.online=!state.online;update(state.online?`电脑 C 已自动补齐至接收端版本 v${state.version}。`:'电脑 C 离线。现在修改 A 或 B 的设置，观察 C 的缓存。')});
+document.addEventListener('click',event=>{
+ const control=event.target.closest('[data-action]');if(!control||control.disabled)return;
+ const host=control.closest('.host')?.id,slot=Number(control.dataset.slot),draft=state.drafts[host],action=control.dataset.action;
+ if(['claim','sleep','release'].includes(action)&&state.trial)return;
+ switch(action){
+  case 'claim':if(state.owners[slot])return;state.owners[slot]=host;update(`电脑 ${host} 已连接空闲区域。其他显示器不受影响。`);break;
+  case 'release':if(state.owners[slot]!==host)return;state.owners[slot]=null;state.sleep[slot]=false;update(`电脑 ${host} 已释放这一区，另一台电脑可以连接。共享布局不变。`);break;
+  case 'sleep':if(state.owners[slot]!==host)return;state.sleep[slot]=!state.sleep[slot];update(state.sleep[slot]?'只遮黑所选区并保留本机使用权。其他活动区域继续显示。':'本机已唤醒自己的区域。');break;
+  case 'save':if(!draft||draft.version!==state.version||!draft.name.trim())return;state.name=draft.name.trim();state.idle=draft.idle;state.version++;delete state.drafts[host];update(`电脑 ${host} 已保存配置 v${state.version}。${state.online?'其余在线电脑已同步。':'离线的 C 将在重连后补齐。'} 现有画面保持连接。`);break;
+  case 'latest':delete state.drafts[host];update('已采用接收端最新配置。');break;
+  case 'rebase':if(!draft)return;for(const field of ['name','idle'])if(draft[field]===draft.origin[field])draft[field]=state[field];draft.version=state.version;draft.origin=config();update('已将本机修改合并到最新版本，请核对后再保存。');break;
+  case 'trial':if(state.trial||state.owners.some(owner=>owner&&owner!==el('sender').value))return;state.trial={angle:Number(el('angle').value),until:Date.now()+15000};update('正在试用新方向，其他电脑不能在此期间申请该屏区域。');clock=setInterval(()=>{if(!state.trial)return;if(Date.now()>=state.trial.until)endTrial(false);else el('why').textContent=`试用中 · ${Math.ceil((state.trial.until-Date.now())/1000)} 秒后恢复`},250);break;
+  case 'confirm':endTrial(true);break;
+  case 'cancel':endTrial(false);break;
+ }
+});
+reset();
+</script>
+</body>
+</html>
