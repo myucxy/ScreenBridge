@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
@@ -320,6 +321,7 @@ sealed partial class ControllerWindow
             if (topologyCanvas.Bounds.Height < ClientSize.Height * .54 || topologyCanvas.Bounds.Width < 420 || topologyTilePicker.SelectedIndex != 1 || topologyStatus.IsVisible)
                 throw new InvalidOperationException($"Insufficient display layout space or stale selection: canvas {topologyCanvas.Bounds}, window {ClientSize}");
             await snapshot("-layout");
+            VerifyLayoutToolbars();
             topologyProfiles.Focus(NavigationMethod.Tab);
             void KeyPress(Key key, KeyModifiers modifiers = KeyModifiers.None) => topologyProfiles.RaiseEvent(
                 new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key, KeyModifiers = modifiers });
@@ -350,6 +352,40 @@ sealed partial class ControllerWindow
             if (topologyDirty.IsVisible) throw new InvalidOperationException("Undo retained the draft indicator");
         }
         finally { topologyProfiles.IsDropDownOpen = false; workspace.Content = previous; RenderReceiverNavigation(); }
+    }
+
+    void VerifyLayoutToolbars()
+    {
+        Rect InWindow(Control c) => new(c.TranslatePoint(default, this) ?? throw new InvalidOperationException("Detached layout control"), c.Bounds.Size);
+        var canvasRect = InWindow(topologyCanvas);
+        var overlay = topologyZoom.FindAncestorOfType<Border>()!;
+        var zoomRect = InWindow(overlay);
+        var beside = this.InputHitTest(new Point(zoomRect.X - 5, zoomRect.Center.Y));
+        var inside = this.InputHitTest(zoomRect.Center) as Visual;
+        if (Math.Abs(canvasRect.Right - zoomRect.Right - 8) > 1 || Math.Abs(canvasRect.Bottom - zoomRect.Bottom - 8) > 1 ||
+            !canvasRect.Contains(zoomRect.TopLeft) || beside != topologyCanvas || inside is null || (inside != overlay && !overlay.IsVisualAncestorOf(inside)))
+            throw new InvalidOperationException($"Zoom toolbar hit test: beside={beside?.GetType().Name}, inside={inside?.GetType().Name}, overlay={zoomRect}, canvas={canvasRect}");
+
+        foreach (var control in new Control[] { topologyProfiles, topologySave, topologyRename, topologyDelete, topologyRestore, topologySync, topologyReset })
+        {
+            var rect = InWindow(control);
+            if (!control.IsEffectivelyVisible || rect.Width <= 0 || rect.Bottom > canvasRect.Top || rect.Left < canvasRect.Left || rect.Right > canvasRect.Right)
+                throw new InvalidOperationException($"Header action clipped: {control} at {rect}");
+        }
+        var picker = InWindow(topologyTilePicker);
+        var footerButtons = topologyPage!.GetVisualDescendants().OfType<Button>().Where(b => InWindow(b).Y > canvasRect.Bottom).ToArray();
+        if (picker.Y < canvasRect.Bottom || footerButtons.Length != 7 || footerButtons.Any(b => {
+            var rect = InWindow(b);
+            return Math.Abs(rect.Center.Y - picker.Center.Y) > 2 || rect.Bottom > ClientSize.Height || rect.Left < picker.Right || rect.Right > canvasRect.Right;
+        })) throw new InvalidOperationException("Display picker, four nudges and three actions must fit on one row");
+
+        var zoomButtons = overlay.GetVisualDescendants().OfType<Button>().ToArray();
+        void Click(Button button) => button.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+        Click(zoomButtons[1]); if (topologyZoom.Text != "122%") throw new InvalidOperationException("Zoom in failed");
+        Click(zoomButtons[0]); if (topologyZoom.Text != "100%") throw new InvalidOperationException("Zoom out did not reverse zoom in");
+        Click(zoomButtons[0]); Click(zoomButtons[2]);
+        if (topologyZoom.Text != "100%" || topologyCanvas.SelectedTile?.Id != "right" || topologyCanvas.CanUndo)
+            throw new InvalidOperationException("Fit changed the layout draft or selection");
     }
 
     async Task VerifyReceiverWorkspaceAsync(Func<string,Task> snapshot)
@@ -392,9 +428,14 @@ sealed partial class ControllerWindow
         scopeHelp.Focus(NavigationMethod.Pointer);
         await snapshot("-region-access");
         ToolTip.SetIsOpen(scopeHelp,true);
-        help.ShowAt(scopeHelp); await Task.Delay(70);
-        if(!help.IsOpen || ToolTip.GetTip(scopeHelp)!=null || ToolTip.GetIsOpen(scopeHelp))throw new InvalidOperationException("Region access help overlapped its hover tip");
-        help.Hide();
+        // ShowAt opens synchronously. A different window can legitimately dismiss the flyout on the next dispatcher turn.
+        help.ShowAt(scopeHelp);
+        try
+        {
+            if(!help.IsOpen || ToolTip.GetTip(scopeHelp)!=null || ToolTip.GetIsOpen(scopeHelp))throw new InvalidOperationException("Region access help overlapped its hover tip");
+        }
+        finally { help.Hide(); }
+        if(help.IsOpen || ToolTip.GetTip(scopeHelp)!=hover)throw new InvalidOperationException("Closing region access help did not restore its hover tip");
         var pending=new LayoutChange("review","DP-2","pending",plan,false,false,true,false,1,["DP-2~1","DP-2~2"],["DP-2"],0,60,["DP-2~1","DP-2~2"]);
         ApplyDashboardReply(State(device with{Config=capable with {Changes=[pending]},Outputs=[new("DP-2","streaming",null,false)]}));
         if(privateScope.IsEffectivelyEnabled || sharedScope.IsEffectivelyEnabled || !scopeHelp.IsEffectivelyEnabled)

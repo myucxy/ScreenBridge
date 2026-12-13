@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Templates;
 using Avalonia.Layout;
 
 namespace ScreenBridge.Desktop;
@@ -9,15 +10,15 @@ sealed partial class ControllerWindow
 {
     readonly TopologyCanvas topologyCanvas = new();
     readonly ComboBox topologyProfiles = new() { MinWidth = 124, MaxWidth = 320, HorizontalAlignment = HorizontalAlignment.Left };
-    readonly ComboBox topologyTilePicker = new() { MinWidth = 134, HorizontalAlignment = HorizontalAlignment.Stretch };
-    readonly MenuItem topologyRestore = new() { ToggleType = MenuItemToggleType.CheckBox };
-    readonly MenuItem topologyRename = new(), topologyDelete = new(), topologyReset = new(), topologySync = new();
+    readonly ComboBox topologyTilePicker = new() { MinWidth = 88, MaxWidth = 320, HorizontalAlignment = HorizontalAlignment.Stretch };
+    readonly CheckBox topologyRestore = new();
+    readonly Button topologyRename = new(), topologyDelete = new(), topologyReset = new(), topologySync = new();
     readonly Button topologyApply = new(), topologySave = new(), topologyIdentify = new();
     readonly Button topologyUndo=new();
     readonly TextBlock topologySelection = Label(12, MutedBrush);
     readonly TextBlock topologyStatus = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Foreground = MutedBrush };
     readonly TextBlock topologyDirty = Label(12, WarningBrush);
-    readonly TextBlock topologyZoom = new() { Text = "100%", VerticalAlignment = VerticalAlignment.Center };
+    readonly TextBlock topologyZoom = new() { Text = "100%", MinWidth = 38, TextAlignment = Avalonia.Media.TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     Control? topologyPage;
     DesktopLayout? topology;
     bool renderingTopology, dirtyTopology, baseDirtyTopology;
@@ -48,19 +49,20 @@ sealed partial class ControllerWindow
         AutomationProperties.SetHelpText(topologyCanvas, canvasHelp);
 
         Open(topologySave, T("另存为…", "Save as…"), () => EditLayoutNameAsync(rename: false));
-        void MenuAction(MenuItem item, string label, Func<Task> action)
-        {
-            item.Header = label;
-            item.Click += async (_, _) => await action();
-        }
-        MenuAction(topologyRename, T("重命名方案…", "Rename profile…"), () => EditLayoutNameAsync(rename: true));
-        MenuAction(topologyDelete, T("删除方案…", "Delete profile…"), RemoveLayoutProfileAsync);
-        MenuAction(topologySync, T("读取 Windows 排列", "Read Windows layout"), async () =>
+        Open(topologyRename, T("重命名…", "Rename…"), () => EditLayoutNameAsync(rename: true));
+        Open(topologyDelete, T("删除", "Delete"), RemoveLayoutProfileAsync);
+        Describe(topologyRename, T("重命名当前方案", "Rename current profile"));
+        Describe(topologyDelete, T("删除当前方案", "Delete current profile"));
+        Open(topologySync, T("读取 Windows 排列", "Read Windows layout"), async () =>
         {
             if(await CanReplaceLayoutAsync())await RunOperation(()=>SendLayoutAsync("layout-read"));
         });
-        MenuAction(topologyRestore, T("重连时恢复当前方案", "Restore profile on reconnect"),
-            () => RunOperation(() => SendLayoutAsync("layout-auto-restore", value: topologyRestore.IsChecked)));
+        Open(topologyReset, T("重置排列", "Reset layout"), async () => {if(await CanReplaceLayoutAsync())await RunOperation(() => SendLayoutAsync("layout-reset"));});
+        topologyRestore.Content = T("重连时恢复当前方案", "Restore profile on reconnect");
+        topologyRestore.IsCheckedChanged += async (_, _) =>
+        {
+            if (!renderingTopology) await RunOperation(() => SendLayoutAsync("layout-auto-restore", value: topologyRestore.IsChecked));
+        };
         topologyProfiles.SelectionChanged += async (_, _) =>
         {
             if (!renderingTopology && SelectedLayoutProfile() is { } profile)
@@ -75,24 +77,43 @@ sealed partial class ControllerWindow
                 await RunOperation(() => SendLayoutAsync("layout-preview", profile.Id));
             }
         };
-        var options = new MenuFlyout();
-        foreach (var item in new Control[] { topologyRestore, new Separator(), topologyRename, topologyDelete, new Separator(), topologySync, topologyReset })
-            options.Items.Add(item);
-        var more = new Button { Content = "···", Flyout = options, MinWidth = 36, HorizontalContentAlignment = HorizontalAlignment.Center };
-        Describe(more, T("布局选项", "Layout options"));
-        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto,Auto"), ColumnSpacing = 8 };
-        Place(header, title, 0, 0);
-        Place(header, Small(T("方案", "Profile")), 1, 0);
-        Place(header, topologyProfiles, 2, 0);
-        Place(header, topologySave, 3, 0);
-        Place(header, more, 4, 0);
+        var profileLabel = Small(T("方案", "Profile"));
+        var profileFields = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*"), ColumnSpacing = 8 };
+        Place(profileFields, title, 0, 0); Place(profileFields, profileLabel, 1, 0); Place(profileFields, topologyProfiles, 2, 0);
+        var profileActions = Line(topologySave, topologyRename, topologyDelete);
+        var profileRow = CommandRow(profileFields, profileActions,
+            () => title.DesiredSize.Width + profileLabel.DesiredSize.Width + topologyProfiles.MinWidth + 16);
+        var windowsActions = Line(topologySync, topologyReset);
+        var preferences = Buttons(Line(topologyRestore), topologyDirty);
+        var windowsRow = CommandRow(preferences, windowsActions, () => topologyRestore.DesiredSize.Width);
+        var header = new StackPanel { Spacing = 4, Children = { profileRow, windowsRow, topologyStatus } };
+        topologyDirty.IsVisible = topologyStatus.IsVisible = false;
+        Describe(topologyRestore, T("重连时恢复当前布局方案", "Restore the current layout profile on reconnect"));
+        Describe(topologySync, T("读取 Windows 排列", "Read Windows layout"));
+        var shortHeader = false;
+        header.SizeChanged += (_, e) =>
+        {
+            var compact = e.NewSize.Width < 510;
+            if (shortHeader == compact) return;
+            shortHeader = compact;
+            topologyRestore.Content = compact ? T("重连恢复", "Auto-restore") : T("重连时恢复当前方案", "Restore profile on reconnect");
+            topologySync.Content = compact ? T("读取排列", "Read layout") : T("读取 Windows 排列", "Read Windows layout");
+        };
         Place(root, ToolbarCard(header), 0, 0);
 
-        Place(root, topologyCanvas, 0, 1);
-        var zoom = Line(Tool("−", T("缩小", "Zoom out"), () => topologyCanvas.ZoomBy(.82)), topologyZoom,
+        var viewport = new Grid();
+        viewport.Children.Add(topologyCanvas);
+        var zoom = Line(Tool("−", T("缩小", "Zoom out"), () => topologyCanvas.ZoomBy(1 / 1.22)), topologyZoom,
             Tool("+", T("放大", "Zoom in"), () => topologyCanvas.ZoomBy(1.22)),
             Tool(T("适配", "Fit"), T("适配所有屏幕", "Fit all displays"), topologyCanvas.Fit));
         zoom.Spacing = 3;
+        var zoomOverlay = ToolbarCard(zoom);
+        zoomOverlay.Padding = new Thickness(4, 3); zoomOverlay.Margin = new Thickness(8);
+        zoomOverlay.HorizontalAlignment = HorizontalAlignment.Right; zoomOverlay.VerticalAlignment = VerticalAlignment.Bottom;
+        zoomOverlay.SizeChanged += (_, e) => topologyCanvas.SetOverlayClearance(new Size(
+            e.NewSize.Width + zoomOverlay.Margin.Right + 8, e.NewSize.Height + zoomOverlay.Margin.Bottom + 8));
+        viewport.Children.Add(zoomOverlay);
+        Place(root, viewport, 0, 1);
         topologyCanvas.ZoomChanged += value => topologyZoom.Text = $"{value}%";
         topologyCanvas.SelectionChanged += tile =>
         {
@@ -101,6 +122,8 @@ sealed partial class ControllerWindow
                 : $"#{tile.Badge} · {tile.Title} · {tile.Width} × {tile.Height} · ({tile.X}, {tile.Y})";
             topologySelection.Text = tile is null ? "" : $"{tile.Width} × {tile.Height}   ({tile.X}, {tile.Y})";
             ToolTip.SetTip(topologySelection, summary);
+            ToolTip.SetTip(topologyTilePicker, tile is null ? null : summary);
+            AutomationProperties.SetHelpText(topologyTilePicker, summary);
             AutomationProperties.SetName(topologyCanvas, tile is null ? T("显示器排列画布", "Display arrangement canvas") : $"{T("显示器排列画布", "Display arrangement canvas")} · {summary}");
             if (!renderingTopology && topology is { Tiles: { } tiles })
             {
@@ -117,11 +140,12 @@ sealed partial class ControllerWindow
         topologyCanvas.PositionChanged += () => { dirtyTopology = baseDirtyTopology || topologyCanvas.CanUndo; UpdateTopologyActions(); };
 
         Open(topologyUndo,T("撤销","Undo"),()=>{topologyCanvas.Undo();return Task.CompletedTask;});
-        MenuAction(topologyReset, T("重置为默认排列", "Reset to default layout"), async () => {if(await CanReplaceLayoutAsync())await RunOperation(() => SendLayoutAsync("layout-reset"));});
         Open(topologyIdentify, T("识别屏幕", "Identify"), () => RunOperation(() => SendLayoutAsync("layout-identify")));
         Open(topologyApply, T("应用布局", "Apply layout"), () => RunOperation(() => SendLayoutAsync("layout-apply", positions: topologyCanvas.Positions())));
         Primary(topologyApply);
         topologyTilePicker.PlaceholderText = T("选择屏幕以微调", "Select a display to adjust");
+        topologyTilePicker.SelectionBoxItemTemplate = new FuncDataTemplate<object>((value, _) =>
+            new TextBlock { Text = value?.ToString(), TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis });
         var nudges = Line(Tool("←", T("向左移动 10 像素", "Move left 10 px"), () => topologyCanvas.NudgeSelected(-10, 0)),
             Tool("→", T("向右移动 10 像素", "Move right 10 px"), () => topologyCanvas.NudgeSelected(10, 0)),
             Tool("↑", T("向上移动 10 像素", "Move up 10 px"), () => topologyCanvas.NudgeSelected(0, -10)),
@@ -129,18 +153,42 @@ sealed partial class ControllerWindow
         nudges.Spacing = 2;
         nudges.IsEnabled = false;
         topologyCanvas.SelectionChanged += tile => nudges.IsEnabled = tile is { Physical: false };
-        var screenTools = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6,
-            HorizontalAlignment = HorizontalAlignment.Left, MaxWidth = 472 };
-        Place(screenTools, topologyTilePicker, 0, 0); Place(screenTools, nudges, 1, 0);
-        var tools = Pair(screenTools, zoom);
-        var details = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 5 };
-        Place(details, topologyDirty, 0, 0); Place(details, topologySelection, 1, 0);
-        var footer = new StackPanel { Spacing = 4, Children = { tools, Pair(details, Line(topologyUndo, topologyIdentify, topologyApply)), topologyStatus } };
-        topologyStatus.IsVisible = false;
+        var actions = Line(topologyUndo, topologyIdentify, topologyApply);
+        actions.Spacing = 4;
+        Describe(topologyUndo, T("撤销移动", "Undo move")); Describe(topologyIdentify, T("识别屏幕", "Identify displays"));
+        Describe(topologyApply, T("应用布局", "Apply layout"));
+        var selectionTools = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto,Auto"), ColumnSpacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Left };
+        Place(selectionTools, topologyTilePicker, 0, 0); Place(selectionTools, nudges, 1, 0); Place(selectionTools, topologySelection, 2, 0);
+        var footer = Pair(selectionTools, actions, 6);
+        var compactActions = false;
+        footer.SizeChanged += (_, e) =>
+        {
+            topologySelection.IsVisible = e.NewSize.Width >= 690;
+            var compact = e.NewSize.Width < 510;
+            if (compactActions == compact) return;
+            compactActions = compact;
+            topologyUndo.Content = compact ? "↶" : T("撤销", "Undo");
+            topologyIdentify.Content = compact ? Symbol("desktop", 16) : T("识别屏幕", "Identify");
+            topologyApply.Content = compact ? T("应用", "Apply") : T("应用布局", "Apply layout");
+        };
         Place(root, ToolbarCard(footer), 0, 2);
         return root;
 
         static Border ToolbarCard(Control control) { var card = Card(control); card.Padding = new Thickness(10, 6); return card; }
+        static Grid CommandRow(Control left, Control right, Func<double> minimumLeft)
+        {
+            var row = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), RowDefinitions = new RowDefinitions("Auto,Auto"), ColumnSpacing = 8 };
+            Place(row, left, 0, 0); Place(row, right, 1, 0);
+            row.SizeChanged += (_, e) =>
+            {
+                var stacked = e.NewSize.Width < minimumLeft() + right.DesiredSize.Width + row.ColumnSpacing;
+                Grid.SetColumnSpan(left, stacked ? 2 : 1);
+                Grid.SetColumn(right, stacked ? 0 : 1); Grid.SetRow(right, stacked ? 1 : 0);
+                right.Margin = stacked ? new Thickness(0, 4, 0, 0) : default;
+            };
+            return row;
+        }
         static void Describe(Control control, string text) { AutomationProperties.SetName(control, text); ToolTip.SetTip(control, text); }
         Button Tool(string text, string description, System.Action click)
         {

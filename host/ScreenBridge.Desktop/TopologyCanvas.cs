@@ -18,6 +18,7 @@ sealed class TopologyCanvas : Control
     Point pointerStart;
     IPointer? captured;
     double zoom = 1;
+    Size overlayClearance = new(176, 54);
     DisplayRect extent;
     readonly Stack<DesktopLayoutTile> history=new();
     internal bool CanUndo=>history.Count>0;
@@ -26,7 +27,7 @@ sealed class TopologyCanvas : Control
     internal event Action? PositionChanged;
     internal event Action<int>? ZoomChanged;
 
-    internal TopologyCanvas() { ClipToBounds = true; MinHeight = 180; Focusable=true; }
+    internal TopologyCanvas() { ClipToBounds = true; Focusable=true; }
 
     internal void SetTiles(DesktopLayoutTile[] value)
     {
@@ -91,7 +92,31 @@ sealed class TopologyCanvas : Control
         SelectionChanged?.Invoke(selection);PositionChanged?.Invoke();InvalidateVisual();args.Handled=true;
     }
 
-    internal void ZoomBy(double factor) => ZoomAt(new Point(Bounds.Width / 2, Bounds.Height / 2), factor);
+    // A wide desktop usually fits above the toolbar; a tall one can use the full
+    // height to its left. Button zoom uses the same center as the fitted desktop.
+    Rect FitViewport
+    {
+        get
+        {
+            var width = Bounds.Width;
+            var height = Bounds.Height;
+            var top = Math.Min(24, height / 8);
+            var above = new Rect(32, top, Math.Max(1, width - 64), Math.Max(1, height - top - overlayClearance.Height));
+            var beside = new Rect(32, top, Math.Max(1, width - 32 - overlayClearance.Width), Math.Max(1, height - 2 * top));
+            return FittedScale(beside) > FittedScale(above) ? beside : above;
+        }
+    }
+
+    double FittedScale(Rect view) => Math.Min(view.Width / Math.Max(1, extent.Width), view.Height / Math.Max(1, extent.Height));
+
+    internal void SetOverlayClearance(Size clearance)
+    {
+        if (overlayClearance == clearance) return;
+        overlayClearance = clearance;
+        InvalidateVisual();
+    }
+
+    internal void ZoomBy(double factor) => ZoomAt(FitViewport.Center, factor);
 
     internal void Fit()
     {
@@ -112,9 +137,9 @@ sealed class TopologyCanvas : Control
 
     (double Scale, Point Origin) View()
     {
-        var scale = Math.Max(.001, Math.Min((Bounds.Width - 64) / Math.Max(1, extent.Width), (Bounds.Height - 64) / Math.Max(1, extent.Height))) * zoom;
-        return (scale, new Point((Bounds.Width - extent.Width * scale) / 2 - extent.X * scale,
-            (Bounds.Height - extent.Height * scale) / 2 - extent.Y * scale) + pan);
+        var view = FitViewport;
+        var scale = FittedScale(view) * zoom;
+        return (scale, view.Center - new Vector((extent.X + extent.Width / 2d) * scale, (extent.Y + extent.Height / 2d) * scale) + pan);
     }
 
     public override void Render(DrawingContext context)

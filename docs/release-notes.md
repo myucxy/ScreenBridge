@@ -6,10 +6,9 @@
 
 ### 本版变更
 
-- 修复 Debian 接收端在分区已连接后仍然黑屏的问题。播放时，待机遮罩会移到播放器后方，空闲区域继续显示黑色。
-- Windows 重新连接时按设备路径和采集标识核对虚拟屏，遇到短暂重编号会重试该输出。切换、取消和部分连接失败后回收闲置虚拟屏，保留仍在使用的兄弟分区。采集目标丢失与编码器启动失败分别提示。
-- 显示布局页把标题和方案合在一栏，扩大中间画布，统一下拉框与键盘操作。接收端设置直接展示「仅本机」与「共享分区」单选项，悬停或点击问号可查看区别。改动仍须提交，影响现有连接时沿用确认流程。
-- 改进共享布局的申请、恢复与状态同步，修复 Debian 接收端更新时的会话识别，并改进 Android 与 Windows 接收端的状态处理。
+- Windows 控制端的显示布局页直接展示方案选择、另存为、重命名和删除。重连恢复、读取 Windows 排列和重置也可直接操作，覆盖草稿或删除方案前仍会请求确认。
+- 缩小、缩放百分比、放大和适配位于画布右下角。「适配」根据屏幕排列和工具栏大小选择合适的可见区域，滚轮以鼠标位置为中心缩放。
+- 底部一行提供选屏、四向微调、撤销、识别和应用。窄窗口使用紧凑按钮；悬停在选屏框上可查看完整屏名、分辨率和坐标。本次功能改动集中在 Windows 控制端，三个接收端随本版同步出包。
 
 ### 下载与升级
 
@@ -24,16 +23,15 @@
 
 ### 验证范围和已知限制
 
-开发候选已在两台 Windows 上覆盖安装，保留原连接计划。Wyse 3040 实机验证了右侧分区跟随源端颜色变化，左侧空闲区域保持黑色。中英文宽窄窗口和 20 轮模拟分区切换、失败、重试及断开通过回归。两台 Windows 在同一手机上长时间同时播放，以及部分双显卡设备上的主屏恢复，仍待更多实机验证。
+开发候选已在两台 Windows 上覆盖安装，界面与后台文件均已核对，原有连接计划逐份校验一致。中英文宽窄窗口均通过界面回归；另行测量了 1120 × 720、760 × 570、680 × 460 和 480 × 380 四种窗口尺寸。在 760 × 570 窗口中，默认画布为 664 × 361 DIP。以上为界面与安装验证；实际输出分辨率和播放路数仍取决于主机、接收端和网络。
 
 ## English
 
 ### Changes
 
-- Fixed a black screen on the Debian receiver after a region connected. The standby window now sits behind the player, keeping unused regions black.
-- Windows verifies the monitor path and capture ID on reconnect and retries the affected output after transient renumbering. Switching plans, cancellation and partial failures release unused virtual displays while preserving active sibling regions. Capture-target loss and encoder startup failures have distinct messages.
-- Display layout combines the title and profile selector, leaving more room for the canvas. Dropdown styling and keyboard controls are consistent across the controller. Receiver settings show **This PC only** and **Shared regions** directly, with help on hover or click. Changes still require submission and, when applicable, approval.
-- Improved shared-layout requests, recovery and state synchronization. Debian updates now identify the receiver session more precisely. Android and Windows receivers also received state-handling fixes.
+- The Windows display layout page now exposes the profile selector, Save as, Rename and Delete. Restore on reconnect, Read Windows layout and Reset layout also have direct controls. Replacing drafts and deleting profiles still require confirmation.
+- Zoom out, the zoom percentage, zoom in and Fit now sit in the bottom-right corner of the canvas. Fit chooses the available area that best accommodates the display arrangement and toolbar. Wheel zoom stays anchored at the pointer.
+- The bottom row contains the display picker, four nudge controls, Undo, Identify and Apply. Narrow windows use compact buttons; hovering over the picker reveals the full display name, resolution and coordinates. The feature changes are in the Windows controller; all three receiver packages are included in this release.
 
 ### Downloads and upgrades
 
@@ -48,7 +46,7 @@ Upgrade the controller and receivers together. Disconnect streams and exit the o
 
 ### Verification and limitations
 
-Development candidates were installed over existing versions on two Windows PCs, preserving their connection plans. On a Wyse 3040, the right region followed color changes on the source while the unused left region stayed black. Regression checks covered wide and narrow windows in both languages and 20 simulated cycles of switching regions, failure, retry and disconnect. Sustained playback from two Windows PCs on one phone and primary display recovery on some dual-GPU laptops still need more device testing.
+Development candidates were installed over existing versions on two Windows PCs. The UI and backend files were checked, and the saved connection plans matched their pre-install contents. UI regression tests passed in Chinese and English at wide and narrow sizes. Layout measurements also covered 1120 × 720, 760 × 570, 680 × 460 and 480 × 380 windows. At 760 × 570, the default canvas measured 664 × 361 DIPs. These checks cover installation and the UI. Actual output modes and simultaneous streams still depend on the host, receiver and network.
 
 ## 校验与上游源码 · Verification and upstream source
 
