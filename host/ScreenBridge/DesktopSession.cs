@@ -155,6 +155,7 @@ static partial class Program
         });
 
         await Write(window.ReadDesktopDashboard());
+        if (!trace) window.StartDesktopInventoryRefresh();
         await foreach (var item in inbox.Reader.ReadAllAsync())
         {
             if (lifetime.IsCancellationRequested) continue;
@@ -232,6 +233,27 @@ sealed partial class MainWindow
     readonly bool _desktopSession;
     bool _desktopActionWaiting;
     bool _desktopFocusPending;
+    bool _desktopRefreshPending;
+
+    internal void StartDesktopInventoryRefresh()
+    {
+        if (_pairedReceivers.Count == 0 || _configurationLifetime.IsCancellationRequested) return;
+        _desktopRefreshPending = true;
+        if (!_busy && !_desktopActionWaiting && !_waitingForAction && !_windowsPower.Locked && !_windowsPower.Asleep)
+            _ = Act(() => RefreshDesktopInventoryAsync(_configurationLifetime.Token));
+    }
+
+    async Task RefreshDesktopInventoryAsync(CancellationToken cancellation)
+    {
+        await RefreshAllReceiversAsync(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        _desktopRefreshPending = false;
+        if (_deferredUpdateResumeAddress is not { } address || !_pairedReceivers.ContainsKey(address)) return;
+        _deferredUpdateResumeAddress = null;
+        SelectReceiver(address);
+        try { await DashboardConnect(); }
+        catch (Exception error) when (error is InvalidOperationException or HttpRequestException or BoxRequestException) { }
+    }
 
     internal async Task InitializeDesktopSessionAsync(bool testProfile)
     {

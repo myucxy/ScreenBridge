@@ -1033,6 +1033,11 @@ sealed partial class MainWindow : Form
     async Task Poll()
     {
         ApplyPendingDesktopFocus();
+        if (_desktopRefreshPending && !_windowsPower.Locked && !_windowsPower.Asleep)
+        {
+            await RefreshDesktopInventoryAsync(_configurationLifetime.Token);
+            return;
+        }
         await PollConnected();
         if(!_desktopActionWaiting&&!_wakePollPending&&!_windowsPower.Locked&&!_windowsPower.Asleep)await PollIdleReceivers();
     }

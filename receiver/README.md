@@ -10,7 +10,7 @@
 
 ```bash
 sudo apt update
-sudo apt install ./screenbridge-receiver_0.5.2-1_amd64.deb
+sudo apt install ./screenbridge-receiver_0.5.3-1_amd64.deb
 ```
 
 - **现代 Intel / AMD Debian 主机**：`Recommends` 会自动安装 `intel-media-va-driver` / `mesa-va-drivers`，接收端自动启用 `iHD` 或 `radeonsi` 硬解与 H.264 / HEVC 自适应协商。
@@ -28,6 +28,8 @@ startx /usr/bin/screenbridge-receiver-session -- :0
 - 检测到触控屏时，在 Windows 控制端开启该接收端触控权限后，支持通过 `evdev` + `xinput --map-to-output` 自动将多点触控（120 Hz MOVE 合并）回传至对应 Windows 扩展屏；无触屏设备零后台开销。
 
 ## 会话电源与 AirPlay / DLNA 投屏
+
+Wyse 3040 熄屏时短按机身电源键唤醒。亮屏时短按打开电源菜单，默认选中「取消」。再短按切换选项，快速连按两次确认。停留 5 秒不操作会自动关闭。分屏串流时菜单显示在主屏上方。升级后正在运行的接收端每 10 秒重新查找电源键设备。
 
 - 全屏会话由 `screenbridge-receiver-agent` 管理 DPMS：首次配对前保持亮屏，配对后无活动串流时默认闲置 2 分钟进入待机；从 Windows 发起连接时自动唤醒。
 - 完整支持 Apple AirPlay（`uxplay`）与安卓/小米 DLNA 投屏（`mpv`），多屏场景下自动路由到空闲显示器，不打断 Windows 扩展屏。

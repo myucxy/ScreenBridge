@@ -252,9 +252,13 @@ sealed partial class ControllerWindow
         }
         hostInitialized = true;
         if (closing) return;
-        ApplyDashboardReply(windowsSession.InitialReply);
-        await SendDashboardAsync("refresh-all");
+        StartDashboardUpdates(windowsSession.InitialReply);
+    }
+
+    void StartDashboardUpdates(DesktopReply initialReply)
+    {
         statusTimer.Start();
+        ApplyDashboardReply(initialReply);
     }
 
     bool pollingDesktop;

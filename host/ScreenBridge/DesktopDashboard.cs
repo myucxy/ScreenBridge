@@ -101,14 +101,7 @@ sealed partial class MainWindow
         switch (command.Action)
         {
             case "refresh-all":
-                await RefreshAllReceiversAsync(cancellation);
-                if(_deferredUpdateResumeAddress is {} resumeAddr && _pairedReceivers.ContainsKey(resumeAddr))
-                {
-                    _deferredUpdateResumeAddress=null;
-                    SelectReceiver(resumeAddr);
-                    try { await DashboardConnect(); }
-                    catch(Exception error) when(error is InvalidOperationException or HttpRequestException or BoxRequestException) { }
-                }
+                await RefreshDesktopInventoryAsync(cancellation);
                 break;
             case "focus":
                 _receiverFilter = command.Address is null ? null : RequireDesktopReceiver(command).Address.ToString();

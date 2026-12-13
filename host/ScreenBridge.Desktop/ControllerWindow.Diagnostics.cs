@@ -160,7 +160,10 @@ sealed partial class ControllerWindow
             var rows=regions.Select((region,index)=>new DesktopDisplayRow(region.Connector,testAddress,testIdentity,config.Name,region,index==0?T("上区","Top"):T("下区","Bottom"),"1080 × 960\n60 Hz","1080 × 960",
                 index==0?T("已连接","Connected"):T("其他电脑使用中","In use by another PC"),index==0?"#76EAD4":"#ffce89",index==0?T("释放","Release"):T("详情","Details"),index==0?"region-release":"details",index==0,index==0,index==0,index==0,false)).ToArray();
             var model=new DesktopDashboard(rows,false,true,false,true,null,false,"Disconnect all",true,true,false,[],0,T("上区 · 已连接","Top · Connected"),"",false,T("已选 1 路","1 selected"));
-            ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));
+            StartDashboardUpdates(new DesktopReply([receiver],Dashboard:model));
+            if (!statusTimer.IsEnabled || dashboard != model || operation is not null)
+                throw new InvalidOperationException("Initial dashboard must start polling without a blocking network refresh.");
+            statusTimer.Stop();
             CheckDiscoveryRows(receiver);
             if (OperatingSystem.IsWindows()) await CheckPairingDialogAsync(receiver);
             var entry=devices.Single();

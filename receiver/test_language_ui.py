@@ -100,6 +100,17 @@ def run(receiver, standby=False, dual=False, split_stacking=False):
             apply_state()
             assert root.winfo_containing(x + 5, y + 5) is player, "Standby covered the playing region"
             assert background.winfo_viewable(), "Keep a black background behind unused regions"
+            if parent["primary"]:
+                state["power_menu"] = dict(visible=True, selected=2, generation=1)
+                apply_state()
+                overlays = [widget for widget in descendants(root) if isinstance(widget, tk.Canvas)
+                            and widget.winfo_toplevel() is not root and widget.winfo_viewable()
+                            and text_items(widget, "power-osd")]
+                assert len(overlays) == 1, "Missing or duplicate power menu during split playback"
+                assert any("▶" in label and "取消" in label for label in text_items(overlays[0], "power-osd"))
+                del state["power_menu"]
+                apply_state()
+                assert not overlays[0].winfo_exists(), "Dismissed power menu still covers playback"
             state.update(sleeping_connectors=[name])
             apply_state()
             assert root.winfo_containing(x + 5, y + 5) is not player, "Sleep cover did not return"

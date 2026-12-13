@@ -1,4 +1,4 @@
 # Grant ScreenBridge receiver session users read-only (0440) access ONLY to trusted
 # ACPI power button evdev nodes — never keyboards, mice, touchpads, or touchscreens.
-SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="acpi", ATTRS{name}=="Power Button", ATTRS{phys}=="LNXPWRBN/*", ENV{ID_INPUT_MOUSE}!="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_TOUCHSCREEN}!="1", ENV{ID_INPUT_TABLET}!="1", GROUP="screenbridge-update", MODE="0440"
-SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="acpi", ATTRS{name}=="Power Button", ATTRS{phys}=="PNP0C0C/*", ENV{ID_INPUT_MOUSE}!="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_TOUCHSCREEN}!="1", ENV{ID_INPUT_TABLET}!="1", GROUP="screenbridge-update", MODE="0440"
+SUBSYSTEM=="input", KERNEL=="event*", SUBSYSTEMS=="acpi", KERNELS=="LNXPWRBN:*|PNP0C0C:*", ENV{.SCREENBRIDGE_ACPI_BUTTON}="1"
+ENV{.SCREENBRIDGE_ACPI_BUTTON}=="1", SUBSYSTEMS=="input", ATTRS{name}=="Power Button", ATTRS{phys}=="LNXPWRBN/button/input*|PNP0C0C/button/input*", ENV{ID_INPUT_KEYBOARD}!="1", ENV{ID_INPUT_MOUSE}!="1", ENV{ID_INPUT_TOUCHPAD}!="1", ENV{ID_INPUT_TOUCHSCREEN}!="1", ENV{ID_INPUT_TABLET}!="1", GROUP="screenbridge-update", MODE="0440"

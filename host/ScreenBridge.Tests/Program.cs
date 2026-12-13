@@ -220,6 +220,13 @@ static void TestDesktopCommandsDuringPoll()
         var primary = windowType.GetField("_client", fields)!;
         busy.SetValue(window, true);
         using var stop = new CancellationTokenSource();
+        var startupPending = windowType.GetField("_desktopRefreshPending", fields)!;
+        window.StartDesktopInventoryRefresh();
+        Require((bool)startupPending.GetValue(window)! && !(bool)waiting.GetValue(window)!,
+            "Startup must defer inventory work without blocking the command pipe during recovery.");
+        var snapshot = window.ExecuteDesktopCommand(new DesktopCommand("list"), stop.Token);
+        Require(snapshot.IsCompletedSuccessfully && snapshot.Result.Receivers?.Length == 1 && snapshot.Result.Dashboard is not null,
+            "The first cached snapshot must be available while reconnecting.");
         var focus = window.ExecuteDesktopCommand(new DesktopCommand("focus", "192.0.2.20", testReceiver.Fingerprint), stop.Token);
         Require(focus.IsCompletedSuccessfully && primary.GetValue(window) is null,
             "Focusing a receiver must complete during polling without changing its in-flight primary receiver.");
@@ -236,6 +243,9 @@ static void TestDesktopCommandsDuringPoll()
             Thread.Sleep(1);
         }
         Require(refresh.IsCanceled && !(bool)waiting.GetValue(window)!, "A cancelled refresh must release its place in the queue.");
+        var afterTimeout = window.ExecuteDesktopCommand(new DesktopCommand("list"), CancellationToken.None);
+        Require(afterTimeout.IsCompletedSuccessfully && afterTimeout.Result.Dashboard?.Dirty == true && (bool)startupPending.GetValue(window)!,
+            "Cancelling a queued refresh must preserve both cached updates and pending startup work.");
         busy.SetValue(window, false);
         Require((bool)windowType.GetMethod("ApplyPendingDesktopFocus", fields)!.Invoke(window, null)! && ReferenceEquals(testReceiver, primary.GetValue(window)),
             "The requested receiver must become primary when the poll finishes.");

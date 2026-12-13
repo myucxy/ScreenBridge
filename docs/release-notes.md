@@ -6,9 +6,9 @@
 
 ### 本版变更
 
-- Windows 控制端的显示布局页直接展示方案选择、另存为、重命名和删除。重连恢复、读取 Windows 排列和重置也可直接操作，覆盖草稿或删除方案前仍会请求确认。
-- 缩小、缩放百分比、放大和适配位于画布右下角。「适配」根据屏幕排列和工具栏大小选择合适的可见区域，滚轮以鼠标位置为中心缩放。
-- 底部一行提供选屏、四向微调、撤销、识别和应用。窄窗口使用紧凑按钮；悬停在选屏框上可查看完整屏名、分辨率和坐标。本次功能改动集中在 Windows 控制端，三个接收端随本版同步出包。
+- 修复 Wyse 3040 等 Debian 接收端无法读取机身电源键的问题。亮屏短按打开电源菜单，默认选中「取消」，熄屏短按唤醒。升级时自动刷新专用电源键设备。
+- 修复 Windows 登录时多屏恢复较慢，控制端提示「操作超时」后不再自动更新的问题。控制端打开后立即开始读取状态，后台独立完成初次设备探测和重连。
+- Android 接收端与 Windows 接收端预览版同步更新版本号，沿用原有配对和选屏方式。
 
 ### 下载与升级
 
@@ -23,15 +23,15 @@
 
 ### 验证范围和已知限制
 
-开发候选已在两台 Windows 上覆盖安装，界面与后台文件均已核对，原有连接计划逐份校验一致。中英文宽窄窗口均通过界面回归；另行测量了 1120 × 720、760 × 570、680 × 460 和 480 × 380 四种窗口尺寸。在 760 × 570 窗口中，默认画布为 664 × 361 DIP。以上为界面与安装验证；实际输出分辨率和播放路数仍取决于主机、接收端和网络。
+电源菜单适用于具备独立 ACPI 电源按键的设备。部分机型只能上报短按，建议使用快速双按确认。Windows 后台恢复多个屏幕仍可能需要时间。实际输出分辨率和播放路数取决于主机、接收端和网络。
 
 ## English
 
 ### Changes
 
-- The Windows display layout page now exposes the profile selector, Save as, Rename and Delete. Restore on reconnect, Read Windows layout and Reset layout also have direct controls. Replacing drafts and deleting profiles still require confirmation.
-- Zoom out, the zoom percentage, zoom in and Fit now sit in the bottom-right corner of the canvas. Fit chooses the available area that best accommodates the display arrangement and toolbar. Wheel zoom stays anchored at the pointer.
-- The bottom row contains the display picker, four nudge controls, Undo, Identify and Apply. Narrow windows use compact buttons; hovering over the picker reveals the full display name, resolution and coordinates. The feature changes are in the Windows controller; all three receiver packages are included in this release.
+- Restores physical power button access on Debian receivers such as the Wyse 3040. A short press opens the power menu with Cancel selected or wakes a sleeping display. Upgrades refresh dedicated power button devices automatically.
+- Fixes a Windows sign-in issue where slow multi-display recovery could leave the dashboard showing a timeout and stale connection counts. The dashboard starts reading status immediately while the host discovers receivers and restores streams in the background.
+- Android and the Windows receiver preview receive matching version updates and retain their existing pairing and display selection behavior.
 
 ### Downloads and upgrades
 
@@ -46,7 +46,7 @@ Upgrade the controller and receivers together. Disconnect streams and exit the o
 
 ### Verification and limitations
 
-Development candidates were installed over existing versions on two Windows PCs. The UI and backend files were checked, and the saved connection plans matched their pre-install contents. UI regression tests passed in Chinese and English at wide and narrow sizes. Layout measurements also covered 1120 × 720, 760 × 570, 680 × 460 and 480 × 380 windows. At 760 × 570, the default canvas measured 664 × 361 DIPs. These checks cover installation and the UI. Actual output modes and simultaneous streams still depend on the host, receiver and network.
+The menu requires a dedicated ACPI power button. Some devices only report short presses, so double-tap to confirm. Restoring multiple Windows displays can still take time. Actual output modes and simultaneous streams depend on the host, receiver and network.
 
 ## 校验与上游源码 · Verification and upstream source
 

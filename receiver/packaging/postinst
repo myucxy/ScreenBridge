@@ -41,7 +41,13 @@ if [ "$1" = "configure" ]; then
     if command -v udevadm >/dev/null 2>&1; then
         udevadm control --reload-rules >/dev/null 2>&1 || true
         udevadm trigger --subsystem-match=input --property-match=ID_INPUT_TOUCHSCREEN=1 >/dev/null 2>&1 || true
-        udevadm trigger --subsystem-match=input --action=change >/dev/null 2>&1 || true
+        for node in /sys/class/input/event*; do
+            [ -r "$node/device/phys" ] || continue
+            case "$(cat "$node/device/phys" 2>/dev/null || true)" in
+                LNXPWRBN/button/input*|PNP0C0C/button/input*)
+                    udevadm trigger --action=change "$node" || echo "ScreenBridge: unable to refresh $node" >&2 ;;
+            esac
+        done
     fi
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload >/dev/null 2>&1 || true
