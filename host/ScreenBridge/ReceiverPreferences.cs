@@ -47,7 +47,9 @@ sealed record ReceiverPreferences(OutputSelection[]? Selected = null, bool Resum
         try
         {
             var selected=plan.Calculate(parent.Current).Where(region=>region.Selected).ToArray();
-            if(selected.Length is <1 or >2||selected.Any(r=>!r.ModeSupported||r.Width>status.SplitWidthLimit||r.Height>status.SplitHeightLimit))return [];
+            if(selected.Length is <1 or >2||selected.Any(r=>!r.ModeSupported||
+                Math.Max(r.Width,r.Height)>Math.Max(status.SplitWidthLimit,status.SplitHeightLimit)||
+                Math.Min(r.Width,r.Height)>Math.Min(status.SplitWidthLimit,status.SplitHeightLimit)))return [];
             return selected.Select(r=>{
                 var mode=new Mode(r.Width,r.Height,plan.RegionRate(parent.Current.Rate));
                 return new DisplayInfo($"{parent.Connector}~{r.Id}",(int)Math.Round((double)parent.WidthMm*r.Width/parent.Current.Width),

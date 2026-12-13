@@ -19,12 +19,25 @@ public sealed partial class BoxClient
     internal async Task ClaimRegions(BoxStatus status, DisplayInfo[] targets,CancellationToken cancellation)
     {
         if(status.Config is not {} config || !targets.Any(item=>item.RegionId is not null))return;
-        var requested=targets.Where(item=>item.RegionId is not null).Select(item=>
-            _regionClaims.TryGetValue(item.Connector,out var existing)&&existing.RegionId==item.RegionId?existing:
-            new RegionTarget(item.Connector,item.RegionId!,Guid.NewGuid().ToString("N"))).ToArray();
+        var newlyCreated=new List<RegionTarget>();
+        var requested=targets.Where(item=>item.RegionId is not null).Select(item=>{
+            if(_regionClaims.TryGetValue(item.Connector,out var existing)&&existing.RegionId==item.RegionId)return existing;
+            var created=new RegionTarget(item.Connector,item.RegionId!,Guid.NewGuid().ToString("N"));
+            newlyCreated.Add(created);
+            return created;
+        }).ToArray();
         if(requested.All(item=>ClaimId(item.Connector)==item.ClaimId && status.Outputs?.Any(output=>!output.Occupied && output.Connector==item.Connector && output.State is "streaming" or "rendering_unverified")==true))return;
-        await Send<BoxStatus>(HttpMethod.Post,"/v5/regions/claim",new {config.Epoch,status.DisplayGeneration,regions=requested},cancellation);
-        foreach(var region in requested)_regionClaims[region.Connector]=region;
+        // Persist stable pending claim IDs before sending so a lost reply can retry or release idempotently.
+        foreach(var region in newlyCreated)_regionClaims[region.Connector]=region;
+        try
+        {
+            await Send<BoxStatus>(HttpMethod.Post,"/v5/regions/claim",new {config.Epoch,status.DisplayGeneration,regions=requested},cancellation);
+        }
+        catch(BoxRequestException)
+        {
+            foreach(var region in newlyCreated)_regionClaims.TryRemove(new KeyValuePair<string,RegionTarget>(region.Connector,region));
+            throw;
+        }
     }
 
     internal async Task ReleaseUnusedRegions(IEnumerable<string> retained,CancellationToken cancellation)

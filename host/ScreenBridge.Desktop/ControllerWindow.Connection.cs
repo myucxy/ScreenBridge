@@ -18,7 +18,7 @@ sealed partial class ControllerWindow
     WindowsSession? windowsSession;
     DisplayInfo? activeDisplay;
     Task? operation;
-    bool closing, readyToClose;
+    bool closing, readyToClose, hostInitialized;
 
     void ConfigureOperations()
     {
@@ -46,18 +46,30 @@ sealed partial class ControllerWindow
         Closing += async (_, e) =>
         {
             if (readyToClose) return;
+            if (e.CloseReason is WindowCloseReason.OSShutdown or WindowCloseReason.ApplicationShutdown)
+                exitRequested = true;
             if (desktopTray is not null && !exitRequested)
             {
                 e.Cancel = true;
                 Hide();
                 return;
             }
-            if (windowsSession is null && operation is null) return;
+            if (windowsSession is null && operation is null && pendingDrafts.Count == 0 && trialDecision is null) return;
             e.Cancel = true;
             if (closing) return;
             closing = true;
             statusTimer.Stop();
             scanCancellation?.Cancel();
+            if (trialDecision is { } activeTrial)
+            {
+                activeTrial.TrySetResult(false);
+                if (operation is { } trialOp)
+                {
+                    try { await trialOp.WaitAsync(TimeSpan.FromSeconds(5)); }
+                    catch (Exception error) when (error is TimeoutException or OperationCanceledException or IOException) { }
+                }
+            }
+            await FlushPendingDraftsAsync();
             if (windowsSession is { } session)
             {
                 try { await session.DisposeAsync(); }
@@ -111,7 +123,7 @@ sealed partial class ControllerWindow
     void SetOperationsEnabled()
     {
         var supported = OperatingSystem.IsWindows();
-        startHost.IsVisible = supported && windowsSession is null;
+        startHost.IsVisible = supported && windowsSession is null && (hostInitialized || DashboardLab || LayoutLab);
         var real = selected is { Example: false };
         var paired = selected is { Paired: true };
         var ready = supported && operation is null && scanCancellation is null && !closing;
@@ -223,13 +235,22 @@ sealed partial class ControllerWindow
 
     async Task StartConnectionHostAsync()
     {
-        if (windowsSession is not null) return;
+        if (windowsSession is not null) { hostInitialized = true; return; }
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
         try { windowsSession = await WindowsSession.OpenAsync(chinese, arguments.Contains("--test-profile"), arguments.Contains("--sign-in"), deadline.Token); }
         catch (FileNotFoundException)
         {
+            hostInitialized = true;
+            RenderDashboard();
             throw new InvalidOperationException(T("请使用包含 WindowsHost 的控制端构建。", "Use the controller build that includes WindowsHost."));
         }
+        catch
+        {
+            hostInitialized = true;
+            RenderDashboard();
+            throw;
+        }
+        hostInitialized = true;
         if (closing) return;
         ApplyDashboardReply(windowsSession.InitialReply);
         await SendDashboardAsync("refresh-all");
@@ -251,7 +272,12 @@ sealed partial class ControllerWindow
                 ApplyDashboardReply(reply);
             else if(reply is not null)session.ForgetPoll();
         }
-        catch (Exception error) when (error is IOException or System.Text.Json.JsonException or InvalidOperationException)
+        catch (DesktopCommandException error)
+        {
+            if (!closing && operation is null)
+                ShowOperationMessage(error.Message);
+        }
+        catch (Exception error) when (error is IOException or System.Text.Json.JsonException)
         {
             if (!closing && operation is null)
                 await RunOperation(() => Task.FromException(new IOException("Windows connection module stopped.", error)));

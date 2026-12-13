@@ -6,10 +6,10 @@
 
 ### 本版变更
 
-- Windows 控制端改用 Avalonia 界面。在一个窗口管理多台接收端、勾选显示器、保存默认方案和排列扩展屏。添加接收端时可手动输入 IP 或按需扫描，已匹配的设备会显示状态。
-- 「接收端设置」整合显示方向、熄屏和分屏。支持自定义行列比例、拖动分隔线、合并矩形区域和预览分辨率。
-- 已配对的电脑可以分别连接同一物理屏的空闲分区。接收端同步共享配置，影响现有连接的改动需要使用方确认。
-- 接收端根据实际显示模式和解码能力检查分区负载，分别提示可用通道、像素负载或码率限制。Debian 播放器增加首帧报告。Windows 在启用虚拟屏和切换显示模式后复查实体主屏及采集目标。
+- 修复 Debian 接收端在分区已连接后仍然黑屏的问题。播放时，待机遮罩会移到播放器后方，空闲区域继续显示黑色。
+- Windows 重新连接时按设备路径和采集标识核对虚拟屏，遇到短暂重编号会重试该输出。切换、取消和部分连接失败后回收闲置虚拟屏，保留仍在使用的兄弟分区。采集目标丢失与编码器启动失败分别提示。
+- 显示布局页把标题和方案合在一栏，扩大中间画布，统一下拉框与键盘操作。接收端设置直接展示「仅本机」与「共享分区」单选项，悬停或点击问号可查看区别。改动仍须提交，影响现有连接时沿用确认流程。
+- 改进共享布局的申请、恢复与状态同步，修复 Debian 接收端更新时的会话识别，并改进 Android 与 Windows 接收端的状态处理。
 
 ### 下载与升级
 
@@ -24,16 +24,16 @@
 
 ### 验证范围和已知限制
 
-开发阶段实测一台 Windows 同时连接两台 Android 和一台 Debian，共四路。双主机已验证分区申请、释放和布局请求。两台 Windows 在同一手机上长时间同时播放，以及部分双显卡设备上的主屏恢复，仍待更多实机验证。Android 当前最多两路，合计 20 Mbps。配置帧率不代表实际持续帧率。
+开发候选已在两台 Windows 上覆盖安装，保留原连接计划。Wyse 3040 实机验证了右侧分区跟随源端颜色变化，左侧空闲区域保持黑色。中英文宽窄窗口和 20 轮模拟分区切换、失败、重试及断开通过回归。两台 Windows 在同一手机上长时间同时播放，以及部分双显卡设备上的主屏恢复，仍待更多实机验证。
 
 ## English
 
 ### Changes
 
-- The Avalonia Windows controller brings receivers, display selection, saved plans and screen arrangement into one window. Enter an IP address or scan on demand. Previously paired devices are marked in the results.
-- Receiver settings now combine orientation, sleep and screen splitting. Set custom row and column weights, drag dividers, merge rectangles and preview the resulting resolutions.
-- Paired PCs can connect to free regions of the same panel independently. The receiver synchronizes shared settings and asks affected users to approve disruptive changes.
-- Receivers check actual display modes and decoder capacity, with separate messages for stream slots, pixel load and bitrate. The Debian player reports the first frame. Windows rechecks the physical primary and capture target after virtual display activation and mode changes.
+- Fixed a black screen on the Debian receiver after a region connected. The standby window now sits behind the player, keeping unused regions black.
+- Windows verifies the monitor path and capture ID on reconnect and retries the affected output after transient renumbering. Switching plans, cancellation and partial failures release unused virtual displays while preserving active sibling regions. Capture-target loss and encoder startup failures have distinct messages.
+- Display layout combines the title and profile selector, leaving more room for the canvas. Dropdown styling and keyboard controls are consistent across the controller. Receiver settings show **This PC only** and **Shared regions** directly, with help on hover or click. Changes still require submission and, when applicable, approval.
+- Improved shared-layout requests, recovery and state synchronization. Debian updates now identify the receiver session more precisely. Android and Windows receivers also received state-handling fixes.
 
 ### Downloads and upgrades
 
@@ -48,7 +48,7 @@ Upgrade the controller and receivers together. Disconnect streams and exit the o
 
 ### Verification and limitations
 
-Development testing included four simultaneous streams from one Windows PC to two Android devices and one Debian receiver. Two PCs exercised region claims, releases and layout requests. Sustained playback from two Windows PCs on one phone and primary display recovery on some dual-GPU laptops still need more device testing. Android currently supports up to two streams sharing 20 Mbps. Configured frame rates are targets.
+Development candidates were installed over existing versions on two Windows PCs, preserving their connection plans. On a Wyse 3040, the right region followed color changes on the source while the unused left region stayed black. Regression checks covered wide and narrow windows in both languages and 20 simulated cycles of switching regions, failure, retry and disconnect. Sustained playback from two Windows PCs on one phone and primary display recovery on some dual-GPU laptops still need more device testing.
 
 ## 校验与上游源码 · Verification and upstream source
 

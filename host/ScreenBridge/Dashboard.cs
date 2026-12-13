@@ -863,7 +863,7 @@ sealed partial class MainWindow
             return Task.CompletedTask;
         }));
         actions.Controls.Add(ToolBtn("一键准备 Windows","Prepare Windows",()=>PrepareWindows(SelectedLayout,installDriver:true),"PrepareWindows"));
-        var pair=ToolBtn("视频配对","Pair video",PairVideo);
+        var pair=ToolBtn("视频配对","Pair video",()=>PairVideo());
         actions.Controls.Add(pair);
         _receiverSettings.Add(pair);
         actions.Controls.Add(ToolBtn("串流日志","Streaming log",()=>{
@@ -1638,11 +1638,15 @@ sealed partial class MainWindow
         _powerDelivery.Forget(address);
         _unifiedConnectErrors.Remove(address);
         _lastReceiverProbe.Remove(address);
+        _pendingRotationResumes.Remove(address);
+        _releasedRegions.Remove(address);
+        _temporaryRegions.Remove(address);
         if(_receiverFilter==address)_receiverFilter=null;
         if(_expandedRowAddress==address){_expandedRowAddress=null;_expandedDisplay=null;}
         if(_outputControllers.Remove(address,out var controller))controller.Dispose();
         if(_pairedReceivers.Remove(address,out var client))
         {
+            _pendingRotations.Remove(client);
             if(_client==client)_client=null;
             client.Dispose();
         }

@@ -1,4 +1,6 @@
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
+using Avalonia.Input;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -174,12 +176,18 @@ sealed partial class ControllerWindow
             async Task Snapshot(string suffix)
             {
                 await Task.Delay(190);
+                foreach (var selector in this.GetVisualDescendants().OfType<ComboBox>().Where(c => c.IsEffectivelyVisible))
+                {
+                    if (selector.Bounds.Height < 32 || selector.CornerRadius.TopLeft != 8 || selector.Background?.ToString() != "#ff192e47")
+                        throw new InvalidOperationException($"Unexpected selector metrics or color: {selector.Bounds}, {selector.Background}");
+                }
                 if(capture<0||capture+1>=arguments.Length)return;
                 using var image=new Avalonia.Media.Imaging.RenderTargetBitmap(Avalonia.PixelSize.FromSize(ClientSize,RenderScaling),new Avalonia.Vector(96*RenderScaling,96*RenderScaling));
                 image.Render(this);var path=arguments[capture+1];image.Save(Path.Combine(Path.GetDirectoryName(path)??"",Path.GetFileNameWithoutExtension(path)+suffix+".png"));
             }
             await Snapshot("-device");
             if(narrow!=arguments.Contains("--narrow"))throw new InvalidOperationException("Unexpected responsive layout");
+            await VerifyDisplayLayoutAsync(Snapshot);
             var freeRow=rows[1] with{Checkable=true,Available=true,Status="Ready",Action="region-connect"};
             var freeReceiver=receiver with{Outputs=[receiver.Outputs[0]]};
             ApplyDashboardReply(new DesktopReply([freeReceiver],Dashboard:model with{Rows=[rows[0],freeRow]}));
@@ -242,6 +250,10 @@ sealed partial class ControllerWindow
             if(groupsShown.Count!=0||!emptyPanel.IsEffectivelyVisible||connectPlan.IsVisible)throw new InvalidOperationException("First-use view unavailable");
             await Snapshot("-first");
             ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));await FocusReceiverAsync(devices.Single());
+            UpdateLayout();
+            await Task.Delay(50);
+            if(!narrow && (listScroll.Bounds.Width<250 || planScroll.Bounds.X<listScroll.Bounds.Right-1))
+                throw new InvalidOperationException($"Display list overlapped by plan panel (list={listScroll.Bounds}, plan={planScroll.Bounds})");
             desktopSettings=new DesktopSettings(chinese?"zh-CN":"en",false,true,true,"ScreenBridge",testAddress,testIdentity,false,"balanced",false,120,true,false,true,"","",true,false,"0.4.3-desktop.7","",false,null,false,null,[],null);
             workspace.Content=BuildSettingsPage(()=>{});
             foreach(var index in new[]{0,3,1,2})
@@ -249,11 +261,15 @@ sealed partial class ControllerWindow
                 await ChooseSettingsTab(index);
                 if(settingsPage?.Content is not Avalonia.Controls.StackPanel {Children.Count:>0}||settingsTabs.Count(tab=>Equals(tab.Background,SelectedBrush))!=1 || !Equals(settingsTabs[index].Background,SelectedBrush))
                     throw new InvalidOperationException("Settings navigation lost selected section");
-                if(index is 0 or 3 && !narrow)await Snapshot("-settings-"+index);
+                await Snapshot("-settings-"+index);
             }
             workspace.Content=dashboardPage;
             await VerifyReceiverWorkspaceAsync(Snapshot);
             ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));await FocusReceiverAsync(devices.Single());
+            UpdateLayout();
+            await Task.Delay(50);
+            if(!narrow && (listScroll.Bounds.Width<250 || planScroll.Bounds.X<listScroll.Bounds.Right-1))
+                throw new InvalidOperationException($"Display list overlapped by plan panel (list={listScroll.Bounds}, plan={planScroll.Bounds})");
             var other=physical with {Connector="DP-2",Current=new Mode(2560,1440,60),EdidSha256="other"};
             var localDraft=DisplaySplitPlan.Create(physical,1,3);
             ApplyDashboardReply(new DesktopReply([receiver with {Displays=[physical,other],SavedPlans=[localDraft]}],Dashboard:model));
@@ -281,10 +297,59 @@ sealed partial class ControllerWindow
             if(visibleRows.Count!=3||receiver.Config?.Layouts?[0].Plan.Slots.Length!=2)throw new InvalidOperationException("Local draft modified the published layout");
             ApplyDashboardReply(new DesktopReply([receiver with {Config=config with {Revision=2,Name="Remote edit"}}],Dashboard:model));
             if(string.IsNullOrEmpty(sharedNotice.Text)||applySplitPlan.IsEnabled)throw new InvalidOperationException("Stale editor did not block publishing");
-            File.WriteAllText(report,"PASS: dashboard, paired scan labels and new receiver actions, visible pairing digits on Windows, retry isolation, filters, unified device editor, inline confirmation, rotation and timeout, two same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
+            File.WriteAllText(report,"PASS: dashboard, pairing, retry isolation, filters, display layout canvas and dropdown keyboard controls, receiver editor, region access radios and help, approval, rotation, same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
         }
         catch(Exception error){File.WriteAllText(report,error.ToString());Environment.ExitCode=1;}
         finally {Close();}
+    }
+
+    async Task VerifyDisplayLayoutAsync(Func<string,Task> snapshot)
+    {
+        var previous = workspace.Content;
+        topologyPage ??= BuildDisplayLayoutPage();
+        workspace.Content = topologyPage;
+        RenderReceiverNavigation();
+        var longName = T("办公室 · 主机与会议室副屏的扩展排列方案", "Office · Extended layout for the workstation and meeting room displays");
+        DesktopLayoutTile[] tiles = [new("local", "1", T("主显示器", "Main display"), "", 0, 0, 1920, 1080, true, true),
+            new("right", "2", T("会议室 · 右区", "Meeting room · Right region"), "", 1920, 0, 960, 1080, false, false)];
+        try
+        {
+            ShowTopology(new(tiles, [new("office", longName), new("home", T("家庭", "Home"))], "office", true, false, null), true);
+            topologyCanvas.SelectTile("right");
+            UpdateLayout();
+            if (topologyCanvas.Bounds.Height < ClientSize.Height * .54 || topologyCanvas.Bounds.Width < 420 || topologyTilePicker.SelectedIndex != 1 || topologyStatus.IsVisible)
+                throw new InvalidOperationException($"Insufficient display layout space or stale selection: canvas {topologyCanvas.Bounds}, window {ClientSize}");
+            await snapshot("-layout");
+            topologyProfiles.Focus(NavigationMethod.Tab);
+            void KeyPress(Key key, KeyModifiers modifiers = KeyModifiers.None) => topologyProfiles.RaiseEvent(
+                new KeyEventArgs { RoutedEvent = InputElement.KeyDownEvent, Key = key, KeyModifiers = modifiers });
+            KeyPress(Key.Down, KeyModifiers.Alt);
+            await Task.Delay(90);
+            var popup = topologyProfiles.GetVisualDescendants().OfType<Popup>().Single();
+            if (!topologyProfiles.IsDropDownOpen || popup.Child is not Border border || border.Background?.ToString() != "#ff112239" ||
+                topologyProfiles.ContainerFromIndex(0) is not ComboBoxItem { IsSelected: true } option || option.Bounds.Height < 32)
+                throw new InvalidOperationException($"Profile dropdown did not show themed selection: {popup.Child}, {(popup.Child as Border)?.Background}");
+            var capture = Array.IndexOf(arguments, "--snapshot");
+            if (capture >= 0 && capture + 1 < arguments.Length)
+            {
+                using var image = new Avalonia.Media.Imaging.RenderTargetBitmap(Avalonia.PixelSize.FromSize(border.Bounds.Size, RenderScaling), new Avalonia.Vector(96 * RenderScaling, 96 * RenderScaling));
+                image.Render(border);
+                image.Save(Path.ChangeExtension(arguments[capture + 1], ".dropdown.png"));
+            }
+            KeyPress(Key.Escape);
+            if (topologyProfiles.IsDropDownOpen || topologyProfiles.SelectedIndex != 0) throw new InvalidOperationException("Esc changed the saved profile");
+            KeyPress(Key.Down);
+            if (topologyProfiles.SelectedIndex != 1) throw new InvalidOperationException("Arrow selection failed");
+            KeyPress(Key.Up);
+            KeyPress(Key.Enter);
+            KeyPress(Key.Enter);
+            if (topologyProfiles.IsDropDownOpen || topologyProfiles.SelectedIndex != 0) throw new InvalidOperationException("Enter did not confirm the selected profile");
+            topologyCanvas.NudgeSelected(10, 0);
+            if (!topologyDirty.IsVisible || !topologyUndo.IsEnabled || !topologyApply.IsEnabled) throw new InvalidOperationException("Nudging lost the draft indicator or actions");
+            topologyCanvas.Undo();
+            if (topologyDirty.IsVisible) throw new InvalidOperationException("Undo retained the draft indicator");
+        }
+        finally { topologyProfiles.IsDropDownOpen = false; workspace.Content = previous; RenderReceiverNavigation(); }
     }
 
     async Task VerifyReceiverWorkspaceAsync(Func<string,Task> snapshot)
@@ -303,6 +368,7 @@ sealed partial class ControllerWindow
         var originalContent=workspace.Content;
         await OpenReceiverSettingsAsync(devices.Single(),source.Model.Panel,source.Details);
         ApplyDashboardReply(State(device));
+        if(scopeSelector.IsEffectivelyVisible)throw new InvalidOperationException("A whole display should not offer region access");
         if(workspace.Content!=originalContent||displayPage.IsVisible||!settingsWorkspace.IsVisible||activeDisplay?.Connector!="DP-2"||OwnedWindows.Count!=0)
             throw new InvalidOperationException("Device details did not open the exact parent inline");
         columnRatio.Text="1:1";
@@ -311,8 +377,28 @@ sealed partial class ControllerWindow
         ApplyDashboardReply(State(device with{Config=capable}));
         if(!sharedLayout || !applySplitPlan.IsEnabled || MakeRequest(ChangeKind.Layout,EditorReceiver!)?.Action!="config-request" ||
             !Equals(applySplitPlan.Content,T("请求更改","Request change")))throw new InvalidOperationException("Occupied display must require the current user's approval");
+        if(!scopeSelector.IsEffectivelyVisible || sharedScope.IsChecked!=true || privateScope.IsChecked!=false)
+            throw new InvalidOperationException("Region access did not show exactly one saved choice");
+        new Avalonia.Controls.Automation.Peers.RadioButtonAutomationPeer(privateScope).Select();
+        if(sharedLayout || privateScope.IsChecked!=true || sharedScope.IsChecked!=false || pendingChange!=null ||
+           MakeRequest(ChangeKind.Layout,EditorReceiver!) is not {Action:"config-request",Value:true})
+            throw new InvalidOperationException("Choosing private access must change only the draft and preserve owner approval");
+        privateScope.RaiseEvent(new KeyEventArgs{RoutedEvent=InputElement.KeyDownEvent,Key=Key.Right});
+        if(!sharedLayout || privateScope.IsChecked!=false || sharedScope.IsChecked!=true || pendingChange!=null)
+            throw new InvalidOperationException("Keyboard selection lost mutual exclusion or submitted a draft");
+        if(ToolTip.GetTip(scopeHelp) is not TextBlock hover || scopeHelp.Flyout is not Flyout {Content:TextBlock explanation} help ||
+            hover.Text!=explanation.Text || hover.MaxWidth>340 || !scopeHelp.Focusable)
+            throw new InvalidOperationException("Mouse and keyboard region access help diverged");
+        scopeHelp.Focus(NavigationMethod.Pointer);
+        await snapshot("-region-access");
+        ToolTip.SetIsOpen(scopeHelp,true);
+        help.ShowAt(scopeHelp); await Task.Delay(70);
+        if(!help.IsOpen || ToolTip.GetTip(scopeHelp)!=null || ToolTip.GetIsOpen(scopeHelp))throw new InvalidOperationException("Region access help overlapped its hover tip");
+        help.Hide();
         var pending=new LayoutChange("review","DP-2","pending",plan,false,false,true,false,1,["DP-2~1","DP-2~2"],["DP-2"],0,60,["DP-2~1","DP-2~2"]);
         ApplyDashboardReply(State(device with{Config=capable with {Changes=[pending]},Outputs=[new("DP-2","streaming",null,false)]}));
+        if(privateScope.IsEffectivelyEnabled || sharedScope.IsEffectivelyEnabled || !scopeHelp.IsEffectivelyEnabled)
+            throw new InvalidOperationException("Pending approval must lock the choices but keep help available");
         if(!changeBar.IsVisible||applySplitPlan.IsEnabled||!changeBar.GetLogicalDescendants().OfType<Button>().Any(b=>Equals(b.Content,T("同意并重连","Allow & reconnect"))))throw new InvalidOperationException("Missing owner consent");
         var restore=changeBar.GetLogicalDescendants().OfType<CheckBox>().ToArray();
         if(restore.Length!=2)throw new InvalidOperationException("Missing reconnect choices");
@@ -329,7 +415,7 @@ sealed partial class ControllerWindow
         if(plan?.Slots.Length!=4 || !validForPlayback || !sharedLayout || !applySplitPlan.IsEnabled)throw new InvalidOperationException("Independent grid incorrectly limited to two enabled regions");
         await snapshot("-four");
         columnRatio.Text="1:2";rowRatio.Text="1";ApplyDashboardReply(State(device));
-        await SetShare(true);await ReviewChange(ChangeKind.Layout);
+        SetShare(true);await ReviewChange(ChangeKind.Layout);
         if(!layoutNotice.IsVisible||layoutBar.IsVisible||pendingChange?.Command?.Action!="config-publish"||OwnedWindows.Count!=0)throw new InvalidOperationException("Missing inline publish preview");
         await snapshot("-publish");
         ApplyDashboardReply(State(device with{Outputs=[new("DP-1~1","in_use",null,true)]}));

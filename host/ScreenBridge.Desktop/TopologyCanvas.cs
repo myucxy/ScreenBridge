@@ -42,6 +42,29 @@ sealed class TopologyCanvas : Control
     internal DesktopDisplayPosition[] Positions() => tiles.Where(tile => !tile.Physical)
         .Select(tile => new DesktopDisplayPosition(tile.Id, tile.X, tile.Y)).ToArray();
 
+    internal DesktopLayoutTile? SelectedTile => selection;
+
+    internal void SelectTile(string? id)
+    {
+        selection = id is null ? null : tiles.FirstOrDefault(tile => tile.Id == id);
+        SelectionChanged?.Invoke(selection);
+        InvalidateVisual();
+    }
+
+    internal bool NudgeSelected(int dx, int dy)
+    {
+        if (captured != null || selection is not { Physical: false } source) return false;
+        var nx = Math.Clamp(source.X + dx, -32768, 32768);
+        var ny = Math.Clamp(source.Y + dy, -32768, 32768);
+        if (nx == source.X && ny == source.Y) return false;
+        history.Push(source);
+        tiles[Array.IndexOf(tiles, source)] = selection = source with { X = nx, Y = ny };
+        SelectionChanged?.Invoke(selection);
+        PositionChanged?.Invoke();
+        InvalidateVisual();
+        return true;
+    }
+
     internal void Undo()
     {
         if(!history.TryPop(out var old))return;
@@ -154,8 +177,10 @@ sealed class TopologyCanvas : Control
             if (ghost is null && Math.Abs(delta.X) + Math.Abs(delta.Y) < 3) return;
             var scale = View().Scale;
             var other = tiles.Where(tile => tile.Id != source.Id).Select(tile => new DisplayRect(tile.X, tile.Y, tile.Width, tile.Height)).ToArray();
-            ghost = DisplayTopologyEngine.SnapDrag(source.X + (int)Math.Round(delta.X / scale), source.Y + (int)Math.Round(delta.Y / scale),
-                source.Width, source.Height, other, scale);
+            var rawX = Math.Clamp(source.X + (int)Math.Round(delta.X / scale), -32768, 32768);
+            var rawY = Math.Clamp(source.Y + (int)Math.Round(delta.Y / scale), -32768, 32768);
+            var snapped = DisplayTopologyEngine.SnapDrag(rawX, rawY, source.Width, source.Height, other, scale);
+            ghost = snapped with { X = Math.Clamp(snapped.X, -32768, 32768), Y = Math.Clamp(snapped.Y, -32768, 32768) };
         }
         else
         {
@@ -169,13 +194,18 @@ sealed class TopologyCanvas : Control
     {
         base.OnPointerReleased(e);
         if (captured != e.Pointer) return;
-        if (moving is { } source && ghost is { } snapped && (source.X != snapped.X || source.Y != snapped.Y))
+        if (moving is { } source && ghost is { } snapped)
         {
-            history.Push(source);
-            selection = source with { X = snapped.X, Y = snapped.Y };
-            tiles[Array.IndexOf(tiles, source)] = selection;
-            SelectionChanged?.Invoke(selection);
-            PositionChanged?.Invoke();
+            var clampedX = Math.Clamp(snapped.X, -32768, 32768);
+            var clampedY = Math.Clamp(snapped.Y, -32768, 32768);
+            if (source.X != clampedX || source.Y != clampedY)
+            {
+                history.Push(source);
+                selection = source with { X = clampedX, Y = clampedY };
+                tiles[Array.IndexOf(tiles, source)] = selection;
+                SelectionChanged?.Invoke(selection);
+                PositionChanged?.Invoke();
+            }
         }
         ClearDrag();
     }

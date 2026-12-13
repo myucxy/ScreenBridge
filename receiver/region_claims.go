@@ -69,8 +69,12 @@ func (a *Agent) publishedDisplaysLocked() map[string]Display {
 }
 
 func (a *Agent) changeClaimsLocked(w http.ResponseWriter, r *http.Request, owner string, edit configEdit, release bool) {
+	if len(edit.Regions) == 0 || len(edit.Regions) > splitMaxSlots {
+		fail(w, 422, "INVALID_REQUEST")
+		return
+	}
 	lease := a.leases[owner]
-	if lease == nil || !a.isSharedRequest(r) || len(edit.Regions) == 0 || len(edit.Regions) > splitMaxSlots {
+	if lease == nil || !a.isSharedRequest(r) {
 		fail(w, 409, "SESSION_EXPIRED")
 		return
 	}
@@ -211,7 +215,7 @@ func (a *Agent) checkPublishedLocked(connector string, profile Profile) (Profile
 			continue
 		}
 		if _, reserved := a.claims[name]; !reserved {
-			account(session.display.Current, session.Profile.Bitrate)
+			account(Mode{session.Profile.Width, session.Profile.Height, float64(session.Profile.FPS)}, session.Profile.Bitrate)
 		}
 	}
 	// Reconnection holds count against the same decoder pool as live claims.

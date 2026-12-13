@@ -17,16 +17,26 @@ sealed partial class ControllerWindow
 
     Task<bool> ConfirmAsync(string title, string description) => ConfirmSettingsAsync(title, description);
 
-    Grid DiscoveryResultRow(ReceiverDiscovery.Candidate device, Action<ReceiverDiscovery.Candidate> select)
+    Grid DiscoveryResultRow(ReceiverDiscovery.Candidate device, Action<ReceiverDiscovery.Candidate> select, Func<ReceiverDiscovery.Candidate, Task>? relocate = null)
     {
         var description = Hint($"{device.Address} · {PlatformName(device.Platform ?? "")}");
         description.VerticalAlignment = VerticalAlignment.Center;
-        var saved = devices.Any(entry => entry.Paired && device.MatchesSavedIdentity(entry.Fingerprint, entry.DeviceId));
+        var matched = devices.FirstOrDefault(entry => entry.Paired && device.MatchesSavedIdentity(entry.Fingerprint, entry.DeviceId));
         Control trailing;
-        if (saved)
+        if (matched is not null && !string.Equals(matched.Address, device.Address.ToString(), StringComparison.Ordinal) && relocate is not null && OperatingSystem.IsWindows())
+        {
+            trailing = Action(T("更新地址", "Update address"), () => relocate(device));
+        }
+        else if (matched is not null)
         {
             var status = Label(13, AccentBrush, true);
             status.Text = T("已匹配", "Paired");
+            trailing = status;
+        }
+        else if (!device.CanPair)
+        {
+            var status = Label(13, WarningBrush, false);
+            status.Text = T("需升级", "Update required");
             trailing = status;
         }
         else
@@ -97,10 +107,11 @@ sealed partial class ControllerWindow
         } });
         var boxPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var box in boxes) boxPanel.Children.Add(box);
+        var backFromCode = Action(T("返回", "Back"), BackAsync);
         var codePage = Card(new StackPanel { Spacing = 10, Children =
         {
             targetLabel, Section(T("六位配对码", "Six-digit pairing code")), boxPanel, pairingStatus,
-            Buttons(Action(T("返回", "Back"), BackAsync), complete)
+            Buttons(backFromCode, complete)
         } });
         Open(cancel, T("取消", "Cancel"), CloseOrCancelAsync);
         Open(manualMatch, T("匹配", "Match"), MatchManuallyAsync);
@@ -196,12 +207,56 @@ sealed partial class ControllerWindow
             var text = ip.Text?.Trim();
             if (!IPAddress.TryParse(text, out var address) || address.AddressFamily != AddressFamily.InterNetwork || address.ToString() != text)
             {
-                ipError.Text=T("请输入完整的 IPv4 地址，例如 192.0.2.18。", "Enter a complete IPv4 address, for example 192.0.2.18.");ipError.IsVisible=true;
+                ipError.Text=T("请输入完整的 IPv4 地址，例如 192.168.9.18。", "Enter a complete IPv4 address, for example 192.168.9.18.");ipError.IsVisible=true;
                 ip.Focus();
                 return;
             }
-            if (OperatingSystem.IsWindows()) PrepareCode(address, null);
-            else if (await ReceiverDiscovery.Probe(address, CancellationToken.None) is { } found) SelectDiscovery(found);
+            manualMatch.IsEnabled = scan.IsEnabled = ip.IsEnabled = false;
+            ipError.Foreground = MutedBrush;
+            ipError.Text = T("正在查找接收端…", "Checking receiver…");
+            ipError.IsVisible = true;
+            try
+            {
+                using var probeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                var found = await ReceiverDiscovery.Probe(address, probeTimeout.Token);
+                if (found is null)
+                {
+                    ipError.Foreground = WarningBrush;
+                    ipError.Text = T("接收端未响应，请确认接收端已开启且与本机在同一局域网。", "The receiver did not respond. Verify it is open on the same local network.");
+                    ipError.IsVisible = true;
+                    ip.Focus();
+                    return;
+                }
+                if (OperatingSystem.IsWindows())
+                {
+                    if (!found.CanPair)
+                    {
+                        ipError.Foreground = WarningBrush;
+                        ipError.Text = T("请先升级接收端，再使用六位码配对。", "Update the receiver to use six-digit pairing.");
+                        ipError.IsVisible = true;
+                        ip.Focus();
+                        return;
+                    }
+                    ipError.IsVisible = false;
+                    PrepareCode(address, found);
+                }
+                else
+                {
+                    ipError.IsVisible = false;
+                    SelectDiscovery(found);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                ipError.Foreground = WarningBrush;
+                ipError.Text = T("连接接收端超时，请检查地址和防火墙设置。", "Timed out reaching the receiver. Check the address and firewall.");
+                ipError.IsVisible = true;
+                ip.Focus();
+            }
+            finally
+            {
+                manualMatch.IsEnabled = scan.IsEnabled = ip.IsEnabled = true;
+            }
         }
 
         void SelectDiscovery(ReceiverDiscovery.Candidate candidate)
@@ -223,6 +278,7 @@ sealed partial class ControllerWindow
             ResetCode();
             page.Content = codePage;
             targetLabel.Text = $"{address}{(candidate is null ? "" : $" · {PlatformName(candidate.Platform ?? "")}")}";
+            pairingStatus.Foreground = MutedBrush;
             pairingStatus.Text = T("输入接收端显示的六位配对码。", "Enter the six-digit code shown on the receiver.");
             boxes[0].Focus();
         }
@@ -239,47 +295,110 @@ sealed partial class ControllerWindow
             void AddResult(ReceiverDiscovery.Candidate device)
             {
                 if (scanning != run || run.IsCancellationRequested || !reported.Add(ReceiverKey(device))) return;
-                results.Children.Add(DiscoveryResultRow(device, SelectDiscovery));
+                results.Children.Add(DiscoveryResultRow(device, SelectDiscovery, RelocatePairedAsync));
             }
             try
             {
                 var found = await discover(run.Token, new Progress<ReceiverDiscovery.Candidate>(AddResult));
                 foreach (var device in found) AddResult(device);
-                scanStatus.Text = T($"发现 {reported.Count} 台接收端。", $"Found {reported.Count} receivers.");
+                scanStatus.Text = reported.Count == 0
+                    ? T("未发现接收端。请确认与本机在同一局域网，或改用手动输入 IP。", "No receivers found. Check that both devices share a LAN, or enter the IP manually.")
+                    : T($"发现 {reported.Count} 台接收端。", $"Found {reported.Count} receivers.");
             }
             catch (OperationCanceledException) { scanStatus.Text = T("扫描已停止。", "Scan stopped."); }
             catch (System.Net.NetworkInformation.NetworkInformationException) { scanStatus.Text = T("无法读取网络接口。", "Could not read network interfaces."); }
             finally { rescan.Content = T("重新扫描", "Scan again"); scanning = null; }
         }
 
+        async Task RelocatePairedAsync(ReceiverDiscovery.Candidate candidate)
+        {
+            if (pairing is not null || windowsSession is null || operation is not null || closing) return;
+            scanning?.Cancel();
+            using var run = new CancellationTokenSource();
+            pairing = run;
+            scanStatus.Text = T($"正在将已配对接收端地址更新为 {candidate.Address}…", $"Updating paired receiver address to {candidate.Address}…");
+            try
+            {
+                ReceiverEntry? updated = null;
+                await RunOperation(async () =>
+                {
+                    var reply = await windowsSession!.SendAsync(new DesktopCommand("open-paired", candidate.Address.ToString(),
+                        candidate.Fingerprint, candidate.DeviceId), run.Token);
+                    if (reply.Receiver is not { } receiver) throw new IOException(T("未返回更新后的接收端信息。", "The host did not return the updated receiver."));
+                    ApplyDashboardReply(reply);
+                    updated = devices.FirstOrDefault(entry => entry.Paired && StringComparer.OrdinalIgnoreCase.Equals(entry.Fingerprint, receiver.Fingerprint));
+                });
+                if (updated is not null)
+                {
+                    pairing = null;
+                    dialog.Close(updated);
+                }
+                else if (!string.IsNullOrEmpty(dashboardStatus.Text))
+                {
+                    scanStatus.Text = dashboardStatus.Text;
+                }
+            }
+            catch (OperationCanceledException) { scanStatus.Text = T("已取消更新地址。", "Address update canceled."); }
+            finally { pairing = null; }
+        }
+
         async Task PairAsync()
         {
-            if (target is null || pairing is not null || windowsSession is not { } session || Code().Length != boxes.Length) return;
+            if (target is null || pairing is not null || windowsSession is null || operation is not null || closing || Code().Length != boxes.Length) return;
             using var run = new CancellationTokenSource();
             pairing = run;
             var digits = Code();
-            ResetCode();
             foreach (var box in boxes) box.IsEnabled = false;
+            backFromCode.IsEnabled = false;
+            complete.IsEnabled = false;
+            pairingStatus.Foreground = MutedBrush;
             pairingStatus.Text = T("正在配对…", "Pairing…");
             try
             {
                 var candidate = selectedCandidate ?? await ReceiverDiscovery.Probe(target, run.Token);
-                if (candidate is null) { pairingStatus.Text = T("接收端未响应。", "The receiver did not respond."); return; }
-                if (!candidate.CanPair) { pairingStatus.Text = T("请先升级接收端，再使用六位码配对。", "Update the receiver to use six-digit pairing."); return; }
+                if (candidate is null) { pairingStatus.Foreground = WarningBrush; pairingStatus.Text = T("接收端未响应。", "The receiver did not respond."); return; }
+                if (!candidate.CanPair) { pairingStatus.Foreground = WarningBrush; pairingStatus.Text = T("请先升级接收端，再使用六位码配对。", "Update the receiver to use six-digit pairing."); return; }
                 run.Token.ThrowIfCancellationRequested();
-                var reply = await session.SendAsync(new DesktopCommand("pair", target.ToString(),
-                    candidate.Fingerprint, candidate.DeviceId, Code: digits));
-                if (reply.Receiver is not { } receiver) throw new IOException(T("配对未返回接收端。", "Pairing did not return the receiver."));
-                ApplyDashboardReply(reply);
-                pairing = null;
-                dialog.Close(devices.First(entry => entry.Paired && entry.Fingerprint == receiver.Fingerprint));
+                ReceiverEntry? pairedEntry = null;
+                string? failure = null;
+                await RunOperation(async () =>
+                {
+                    try
+                    {
+                        var reply = await windowsSession!.SendAsync(new DesktopCommand("pair", target.ToString(),
+                            candidate.Fingerprint, candidate.DeviceId, Code: digits), run.Token);
+                        if (reply.Receiver is not { } receiver) throw new IOException(T("配对未返回接收端。", "Pairing did not return the receiver."));
+                        ApplyDashboardReply(reply);
+                        pairedEntry = devices.FirstOrDefault(entry => entry.Paired && StringComparer.OrdinalIgnoreCase.Equals(entry.Fingerprint, receiver.Fingerprint));
+                    }
+                    catch (OperationCanceledException) { failure = T("配对已取消。", "Pairing was canceled."); }
+                    catch (DesktopCommandException error) { ResetCode(); failure = error.Message; }
+                    catch (Exception error) when (error is IOException or System.Text.Json.JsonException)
+                    {
+                        failure = T("Windows 连接模块已断开，请重新加载后再试。", "The Windows connection module disconnected. Reload and try again.");
+                        throw;
+                    }
+                });
+                if (pairedEntry is not null)
+                {
+                    ResetCode();
+                    pairing = null;
+                    dialog.Close(pairedEntry);
+                }
+                else if (failure is not null)
+                {
+                    pairingStatus.Foreground = WarningBrush;
+                    pairingStatus.Text = failure;
+                }
             }
-            catch (OperationCanceledException) { pairingStatus.Text = T("配对已取消。", "Pairing was canceled."); }
-            catch (Exception error) when (error is InvalidOperationException or IOException or System.Text.Json.JsonException) { pairingStatus.Text = error.Message; }
+            catch (OperationCanceledException) { pairingStatus.Foreground = MutedBrush; pairingStatus.Text = T("配对已取消。", "Pairing was canceled."); }
+            catch (Exception error) when (error is InvalidOperationException or IOException or System.Text.Json.JsonException) { pairingStatus.Foreground = WarningBrush; pairingStatus.Text = error.Message; }
             finally
             {
                 pairing = null;
+                backFromCode.IsEnabled = true;
                 foreach (var box in boxes) box.IsEnabled = true;
+                complete.IsEnabled = Code().Length == boxes.Length;
                 if (dialog.IsVisible) boxes[0].Focus();
             }
         }

@@ -229,16 +229,14 @@ static partial class WindowsDisplay
 
     internal static bool DetachVirtualDisplay(Target target)
     {
-        var live = FindVirtualDisplays().FirstOrDefault(screen =>
-            (!string.IsNullOrWhiteSpace(target.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(screen.MonitorId, target.MonitorId)) ||
-            StringComparer.OrdinalIgnoreCase.Equals(screen.Name, target.Name));
+        var live = UniqueSecondary(target, FindVirtualDisplays(useCache:false));
         if (live is null) return false;
         var mode=EmptyMode();
         mode.Fields=0x20|0x80000|0x100000;
         const uint updateRegistryAndStage=0x10000001;
         var changed = ChangeDisplaySettingsEx(live.Name,ref mode,IntPtr.Zero,updateRegistryAndStage,IntPtr.Zero)==0&&
             ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)==0;
-        InvalidateDisplayCache();
+        MultiDisplay.InvalidateTopologyCache();
         return changed &&
             FindVirtualDisplays(useCache: false).All(screen=>!string.IsNullOrWhiteSpace(live.MonitorId)
                 ? !StringComparer.OrdinalIgnoreCase.Equals(screen.MonitorId,live.MonitorId)
@@ -562,11 +560,11 @@ static partial class WindowsDisplay
                 target.Width=live.Width;
                 target.Height=live.Height;
                 target.Frequency=live.Frequency;
+                var isBatchPath=batchPaths is {Count:>0} && MonitorId(item.DeviceName) is {} path && batchPaths.Contains(path);
                 // A position-only commit reloads disabled registry modes on newly
                 // activated paths. Stage their live sizes with the position as well.
-                target.Fields=batchPaths is {Count:>0} && MonitorId(item.DeviceName) is {} path && batchPaths.Contains(path)
-                    ? dmPosition|dmPelsWidth|dmPelsHeight|dmDisplayFrequency : dmPosition;
-                if(needsPos&&ChangeDisplaySettingsEx(item.DeviceName,ref target,IntPtr.Zero,cdsTest,IntPtr.Zero)!=0)
+                target.Fields=isBatchPath ? dmPosition|dmPelsWidth|dmPelsHeight|dmDisplayFrequency : dmPosition;
+                if((needsPos||isBatchPath)&&ChangeDisplaySettingsEx(item.DeviceName,ref target,IntPtr.Zero,cdsTest,IntPtr.Zero)!=0)
                 {
                     error=UiLanguage.Text("Windows 拒绝所选显示器坐标。", "Windows rejected the requested display position.");
                     return false;
@@ -578,7 +576,8 @@ static partial class WindowsDisplay
 
         if(!anyChange)return true;
 
-        if(primary is not null && !StagePhysicalOrigin(primary))
+        (string Name, DevMode Mode)? priorPrimary = null;
+        if(primary is not null && !StagePhysicalOrigin(primary, out priorPrimary))
         {
             error=PrimaryUnavailable().Message;
             return false;
@@ -589,31 +588,61 @@ static partial class WindowsDisplay
             var (name,mode)=pending[i];
             if(ChangeDisplaySettingsEx(name,ref mode,IntPtr.Zero,cdsUpdateRegistryNoReset,IntPtr.Zero)!=0)
             {
-                RollbackSnapshots(snapshots,i);
-                error=UiLanguage.Text("无法暂存显示器布局配置。", "Could not stage display layout changes.");
+                var rolledBack=RollbackSnapshots(snapshots,i,priorPrimary);
+                InvalidateDisplayCache();
+                error=rolledBack
+                    ? UiLanguage.Text("无法暂存显示器布局配置，已还原原配置。", "Could not stage display layout changes. Previous configuration was restored.")
+                    : UiLanguage.Text("无法暂存显示器布局配置，且还原检查未完全确认，请核对 Windows 显示设置。", "Could not stage display layout changes and rollback verification was incomplete. Check Windows display settings.");
                 return false;
             }
         }
         if(ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)!=0)
         {
-            RollbackSnapshots(snapshots,snapshots.Count);
+            var rolledBack=RollbackSnapshots(snapshots,snapshots.Count,priorPrimary);
             InvalidateDisplayCache();
-            error=UiLanguage.Text("Windows 无法应用所选显示器布局，已自动还原。", "Windows could not apply the display layout. Previous positions were restored.");
+            error=rolledBack
+                ? UiLanguage.Text("Windows 无法应用所选显示器布局，已自动还原。", "Windows could not apply the display layout. Previous positions were restored.")
+                : UiLanguage.Text("Windows 无法应用所选显示器布局，且回滚核对未完全确认，请检查 Windows 显示设置。", "Windows could not apply the display layout and rollback verification was incomplete. Check Windows display settings.");
             return false;
         }
         InvalidateDisplayCache();
         return true;
     }
 
-    static void RollbackSnapshots(List<(string Name,DevMode Mode)> snapshots,int count)
+    static bool RollbackSnapshots(List<(string Name,DevMode Mode)> snapshots,int count,(string Name,DevMode Mode)? priorPrimary=null)
     {
         const uint cdsUpdateRegistryNoReset=0x10000001;
+        var ok=true;
+        if(priorPrimary is {} prim)
+        {
+            var mode=prim.Mode;
+            if(ChangeDisplaySettingsEx(prim.Name,ref mode,IntPtr.Zero,cdsUpdateRegistryNoReset,IntPtr.Zero)!=0)ok=false;
+        }
         for(var i=0;i<count&&i<snapshots.Count;i++)
         {
             var (name,mode)=snapshots[i];
-            ChangeDisplaySettingsEx(name,ref mode,IntPtr.Zero,cdsUpdateRegistryNoReset,IntPtr.Zero);
+            if(ChangeDisplaySettingsEx(name,ref mode,IntPtr.Zero,cdsUpdateRegistryNoReset,IntPtr.Zero)!=0)ok=false;
         }
-        ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero);
+        if(ChangeDisplaySettingsEx(null,IntPtr.Zero,IntPtr.Zero,0,IntPtr.Zero)!=0)ok=false;
+        if(priorPrimary is {} expectedPrim)
+        {
+            var livePrim=EmptyMode();
+            var regPrim=EmptyMode();
+            if(!EnumDisplaySettings(expectedPrim.Name,-1,ref livePrim)||livePrim.X!=0||livePrim.Y!=0||
+                livePrim.Width!=expectedPrim.Mode.Width||livePrim.Height!=expectedPrim.Mode.Height||
+                (expectedPrim.Mode.Frequency>0&&livePrim.Frequency!=expectedPrim.Mode.Frequency)||
+                !EnumDisplaySettings(expectedPrim.Name,-2,ref regPrim)||regPrim.X!=expectedPrim.Mode.X||regPrim.Y!=expectedPrim.Mode.Y)
+                ok=false;
+        }
+        for(var i=0;i<count&&i<snapshots.Count;i++)
+        {
+            var (name,expected)=snapshots[i];
+            var actual=EmptyMode();
+            if(!EnumDisplaySettings(name,-1,ref actual)||actual.X!=expected.X||actual.Y!=expected.Y||actual.Width!=expected.Width||actual.Height!=expected.Height||
+                (expected.Frequency>0&&actual.Frequency!=expected.Frequency))
+                ok=false;
+        }
+        return ok;
     }
 
     internal static void MoveOverlayToPhysicalBounds(IntPtr hwnd,Rectangle bounds)

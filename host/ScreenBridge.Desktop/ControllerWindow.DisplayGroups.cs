@@ -36,7 +36,7 @@ sealed partial class ControllerWindow
         internal DisplayGroup Model=model;
         internal readonly CheckBox Box=new(){MinWidth=24,MinHeight=24};
         internal readonly TextBlock Name=Label(15,TextBrush,true),Meta=Small(""),Size=Small(""),Status=Label(12,AccentBrush,true);
-        internal readonly Button Details=new(),Remedy=new();
+        internal readonly Button Details=new(),Remedy=new(),ViewDevice=new();
         internal readonly TextBlock Detail=new(){TextWrapping=TextWrapping.Wrap,Foreground=MutedBrush,FontSize=13};
         internal readonly TextBlock Issue=new(){TextWrapping=TextWrapping.Wrap,Foreground=WarningBrush,FontSize=13};
         internal readonly Border Frame=new(){CornerRadius=new CornerRadius(11),Padding=new Thickness(11,10),BorderThickness=new Thickness(1)};
@@ -102,11 +102,22 @@ sealed partial class ControllerWindow
             if(visible.Length==0)
             {
                 var first=!devices.Any(item=>item.Paired);
-                emptyTitle.Text=first?T("把另一块屏幕接到这台电脑","Add another display to this PC"):displayFilter==DisplayFilter.Attention?
-                    T("当前没有需要处理的显示器","No displays need attention"):T("当前没有符合条件的显示器","No matching displays");
-                emptyHint.Text=first?T("打开接收端，让两台设备接入同一局域网，再输入等待页上的 IP 和配对码。","Open the receiver on the same network. Enter its IP and pairing code."):
+                var booting=first && OperatingSystem.IsWindows() && !DashboardLab && !LayoutLab && !hostInitialized;
+                var noDisplaysOnDevice=!first && receiverFilter!=null && displayFilter==DisplayFilter.All;
+                emptyTitle.Text=booting?T("正在读取已配对接收端…","Loading paired receivers…"):
+                    first?T("把另一块屏幕接到这台电脑","Add another display to this PC"):
+                    noDisplaysOnDevice?T("此接收端暂未检测到显示器","No displays detected on this receiver"):
+                    displayFilter==DisplayFilter.Attention?T("当前没有需要处理的显示器","No displays need attention"):
+                    T("当前没有符合条件的显示器","No matching displays");
+                emptyHint.Text=booting?T("正在连接 Windows 后台服务，请稍候。","Connecting to the Windows host service…"):
+                    first?T("打开接收端，让两台设备接入同一局域网，再输入等待页上的 IP 和配对码。","Open the receiver on the same network. Enter its IP and pairing code."):
+                    noDisplaysOnDevice?T("请确认接收端已接入显示器并处于在线状态，然后点击刷新。","Make sure a display is connected to this receiver and click Refresh."):
                     T("筛选不会改变当前连接和已保存的方案。","Filters keep current connections and the saved plan unchanged.");
-                emptyAction.Content=first?T("＋ 添加接收端","＋ Add receiver"):T("查看全部显示器","Show all displays");
+                emptyAction.IsVisible=!booting;
+                emptyAction.Content=first?T("＋ 添加接收端","＋ Add receiver"):
+                    noDisplaysOnDevice?T("刷新","Refresh"):
+                    receiverFilter!=null?T("显示本设备全部","Show all on this device"):
+                    T("查看全部显示器","Show all displays");
                 if(!displayRows.Children.Contains(emptyPanel))displayRows.Children.Add(emptyPanel);
                 return;
             }
@@ -170,10 +181,10 @@ sealed partial class ControllerWindow
         Open(view.Remedy,"",()=>RunRouteActionAsync(view.Model,view.Model.Routes[0]));
         var issue=Pair(view.Issue,view.Remedy);body.Children.Add(issue);
         var more=new StackPanel{Spacing=7};more.Children.Add(view.Detail);
-        var device=Action(T("查看设备","View device"),()=>view.Model.Entry is {} entry?RunOperation(()=>FocusReceiverAsync(entry)):Task.CompletedTask);
+        Open(view.ViewDevice,T("查看设备","View device"),()=>view.Model.Entry is {} entry?RunOperation(()=>FocusReceiverAsync(entry)):Task.CompletedTask);
         var setup=Action(T("接收端设置","Receiver settings"),()=>view.Model.Entry is {} entry
-            ? OpenReceiverSettingsAsync(entry,view.Model.Panel,view.Details) : Task.CompletedTask);
-        more.Children.Add(Buttons(device,setup));
+            ? OpenReceiverSettingsAsync(entry,view.Model.Panel is {Current:{Width:>=2,Height:>=2}} validPanel?validPanel:null,view.Details) : Task.CompletedTask);
+        more.Children.Add(Buttons(view.ViewDevice,setup));
         body.Children.Add(more);
         return view;
     }
@@ -201,18 +212,26 @@ sealed partial class ControllerWindow
         view.Frame.Background=group.Selected>0?Brush.Parse("#112D3C"):Brush.Parse("#0E1D30");
         var failed=group.Routes.Count(item=>item.Output?.Retryable==true);
         var occupied=group.Routes.Count(item=>item.Output?.Occupied==true);
+        var unverified=group.Routes.Count(item=>item.Output is {Local:true,Occupied:false,State:"rendering_unverified"});
+        var starting=group.Routes.Count(item=>item.Output is {Local:true,Occupied:false,State:"starting" or "video_pairing"});
         var (text,color)=RouteState(group,group.Routes[0]);
         if(group.Split && group.Receiver is {Online:true,Sleeping:false} && primary.Action!="repair")
         {
-            text=failed>0?T($"{failed} 路需处理",$"{failed} failed"):occupied==group.Routes.Length?T("使用中","In use"):
-                T($"已连接 {group.Live}/{group.Routes.Length} 区",$"{group.Live}/{group.Routes.Length} connected");
-            color=failed>0||occupied>0?WarningBrush:group.Live>0?AccentBrush:MutedBrush;
+            text=failed>0?T($"{failed} 路需处理",$"{failed} failed"):
+                occupied==group.Routes.Length?T("其他电脑使用中","In use by another PC"):
+                group.Live>0?T($"已连接 {group.Live}/{group.Routes.Length} 区",$"{group.Live}/{group.Routes.Length} connected"):
+                unverified>0?T("待确认画面","Picture pending"):
+                starting>0?T("正在连接","Connecting"):
+                occupied>0?T($"他机占用 {occupied}/{group.Routes.Length} 区",$"{occupied}/{group.Routes.Length} in use by another PC"):
+                T($"未连接 · {group.Routes.Length} 区",$"Idle · {group.Routes.Length} regions");
+            color=failed>0||occupied>0||unverified>0?WarningBrush:group.Live>0?AccentBrush:starting>0?BlueBrush:MutedBrush;
         }
         view.Status.Text=text;view.Status.Foreground=color;ToolTip.SetTip(view.Status,text);
-        view.Badge.Background=color==AccentBrush?Brush.Parse("#16443F"):color==WarningBrush||color==DangerBrush?Brush.Parse("#42332B"):OutlineBrush;
+        view.Badge.Background=color==AccentBrush?Brush.Parse("#16443F"):color==WarningBrush||color==DangerBrush?Brush.Parse("#42332B"):color==BlueBrush?SelectedBrush:OutlineBrush;
         var opened=detailKey==group.Id;
         view.Details.Content=opened?T("收起","Less"):T("详情","Details");AutomationProperties.SetName(view.Details,$"{view.Details.Content} · {view.Name.Text}");
         ((Control)view.Detail.Parent!).IsVisible=opened;
+        view.ViewDevice.IsVisible=receiverFilter!=group.Entry?.Address;
         var issues=new List<string>();
         var details=new List<string>();
         if(opened && group.Panel is {} physical)details.Add(T("原生 ","Native ")+Metric(physical.Native??physical.Preferred??physical.Current)+T("　实际输出 ","   Output ")+Metric(physical.Current));
@@ -235,8 +254,11 @@ sealed partial class ControllerWindow
             if(!Retrying(route) && group.Receiver?.Online==true && output is {Occupied:false,Error:{Length:>0} error})issues.Add($"{route.Label} · {error}");
             if(opened)
             {
-                var pending=T("未读取","Unavailable");
-                details.Add($"{route.Label}   ·   {T("虚拟屏","Windows")} {(output?.WindowsMode is {} mode?Metric(mode):pending)}   ·   {T("串流","Stream")} {(output?.StreamMode is {} stream?Metric(stream):pending)}");
+                var notConnected=T("未连接","Not connected");
+                if (output is null)
+                    details.Add($"{route.Label}   ·   {notConnected}");
+                else
+                    details.Add($"{route.Label}   ·   {T("虚拟屏","Windows")} {(output.WindowsMode is {} mode?Metric(mode):notConnected)}   ·   {T("串流","Stream")} {(output.StreamMode is {} stream?Metric(stream):notConnected)}");
                 if(!string.IsNullOrEmpty(output?.Decoder))details.Add(output.Decoder);
                 if(output?.State=="rendering_unverified")details.Add(T("已开始解码，接收端尚未确认首帧。","Decoding started. The first frame is unconfirmed."));
             }
@@ -251,7 +273,7 @@ sealed partial class ControllerWindow
         if(issues.Count==0 && primary.Attention && occupied==0 && !group.Routes.Any(Retrying) && primary.Status!=text)issues.Add(primary.Status);
         view.Issue.Text=string.Join('\n',issues.Distinct());
         view.Remedy.IsVisible=!group.Split&&failed>0||primary.Action is "repair" or "refresh";
-        view.Remedy.Content=failed>0?T("仅重试此屏","Retry display"):primary.ActionText;
+        view.Remedy.Content=!group.Split&&failed>0?T("仅重试此屏","Retry display"):primary.ActionText;
         ((Control)view.Issue.Parent!).IsVisible=issues.Count>0||view.Remedy.IsVisible;
     }
 

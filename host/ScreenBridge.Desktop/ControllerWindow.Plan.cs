@@ -71,26 +71,37 @@ sealed partial class ControllerWindow
             button.Click+=(_,_)=>{displayFilter=filter;RenderDashboard();listScroll.Offset=default;};
         }
         displayPanel.Children.Add(filters);displayRows.Spacing=9;
+        changeHint.FontSize=12;
+        changeHint.Text=T("勾选只修改本机方案。分区的连接和释放立即生效。","Selections edit this PC’s plan. Connect and Release act immediately.");
+        displayPanel.Children.Add(changeHint);
         emptyTitle.TextWrapping=TextWrapping.Wrap;emptyAction.HorizontalAlignment=HorizontalAlignment.Center;
-        Open(emptyAction,"",()=>devices.Any(entry=>entry.Paired)?RunOperation(ShowAllDisplaysAsync):ShowAddReceiverAsync());Primary(emptyAction);
+        Open(emptyAction,"",()=>{
+            if (!devices.Any(entry => entry.Paired)) return ShowAddReceiverAsync();
+            if (displayFilter != DisplayFilter.All) { displayFilter = DisplayFilter.All; RenderDashboard(); return Task.CompletedTask; }
+            if (receiverFilter != null) return RunOperation(RefreshDashboardAsync);
+            return RunOperation(ShowAllDisplaysAsync);
+        });Primary(emptyAction);
         emptyPanel.Children.Add(emptyTitle);emptyPanel.Children.Add(emptyHint);emptyPanel.Children.Add(emptyAction);
         displayPanel.Children.Add(displayRows);
         Open(showHidden,T("查看全部","Show all"),()=>NavigateAsync(null));Quiet(showHidden);
         hiddenCount.Foreground=WarningBrush;selectionNote.Child=Pair(hiddenCount,showHidden);displayPanel.Children.Add(selectionNote);
-        changeHint.Text=T("勾选只修改本机方案。分区的连接和释放立即生效。","Selections edit this PC’s plan. Connect and Release act immediately.");
-        displayPanel.Children.Add(changeHint);
         displayPanel.Children.Add(Field(T("串流档位","Streaming profile"),streamProfiles));
         streamProfiles.SelectionChanged+=async (_,_)=>{
             if(!renderingDashboard && streamProfiles.SelectedIndex>=0 && windowsSession is {} session)
+            {
                 await RunOperation(async()=>ApplyDashboardReply(await session.SendAsync(new DesktopCommand("stream-profile",Number:streamProfiles.SelectedIndex))));
+                var errorMessage = dashboardStatus.Text;
+                RenderDashboard();
+                if (!string.IsNullOrEmpty(errorMessage)) dashboardStatus.Text = errorMessage;
+            }
         };
         listScroll.Content=Card(displayPanel);listScroll.HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled;
         Place(pageBody,listScroll,0,0);
         resumeAtSignIn.Content=T("登录 Windows 后自动连接","Connect at sign-in");
         followPower.Content=T("跟随 Windows 熄屏和唤醒","Follow Windows display power");
         resumeAtSignIn.FontSize=followPower.FontSize=13;
-        resumeAtSignIn.IsCheckedChanged+=async (_,_)=>{if(!renderingDashboard)await RunOperation(()=>SendDashboardAsync("resume-at-sign-in",value:resumeAtSignIn.IsChecked));};
-        followPower.IsCheckedChanged+=async (_,_)=>{if(!renderingDashboard)await RunOperation(()=>SendDashboardAsync("follow-power",value:followPower.IsChecked));};
+        resumeAtSignIn.IsCheckedChanged+=async (_,_)=>{if(!renderingDashboard){await RunOperation(()=>SendDashboardAsync("resume-at-sign-in",value:resumeAtSignIn.IsChecked));var msg=dashboardStatus.Text;RenderDashboard();if(!string.IsNullOrEmpty(msg))dashboardStatus.Text=msg;}};
+        followPower.IsCheckedChanged+=async (_,_)=>{if(!renderingDashboard){await RunOperation(()=>SendDashboardAsync("follow-power",value:followPower.IsChecked));var msg=dashboardStatus.Text;RenderDashboard();if(!string.IsNullOrEmpty(msg))dashboardStatus.Text=msg;}};
         Open(connectPlan,"",ConnectDashboardAsync);Primary(connectPlan);
         Open(savePlan,T("仅保存默认方案","Save default only"),()=>RunOperation(()=>SendDashboardAsync("save-plan")));
         Open(disconnectPlan,"",DisconnectAllConfirmedAsync);Quiet(disconnectPlan);
@@ -123,11 +134,23 @@ sealed partial class ControllerWindow
 
     void UpdateCompactPanel()
     {
-        footerBar.IsVisible=narrow;connectPlan.IsVisible=!narrow;
-        pageBody.ColumnDefinitions=new ColumnDefinitions(narrow?"*":"*,278");
-        Grid.SetColumn(planScroll,narrow?0:1);listScroll.IsVisible=!narrow||!planExpanded;
-        planScroll.IsVisible=!narrow||planExpanded;
-        expandPlan.Content=planExpanded?T("返回列表","Back to list"):T("展开方案","Plan details");
+        var hasPaired = devices.Any(item => item.Paired);
+        var showSidePlan = !narrow && hasPaired;
+        footerBar.IsVisible = narrow && hasPaired;
+        connectPlan.IsVisible = showSidePlan;
+        var targetPlanWidth = showSidePlan ? 278.0 : 0.0;
+        if (pageBody.ColumnDefinitions.Count >= 2 &&
+            (pageBody.ColumnDefinitions[1].Width.GridUnitType != GridUnitType.Pixel || Math.Abs(pageBody.ColumnDefinitions[1].Width.Value - targetPlanWidth) > 0.5))
+        {
+            pageBody.ColumnDefinitions[1].Width = new GridLength(targetPlanWidth);
+        }
+        var targetSpacing = showSidePlan ? 15.0 : 0.0;
+        if (Math.Abs(pageBody.ColumnSpacing - targetSpacing) > 0.5)
+            pageBody.ColumnSpacing = targetSpacing;
+        Grid.SetColumn(planScroll, narrow ? 0 : 1);
+        listScroll.IsVisible = !narrow || !planExpanded || !hasPaired;
+        planScroll.IsVisible = hasPaired && (!narrow || planExpanded);
+        expandPlan.Content = planExpanded ? T("返回列表", "Back to list") : T("展开方案", "Plan details");
     }
 
     void RenderDashboard()
@@ -170,6 +193,7 @@ sealed partial class ControllerWindow
         selectionNote.IsVisible=hidden>0;hiddenCount.Text=T($"另有 {hidden} 路已选，未在本页显示",$"{hidden} selected streams hidden");
         displayPanel.Children[0].IsVisible=displayPanel.Children[1].IsVisible=changeHint.IsVisible=!first;
         headerStats.IsVisible=meter.IsVisible=planItems.IsVisible=planTotals.IsVisible=powerOptions.IsVisible=planDivider.IsVisible=!first;
+        UpdateCompactPanel();
         RenderReceiverNavigation();RenderPlan(entries,receivers);
         settingsLabel.Text=dashboard?.ClientUpdate==true?T("设置 · 有更新","Settings · Update"):dashboard?.ReceiverUpdates>0?T($"设置 · {dashboard.ReceiverUpdates} 台可更新",$"Settings · {dashboard.ReceiverUpdates} updates"):T("设置与偏好","Settings");
         dashboardStatus.Text=pendingRetry is {} retry?T($"正在重试 {retry.Address} 的失败画面…",$"Retrying a failed stream on {retry.Address}…"):dashboard?.Message;
@@ -218,8 +242,9 @@ sealed partial class ControllerWindow
         var repair=receiverFilter!=null && dashboard?.Rows.Any(row=>row.Address==receiverFilter && row.Action=="repair")==true;
         var temporary=routes.Any(route=>route.Row.SessionOverride=="temporary");
         var released=routes.Any(route=>route.Row.SessionOverride=="released");
-        mainAction=repair?PrimaryAction.Repair:single?dashboard?.MainActionDisconnect==true?PrimaryAction.Arrange:PrimaryAction.Apply:
-            dirty||changed?PrimaryAction.Apply:failed>0?PrimaryAction.Retry:
+        mainAction=single?dashboard?.MainActionDisconnect==true?PrimaryAction.Arrange:PrimaryAction.Apply:
+            dirty||changed?PrimaryAction.Apply:repair?PrimaryAction.Repair:failed>0?PrimaryAction.Retry:
+            released && active==0 && selectedCount>0?PrimaryAction.Apply:
             temporary||released?active>0?PrimaryAction.Arrange:PrimaryAction.Choose:
             dashboard?.MainActionDisconnect==true && added==0 && removed.Length==0?PrimaryAction.Arrange:
             selectedCount==0 && removed.Length==0 && dashboard?.Legacy!=true?PrimaryAction.Choose:PrimaryAction.Apply;

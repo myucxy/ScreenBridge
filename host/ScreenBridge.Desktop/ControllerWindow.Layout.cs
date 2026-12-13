@@ -8,24 +8,28 @@ namespace ScreenBridge.Desktop;
 sealed partial class ControllerWindow
 {
     readonly TopologyCanvas topologyCanvas = new();
-    readonly ComboBox topologyProfiles = new() { MinWidth = 150 };
-    readonly CheckBox topologyRestore = new();
-    readonly Button topologyApply = new(), topologySave = new(), topologyRename = new(), topologyDelete = new();
-    readonly Button topologySync = new(), topologyReset = new(), topologyIdentify = new();
+    readonly ComboBox topologyProfiles = new() { MinWidth = 124, MaxWidth = 320, HorizontalAlignment = HorizontalAlignment.Left };
+    readonly ComboBox topologyTilePicker = new() { MinWidth = 134, HorizontalAlignment = HorizontalAlignment.Stretch };
+    readonly MenuItem topologyRestore = new() { ToggleType = MenuItemToggleType.CheckBox };
+    readonly MenuItem topologyRename = new(), topologyDelete = new(), topologyReset = new(), topologySync = new();
+    readonly Button topologyApply = new(), topologySave = new(), topologyIdentify = new();
     readonly Button topologyUndo=new();
-    readonly TextBlock topologySelection = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+    readonly TextBlock topologySelection = Label(12, MutedBrush);
     readonly TextBlock topologyStatus = new() { TextWrapping = Avalonia.Media.TextWrapping.Wrap, Foreground = MutedBrush };
-    readonly TextBlock topologyDirty = new() { Foreground = WarningBrush };
+    readonly TextBlock topologyDirty = Label(12, WarningBrush);
     readonly TextBlock topologyZoom = new() { Text = "100%", VerticalAlignment = VerticalAlignment.Center };
     Control? topologyPage;
     DesktopLayout? topology;
-    bool renderingTopology, dirtyTopology;
+    bool renderingTopology, dirtyTopology, baseDirtyTopology;
 
     async Task OpenDisplayLayoutAsync()
     {
         if (windowsSession is null) return;
         if (topologyPage is null) topologyPage = BuildDisplayLayoutPage();
         if (topology is null || !dirtyTopology) await SendLayoutAsync("layout-read");
+        else if (await ConfirmAsync(T("重新读取 Windows 排列？", "Reload Windows layout?"),
+            T("当前有未应用的排列修改。点击「确定」读取最新屏幕排列，点击「取消」保留当前草稿。", "You have unapplied arrangement changes. Confirm to reload from Windows, or Cancel to keep your draft.")))
+            await SendLayoutAsync("layout-read");
         LeaveReceiverEditor();
         workspace.Content = topologyPage;
         RenderReceiverNavigation();
@@ -35,24 +39,28 @@ sealed partial class ControllerWindow
     {
         AutomationProperties.SetName(topologyCanvas, T("显示器排列画布", "Display arrangement canvas"));
         AutomationProperties.SetName(topologyProfiles, T("布局方案", "Layout profile"));
-        var root = new Grid { Margin = new Thickness(22, 21, 22, 16), RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto"), RowSpacing = 12 };
+        AutomationProperties.SetName(topologyTilePicker, T("选择要微调位置的屏幕", "Select display to adjust"));
+        var root = new Grid { Margin = new Thickness(14, 10), RowDefinitions = new RowDefinitions("Auto,*,Auto"), RowSpacing = 8 };
         var title = Section(T("显示布局", "Display layout"));
-        title.FontSize = 28;
-        Place(root, Card(new StackPanel { Spacing = 5, Children = { title, topologyDirty,
-            Hint(T("拖动扩展屏调整位置，使用滚轮缩放或拖动空白处平移。", "Drag extended displays to arrange them, scroll to zoom, or drag empty space to pan.")) } }), 0, 0);
+        title.VerticalAlignment = VerticalAlignment.Center;
+        string canvasHelp = T("拖动扩展屏调整位置，滚轮缩放，拖动空白处平移。", "Drag extended displays to arrange them, scroll to zoom, or drag empty space to pan.");
+        ToolTip.SetTip(topologyCanvas, canvasHelp);
+        AutomationProperties.SetHelpText(topologyCanvas, canvasHelp);
 
         Open(topologySave, T("另存为…", "Save as…"), () => EditLayoutNameAsync(rename: false));
-        Open(topologyRename, T("重命名", "Rename"), () => EditLayoutNameAsync(rename: true));
-        Open(topologyDelete, T("删除", "Delete"), RemoveLayoutProfileAsync);
-        Open(topologySync, T("读取 Windows 排列", "Read Windows layout"), async () =>
+        void MenuAction(MenuItem item, string label, Func<Task> action)
+        {
+            item.Header = label;
+            item.Click += async (_, _) => await action();
+        }
+        MenuAction(topologyRename, T("重命名方案…", "Rename profile…"), () => EditLayoutNameAsync(rename: true));
+        MenuAction(topologyDelete, T("删除方案…", "Delete profile…"), RemoveLayoutProfileAsync);
+        MenuAction(topologySync, T("读取 Windows 排列", "Read Windows layout"), async () =>
         {
             if(await CanReplaceLayoutAsync())await RunOperation(()=>SendLayoutAsync("layout-read"));
         });
-        topologyRestore.Content = T("重连时自动恢复当前布局方案", "Auto-restore active layout on reconnect");
-        topologyRestore.IsCheckedChanged += async (_, _) =>
-        {
-            if (!renderingTopology) await RunOperation(() => SendLayoutAsync("layout-auto-restore", value: topologyRestore.IsChecked));
-        };
+        MenuAction(topologyRestore, T("重连时恢复当前方案", "Restore profile on reconnect"),
+            () => RunOperation(() => SendLayoutAsync("layout-auto-restore", value: topologyRestore.IsChecked)));
         topologyProfiles.SelectionChanged += async (_, _) =>
         {
             if (!renderingTopology && SelectedLayoutProfile() is { } profile)
@@ -67,31 +75,80 @@ sealed partial class ControllerWindow
                 await RunOperation(() => SendLayoutAsync("layout-preview", profile.Id));
             }
         };
-        var toolbar = new StackPanel { Spacing = 4, Children = { Buttons(Hint(T("布局方案", "Profile")), topologyProfiles,
-            topologySave, topologyRename, topologyDelete, topologySync), topologyRestore } };
-        Place(root, Card(toolbar), 0, 1);
+        var options = new MenuFlyout();
+        foreach (var item in new Control[] { topologyRestore, new Separator(), topologyRename, topologyDelete, new Separator(), topologySync, topologyReset })
+            options.Items.Add(item);
+        var more = new Button { Content = "···", Flyout = options, MinWidth = 36, HorizontalContentAlignment = HorizontalAlignment.Center };
+        Describe(more, T("布局选项", "Layout options"));
+        var header = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto,Auto"), ColumnSpacing = 8 };
+        Place(header, title, 0, 0);
+        Place(header, Small(T("方案", "Profile")), 1, 0);
+        Place(header, topologyProfiles, 2, 0);
+        Place(header, topologySave, 3, 0);
+        Place(header, more, 4, 0);
+        Place(root, ToolbarCard(header), 0, 0);
 
-        var view = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
-        Place(view, topologyCanvas, 0, 0);
-        var zoom = Buttons(Action("−", () => ChangeZoom(.82)), topologyZoom, Action("+", () => ChangeZoom(1.22)),
-            Action(T("适配", "Fit"), () => { topologyCanvas.Fit(); return Task.CompletedTask; }));
-        zoom.HorizontalAlignment = HorizontalAlignment.Right;
-        Place(view, zoom, 0, 1);
-        Place(root, view, 0, 2);
+        Place(root, topologyCanvas, 0, 1);
+        var zoom = Line(Tool("−", T("缩小", "Zoom out"), () => topologyCanvas.ZoomBy(.82)), topologyZoom,
+            Tool("+", T("放大", "Zoom in"), () => topologyCanvas.ZoomBy(1.22)),
+            Tool(T("适配", "Fit"), T("适配所有屏幕", "Fit all displays"), topologyCanvas.Fit));
+        zoom.Spacing = 3;
         topologyCanvas.ZoomChanged += value => topologyZoom.Text = $"{value}%";
-        topologyCanvas.SelectionChanged += tile => topologySelection.Text = tile is null
-            ? T("点击画布中的显示器查看位置信息。", "Select a display on the canvas to inspect its position.")
-            : $"#{tile.Badge} · {tile.Title} · {tile.Width} × {tile.Height} · ({tile.X}, {tile.Y})";
-        topologyCanvas.PositionChanged += () => { dirtyTopology = true; UpdateTopologyActions(); };
+        topologyCanvas.SelectionChanged += tile =>
+        {
+            var summary = tile is null
+                ? ""
+                : $"#{tile.Badge} · {tile.Title} · {tile.Width} × {tile.Height} · ({tile.X}, {tile.Y})";
+            topologySelection.Text = tile is null ? "" : $"{tile.Width} × {tile.Height}   ({tile.X}, {tile.Y})";
+            ToolTip.SetTip(topologySelection, summary);
+            AutomationProperties.SetName(topologyCanvas, tile is null ? T("显示器排列画布", "Display arrangement canvas") : $"{T("显示器排列画布", "Display arrangement canvas")} · {summary}");
+            if (!renderingTopology && topology is { Tiles: { } tiles })
+            {
+                renderingTopology = true;
+                try { topologyTilePicker.SelectedIndex = tile is null ? -1 : Array.FindIndex(tiles, item => item.Id == tile.Id); }
+                finally { renderingTopology = false; }
+            }
+        };
+        topologyTilePicker.SelectionChanged += (_, _) =>
+        {
+            if (renderingTopology || topology is null || topologyTilePicker.SelectedIndex < 0 || topologyTilePicker.SelectedIndex >= topology.Tiles.Length) return;
+            topologyCanvas.SelectTile(topology.Tiles[topologyTilePicker.SelectedIndex].Id);
+        };
+        topologyCanvas.PositionChanged += () => { dirtyTopology = baseDirtyTopology || topologyCanvas.CanUndo; UpdateTopologyActions(); };
 
         Open(topologyUndo,T("撤销","Undo"),()=>{topologyCanvas.Undo();return Task.CompletedTask;});
-        Open(topologyReset, T("重置默认", "Reset default"), async () => {if(await CanReplaceLayoutAsync())await RunOperation(() => SendLayoutAsync("layout-reset"));});
+        MenuAction(topologyReset, T("重置为默认排列", "Reset to default layout"), async () => {if(await CanReplaceLayoutAsync())await RunOperation(() => SendLayoutAsync("layout-reset"));});
         Open(topologyIdentify, T("识别屏幕", "Identify"), () => RunOperation(() => SendLayoutAsync("layout-identify")));
         Open(topologyApply, T("应用布局", "Apply layout"), () => RunOperation(() => SendLayoutAsync("layout-apply", positions: topologyCanvas.Positions())));
-        Place(root, Card(new StackPanel { Spacing = 5, Children = { topologySelection, topologyStatus, Buttons(topologyUndo,topologyReset, topologyIdentify, topologyApply) } }), 0, 3);
+        Primary(topologyApply);
+        topologyTilePicker.PlaceholderText = T("选择屏幕以微调", "Select a display to adjust");
+        var nudges = Line(Tool("←", T("向左移动 10 像素", "Move left 10 px"), () => topologyCanvas.NudgeSelected(-10, 0)),
+            Tool("→", T("向右移动 10 像素", "Move right 10 px"), () => topologyCanvas.NudgeSelected(10, 0)),
+            Tool("↑", T("向上移动 10 像素", "Move up 10 px"), () => topologyCanvas.NudgeSelected(0, -10)),
+            Tool("↓", T("向下移动 10 像素", "Move down 10 px"), () => topologyCanvas.NudgeSelected(0, 10)));
+        nudges.Spacing = 2;
+        nudges.IsEnabled = false;
+        topologyCanvas.SelectionChanged += tile => nudges.IsEnabled = tile is { Physical: false };
+        var screenTools = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 6,
+            HorizontalAlignment = HorizontalAlignment.Left, MaxWidth = 472 };
+        Place(screenTools, topologyTilePicker, 0, 0); Place(screenTools, nudges, 1, 0);
+        var tools = Pair(screenTools, zoom);
+        var details = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*"), ColumnSpacing = 5 };
+        Place(details, topologyDirty, 0, 0); Place(details, topologySelection, 1, 0);
+        var footer = new StackPanel { Spacing = 4, Children = { tools, Pair(details, Line(topologyUndo, topologyIdentify, topologyApply)), topologyStatus } };
+        topologyStatus.IsVisible = false;
+        Place(root, ToolbarCard(footer), 0, 2);
         return root;
 
-        Task ChangeZoom(double factor) { topologyCanvas.ZoomBy(factor); return Task.CompletedTask; }
+        static Border ToolbarCard(Control control) { var card = Card(control); card.Padding = new Thickness(10, 6); return card; }
+        static void Describe(Control control, string text) { AutomationProperties.SetName(control, text); ToolTip.SetTip(control, text); }
+        Button Tool(string text, string description, System.Action click)
+        {
+            var button = new Button { Content = text, MinWidth = 30, MinHeight = 30, Padding = new Thickness(6, 2), HorizontalContentAlignment = HorizontalAlignment.Center };
+            Describe(button, description);
+            button.Click += (_, _) => click();
+            return button;
+        }
     }
 
     async Task SendLayoutAsync(string action, string? profileId = null, string? name = null, bool? value = null, DesktopDisplayPosition[]? positions = null)
@@ -101,34 +158,64 @@ sealed partial class ControllerWindow
         {
             var reply = await session.SendAsync(new DesktopCommand(action, Value: value, Positions: positions, Name: name, ProfileId: profileId));
             if (reply.Layout is not { } update) throw new IOException(T("无法读取显示布局。", "Could not read the display layout."));
-            topology = update;
-            renderingTopology = true;
-            try
+            ShowTopology(update, replaceTiles: action is not ("layout-rename" or "layout-identify" or "layout-auto-restore"));
+        }
+        catch (Exception error)
+        {
+            if (topology is { } current)
             {
-                topologyProfiles.ItemsSource = update.Profiles.Length == 0 ? [T("默认布局（尚未保存）", "Default layout (unsaved)")] :
-                    update.Profiles.Select(profile => profile.Name).ToArray();
-                topologyProfiles.SelectedIndex = Math.Max(0, Array.FindIndex(update.Profiles, profile => profile.Id == update.CurrentProfile));
-                topologyRestore.IsChecked = update.AutoRestore;
+                renderingTopology = true;
+                try
+                {
+                    topologyProfiles.SelectedIndex = current.Profiles.Length == 0 ? 0 : Array.FindIndex(current.Profiles, profile => profile.Id == current.CurrentProfile);
+                    topologyRestore.IsChecked = current.AutoRestore;
+                }
+                finally { renderingTopology = false; }
             }
-            finally { renderingTopology = false; }
-            if (action is not ("layout-rename" or "layout-identify" or "layout-auto-restore"))
+            SetTopologyStatus(error.Message);
+            if (error is not InvalidOperationException) throw;
+        }
+    }
+
+    void ShowTopology(DesktopLayout update, bool replaceTiles)
+    {
+        topology = update;
+        renderingTopology = true;
+        try
+        {
+            topologyProfiles.ItemsSource = update.Profiles.Length == 0 ? [T("默认布局（尚未保存）", "Default layout (unsaved)")] :
+                update.Profiles.Select(profile => profile.Name).ToArray();
+            topologyProfiles.PlaceholderText = T("选择已保存方案…", "Select a saved profile…");
+            topologyProfiles.SelectedIndex = update.Profiles.Length == 0 ? 0 : Array.FindIndex(update.Profiles, profile => profile.Id == update.CurrentProfile);
+            topologyRestore.IsChecked = update.AutoRestore;
+            topologyTilePicker.ItemsSource = update.Tiles.Select(tile => $"#{tile.Badge} · {tile.Title}").ToArray();
+            if (replaceTiles)
             {
-                dirtyTopology = update.Dirty;
+                baseDirtyTopology = dirtyTopology = update.Dirty;
                 topologyCanvas.SetTiles(update.Tiles);
             }
-            topologyStatus.Text = update.Message;
-            UpdateTopologyActions();
+            topologyTilePicker.SelectedIndex = Array.FindIndex(update.Tiles, tile => tile.Id == topologyCanvas.SelectedTile?.Id);
         }
-        catch (InvalidOperationException error) { topologyStatus.Text = error.Message; }
+        finally { renderingTopology = false; }
+        SetTopologyStatus(update.Message);
+        UpdateTopologyActions();
+    }
+
+    void SetTopologyStatus(string? message)
+    {
+        topologyStatus.Text = message;
+        topologyStatus.IsVisible = !string.IsNullOrWhiteSpace(message);
     }
 
     void UpdateTopologyActions()
     {
         if (topologyPage is null) return;
-        var enabled = windowsSession is not null && operation is null && !closing;
+        var enabled = (windowsSession is not null || DashboardLab) && operation is null && !closing;
         var extended = topology?.Tiles.Any(tile => !tile.Physical) == true;
         var hasProfile = topology?.CurrentProfile is not null;
-        topologyProfiles.IsEnabled = topologyRename.IsEnabled = topologyDelete.IsEnabled = enabled && hasProfile;
+        topologyProfiles.IsEnabled = enabled && topology?.Profiles.Length > 0;
+        topologyRename.IsEnabled = topologyDelete.IsEnabled = enabled && hasProfile;
+        topologyTilePicker.IsEnabled = enabled && topology?.Tiles.Length > 0;
         topologySave.IsEnabled = topologyReset.IsEnabled = enabled && extended;
         topologyApply.IsEnabled=enabled&&extended&&dirtyTopology;
         topologyUndo.IsEnabled=enabled&&topologyCanvas.CanUndo;
@@ -136,6 +223,7 @@ sealed partial class ControllerWindow
         topologyRestore.IsEnabled = enabled;
         topologyIdentify.IsEnabled = enabled && topology?.Tiles.Length > 0;
         topologyDirty.Text = dirtyTopology ? T("未应用更改", "Unapplied changes") : "";
+        topologyDirty.IsVisible = dirtyTopology;
     }
 
     DesktopLayoutProfile? SelectedLayoutProfile() => topology is { } current &&
@@ -151,10 +239,19 @@ sealed partial class ControllerWindow
         if (rename && profile is null) return;
         var dialog = Dialog(rename ? T("重命名布局方案", "Rename layout profile") : T("另存布局方案", "Save layout profile"), 390);
         var box = new TextBox { MaxLength = 48, Text = rename ? profile!.Name : T("我的布局", "My layout") };
+        var ok = Action(T("确定", "OK"), () => string.IsNullOrWhiteSpace(box.Text) ? Task.CompletedTask : Close(box.Text.Trim()));
+        Primary(ok);
+        ok.IsEnabled = !string.IsNullOrWhiteSpace(box.Text);
+        box.TextChanged += (_, _) => ok.IsEnabled = !string.IsNullOrWhiteSpace(box.Text);
+        box.KeyDown += (_, e) =>
+        {
+            if (e.Key == Avalonia.Input.Key.Enter && ok.IsEnabled) { e.Handled = true; dialog.Close(box.Text!.Trim()); }
+            else if (e.Key == Avalonia.Input.Key.Escape) { e.Handled = true; dialog.Close(null); }
+        };
+        dialog.KeyDown += (_, e) => { if (e.Key == Avalonia.Input.Key.Escape) { e.Handled = true; dialog.Close(null); } };
         dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 10, Children =
         {
-            Field(T("方案名称", "Profile name"), box), Buttons(Action(T("取消", "Cancel"), () => Close(null)),
-                Action(T("确定", "OK"), () => string.IsNullOrWhiteSpace(box.Text) ? Task.CompletedTask : Close(box.Text.Trim())))
+            Field(T("方案名称", "Profile name"), box), Buttons(Action(T("取消", "Cancel"), () => Close(null)), ok)
         } };
         dialog.Opened += (_, _) => { box.Focus(); box.SelectAll(); };
         if (await dialog.ShowDialog<string?>(this) is not { } name) return;

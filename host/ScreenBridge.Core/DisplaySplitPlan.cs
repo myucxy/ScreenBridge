@@ -118,7 +118,9 @@ public sealed record DisplaySplitPlan(string Connector, string? Edid, int[] Colu
     {
         var fps=(int)Math.Round(rate,MidpointRounding.AwayFromZero);
         if(fps==59&&Math.Abs(rate-59)<=.2)fps=60;
-        return width is >=640 and <=3840 && height is >=480 and <=2160 &&
+        var longSide=Math.Max(width,height);
+        var shortSide=Math.Min(width,height);
+        return width>=640 && height>=480 && longSide<=3840 && shortSide<=2160 &&
             width%2==0&&height%2==0&&fps is >=24 and <=75;
     }
 

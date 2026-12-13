@@ -33,7 +33,15 @@ function Run($executable, [string[]]$arguments) {
     if ($LASTEXITCODE -ne 0) { throw "$executable failed with exit code $LASTEXITCODE" }
 }
 
-Run $go @('-C', (Join-Path $root 'receiver'), 'build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w', '-o', $helper, './cmd/screenbridge-pair')
+$platform = @{ GOOS = 'windows'; GOARCH = 'amd64'; GOAMD64 = 'v1'; CGO_ENABLED = '0' }
+$previousGo = @{}
+foreach ($variable in $platform.Keys) { $previousGo[$variable] = [Environment]::GetEnvironmentVariable($variable, 'Process') }
+try {
+    foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $platform[$variable], 'Process') }
+    Run $go @('-C', (Join-Path $root 'receiver'), 'build', '-trimpath', '-buildvcs=false', '-ldflags=-s -w', '-o', $helper, './cmd/screenbridge-pair')
+} finally {
+    foreach ($variable in $platform.Keys) { [Environment]::SetEnvironmentVariable($variable, $previousGo[$variable], 'Process') }
+}
 $oldPackages = $env:NUGET_PACKAGES
 $oldFallback = $env:NUGET_FALLBACK_PACKAGES
 try {
@@ -42,10 +50,8 @@ try {
     Run $dotnet @('restore', $project, '--locked-mode', "-p:ArtifactsPath=$build\ui-obj")
     if($SelfContained){
         if ($useManifest) { $env:NUGET_FALLBACK_PACKAGES = Join-Path $env:USERPROFILE '.nuget\packages' }
-        $lockFile = Join-Path $build 'win-x64.lock.json'
-        Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $project) 'packages.lock.json') -Destination $lockFile
         Run $dotnet @('publish',$project,'-c','Release','-r','win-x64','--self-contained','true',"-p:Version=$Version",'-p:DebugType=None',
-            "-p:NuGetLockFilePath=$lockFile","-p:ArtifactsPath=$build\publish-obj",'-o',$desktop)
+            '-p:RestoreLockedMode=true',"-p:ArtifactsPath=$build\publish-obj",'-o',$desktop)
     } else {
         Run $dotnet @('build', $project, '-c', 'Release', '--no-restore',"-p:ArtifactsPath=$build\ui-obj", "-p:Version=$Version", '-o', $desktop)
     }

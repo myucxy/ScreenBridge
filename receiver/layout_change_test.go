@@ -330,3 +330,81 @@ func TestReceiverRestartDoesNotRotateGridTwice(t *testing.T) {
 		t.Fatalf("wrong layout after restart: %+v", regions)
 	}
 }
+
+func TestAndroidSplitPublishMigratesExclusiveLeaseAndClearReclaimsIdle(t *testing.T) {
+	a, p := sharedFixture(t)
+	ownerA := digest(strings.Repeat("a", 64))
+	ownerB := digest(strings.Repeat("b", 64))
+	// Host "a" acquires exclusive single-host lease first (no published layouts yet on Android).
+	if r := configCall(a, "a", "POST", "/v3/lease/acquire", map[string]string{"id": strings.Repeat("a", 48)}); r.Code != 200 {
+		t.Fatalf("exclusive acquire failed: %d %s", r.Code, r.Body.String())
+	}
+	if a.lease.Owner != ownerA || len(a.leases) != 0 {
+		t.Fatalf("expected exclusive lease for a, got lease=%+v leases=%d", a.lease, len(a.leases))
+	}
+	// Publishing split layout on Android must atomically migrate exclusive lease into shared leases.
+	s := publishFixture(t, a, p)
+	if a.lease.Owner != "" || a.leases[ownerA] == nil {
+		t.Fatalf("exclusive lease was not migrated to shared leases: lease=%+v leases=%+v", a.lease, a.leases)
+	}
+	// Host "a" can immediately claim a region, and host "b" can join with a shared lease.
+	_ = reserveTestRegion(t, a, "a", s, 0)
+	if r := configCall(a, "b", "POST", "/v3/lease/acquire", map[string]string{"id": strings.Repeat("b", 48)}); r.Code != 200 {
+		t.Fatalf("second host shared acquire failed after migration: %d %s", r.Code, r.Body.String())
+	}
+	// Host "a" releases its claim while host "b" stays idle with no claim/output; clearing split reclaims idle "b"
+	// and allows host "a" to immediately re-acquire exclusive lease.
+	a.mu.Lock()
+	clear(a.claims)
+	a.mu.Unlock()
+	s = configRead(t, a, "a")
+	clearEdit := configEdit{Epoch: s.Config.Epoch, Revision: s.Config.Revision, Generation: s.Generation, Connector: p.Connector, Clear: true}
+	if r := configCall(a, "a", "PATCH", "/v5/config", clearEdit); r.Code != 200 {
+		t.Fatalf("clear layout via PATCH /v5/config failed: %d %s", r.Code, r.Body.String())
+	}
+	if a.leases[ownerB] != nil {
+		t.Fatalf("idle shared lease b was not reclaimed when last Android split cleared")
+	}
+	if r := configCall(a, "a", "POST", "/v3/lease/acquire", map[string]string{"id": strings.Repeat("a", 48)}); r.Code != 200 {
+		t.Fatalf("exclusive acquire after clearing split failed: %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestLayoutBudgetChargesActiveStreamRateNotNativeRefresh(t *testing.T) {
+	a, _ := sharedFixture(t)
+	a.controlOnly = false
+	a.androidPlayback = nil
+	a.desktopSplitPlayer = "/usr/bin/moonlight"
+	a.hwProfile = &HardwareProfile{LegacyIntelXorg: false, HardwareDecode: true, MaxBitrateKbps: 32000}
+	native := Display{
+		Active: true, Primary: true, Connector: "DP-1", EDIDHash: "edid-144", X: 0, Y: 0,
+		Current: Mode{Width: 1920, Height: 1080, Rate: 144},
+		Modes:   []Mode{{Width: 1920, Height: 1080, Rate: 144}, {Width: 1920, Height: 1080, Rate: 60}},
+	}
+	sibling := Display{
+		Active: true, Connector: "DP-2", EDIDHash: "edid-2", X: 1920, Y: 0,
+		Current: Mode{Width: 1920, Height: 1080, Rate: 60},
+		Modes:   []Mode{{Width: 1920, Height: 1080, Rate: 60}},
+	}
+	a.status.Displays = []Display{native, sibling}
+	// Active stream on 144Hz DP-1 runs at 60fps, NOT 144fps.
+	// Panel pixel budget is 1920*1080*75 + 1920*1080*60 = 279,936,000; charging DP-1 at native 144Hz (298,598,400) would overflow.
+	a.outputs = map[string]*outputSession{
+		"DP-1": {
+			outputStatus: outputStatus{Connector: "DP-1", State: "streaming", Profile: &Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 12000}},
+			cancel:       func() {},
+		},
+	}
+	plan := splitPlan{Connector: "DP-2", EDID: "edid-2", ColumnWeights: []int{1, 1}, RowWeights: []int{1},
+		Slots: []splitSlot{{1, 0, 0, 1, 1, true}, {2, 1, 0, 1, 1, true}}}
+	change := &layoutChange{
+		edit:   configEdit{Connector: "DP-2", EDID: "edid-2", Plan: &plan},
+		resume: map[string][]string{"a": {"DP-2~1", "DP-2~2"}},
+	}
+	a.mu.Lock()
+	errCode := a.layoutLimitErrorLocked(change)
+	a.mu.Unlock()
+	if errCode != "" {
+		t.Fatalf("144Hz panel streaming at 60fps should fit legacy pixel budget alongside DP-2 split: got %s", errCode)
+	}
+}

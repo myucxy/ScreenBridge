@@ -9,6 +9,7 @@ namespace ScreenBridge.Desktop;
 sealed partial class ControllerWindow
 {
     TrayIcon? desktopTray;
+    NativeMenuItem? trayDisconnectAll;
     bool exitRequested;
 
     static bool ChooseChinese(string[] args)
@@ -36,9 +37,10 @@ sealed partial class ControllerWindow
         if (!OperatingSystem.IsWindows()) return;
         var menu = new NativeMenu();
         menu.Items.Add(MenuAction(T("打开", "Open"), () => { ShowDesktopWindow(); return Task.CompletedTask; }));
-        menu.Items.Add(MenuAction(T("连接默认方案", "Connect default plan"), () => RunOperation(() => SendDashboardAsync("connect-default"))));
-        menu.Items.Add(MenuAction(T("断开本机全部", "Disconnect all local streams"), async () => { ShowDesktopWindow(); await DisconnectAllConfirmedAsync(); }));
-        menu.Items.Add(MenuAction(T("退出", "Exit"), () => { RequestDesktopExit(); return Task.CompletedTask; }));
+        menu.Items.Add(MenuAction(T("连接默认方案", "Connect default plan"), () => RunConnectionAsync(() => SendDashboardAsync("connect-default"))));
+        trayDisconnectAll = MenuAction(T("断开本机全部", "Disconnect all local streams"), async () => { ShowDesktopWindow(); await DisconnectAllConfirmedAsync(); });
+        menu.Items.Add(trayDisconnectAll);
+        menu.Items.Add(MenuAction(T("退出", "Exit"), ConfirmDesktopExitAsync));
         desktopTray = new TrayIcon { Icon = Icon, ToolTipText = Title, Menu = menu, IsVisible = true };
         desktopTray.Clicked += (_, _) => ShowDesktopWindow();
         Closed += (_, _) => desktopTray?.Dispose();
@@ -46,7 +48,9 @@ sealed partial class ControllerWindow
         {
             ShowInTaskbar = false;
             WindowState = WindowState.Minimized;
-            Opened += (_, _) => Hide();
+            EventHandler? hideOnce = null;
+            hideOnce = (_, _) => { Opened -= hideOnce; Hide(); };
+            Opened += hideOnce;
         }
     }
 
@@ -64,6 +68,22 @@ sealed partial class ControllerWindow
         if (!IsVisible) Show();
         WindowState = WindowState.Normal;
         Activate();
+    }
+
+    internal void RequestExternalExit() => RequestDesktopExit();
+
+    async Task ConfirmDesktopExitAsync()
+    {
+        var active = inventory.Values.Sum(ConfirmedCount);
+        if (dashboard?.Active == true || active > 0 || trialDecision is not null)
+        {
+            ShowDesktopWindow();
+            var prompt = active > 0
+                ? T($"当前仍有 {active} 路屏幕正在连接，退出将断开这些显示。确定退出？", $"{active} display(s) are connected. Exiting will disconnect them. Exit anyway?")
+                : T("当前有正在进行的连接或方向试用，退出将中止并释放连接。确定退出？", "A connection or orientation trial is active. Exiting will stop and release it. Exit anyway?");
+            if (!await ConfirmAsync(T("退出屏桥", "Exit ScreenBridge"), prompt)) return;
+        }
+        RequestDesktopExit();
     }
 
     void RequestDesktopExit()
@@ -87,8 +107,11 @@ sealed partial class ControllerWindow
             Width = Width, Height = Height, Position = Position, WindowStartupLocation = WindowStartupLocation.Manual
         };
         CacheEditor();
+        await FlushPendingDraftsAsync();
         foreach (var (key, draft) in activeDrafts) next.activeDrafts[key] = draft;
         foreach(var (key,edit) in receiverEdits)next.receiverEdits[key]=edit;
+        foreach (var id in acceptedChanges) next.acceptedChanges.Add(id);
+        foreach (var id in handledChanges) next.handledChanges.Add(id);
         statusTimer.Stop();
         windowsSession = null;
         lifetime.MainWindow = next;

@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"math/big"
 	"net"
@@ -152,6 +153,7 @@ type Agent struct {
 	splitOwner                     string
 	splitPlan                      *splitPlan
 	desktopSplitPlayer             string
+	desktopFirstFramePlayer        string
 	platformRegionPlacement        bool
 	mu                             sync.Mutex
 	displayIOMu                    sync.Mutex // strictly outer to mu: held only during xrandr/xset/sleep, never acquired while mu is held
@@ -1164,9 +1166,11 @@ func (a *Agent) updateDisplaysLocked(displays []Display) {
 				continue
 			}
 			old := a.saved.Config
+			oldPrivate := maps.Clone(a.saved.PrivateLayouts)
 			a.recordRotationLocked(previous, display.Rotation)
 			if err := a.persistLocked(); err != nil {
 				a.saved.Config = old
+				a.saved.PrivateLayouts = oldPrivate
 			}
 		}
 	}
@@ -1241,6 +1245,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"output_streaming":      a.supportsOutputSessions(),
 			"per_output_sharing":    a.perOutputSharingEnabled(),
 			"host_display_power":    a.power.run != nil || a.platformPlayer != "" || a.androidPlayback != nil || a.supportsOutputSessions(),
+			"display_wake":          !a.controlOnly && a.power.run != nil,
 			"exact_output_modes":    true,
 			"split_display_preview": true,
 			"quality_modes":         true,
@@ -1834,8 +1839,13 @@ func main() {
 		a.power.run = xset
 		a.power.initialize()
 		a.manageStandbyOutputs = true
-		if player := a.outputPlayer(); a.supportsOutputSessions() && supportsX11Regions(player) {
-			a.desktopSplitPlayer = player
+		if player := a.outputPlayer(); a.supportsOutputSessions() {
+			if supportsX11Regions(player) {
+				a.desktopSplitPlayer = player
+			}
+			if supportsX11FirstFrame(player) {
+				a.desktopFirstFramePlayer = player
+			}
 		}
 	}
 	a.cast = newCastManager(a)

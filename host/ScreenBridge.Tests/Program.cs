@@ -1143,6 +1143,19 @@ var screen=new DisplayInfo("DP-3",597,336,new Mode(2560,1440,59.94),[new(2560,14
         WindowsDisplay.VerifiedSecondary(targetVdd,[targetVdd,targetVdd]) is null,
         "Never pass a stale, missing, ambiguous or primary virtual target to capture after changing modes");
     Console.WriteLine("Passed: saved primary drift after a mode change and stale virtual capture rejection.");
+    var renamed = targetVdd with {Name="DISPLAY40"};
+    var captureId = Guid.NewGuid();
+    SetupPayload.DisplayOutput captured = new(renamed.Name,renamed.MonitorId!,captureId);
+    var attempts = 0;
+    var recovered = await MultiDisplay.WaitForCaptureSources(() => Task.FromResult(WindowsDisplay.VerifiedCaptureSecondary(
+        targetVdd, ++attempts == 1 ? [] : [renamed], captureId, [captured])), value=>value is not null, CancellationToken.None);
+    Require(recovered==renamed && attempts==2 &&
+        WindowsDisplay.VerifiedCaptureSecondary(targetVdd,[renamed],Guid.NewGuid(),[captured]) is null &&
+        WindowsDisplay.VerifiedCaptureSecondary(targetVdd,[renamed],captureId,[captured,captured with {Source="DISPLAY41",Id=Guid.NewGuid()}]) is null &&
+        WindowsDisplay.VerifiedCaptureSecondary(targetVdd,[renamed with {Bounds=new(0,0,960,1080)}],captureId,[captured]) is null &&
+        WindowsDisplay.UniqueSecondary(targetVdd,[replacedVdd]) is null,
+        "Re-enumeration must preserve the route's unique path and capture GUID, including when detaching a recycled DISPLAY name");
+    Console.WriteLine("Passed: delayed split capture recovery and rejection of reused display names or GUIDs.");
 }
 var primaryCapture=Guid.NewGuid();
 var virtual1=Guid.NewGuid();
@@ -1183,6 +1196,57 @@ var reused=reservations.Bind("receiver-c",[screen],virtuals,[]);
 Require(stillConnected.Single()==deskA.Single(binding=>binding.Connector==screen.Connector)&&reused.Length==1,
     "The released screen should be available to another receiver without moving the surviving display");
 var savedOptions=new ReceiverPreferences([OutputSelection.From(display2)],ResumeAtSignIn:true,ResumeRequested:true);
+{
+    var external = new WindowsDisplay.Target("DISPLAY2","driver","VDD",new(1920,0,960,1080),"unmanaged");
+    var live = new List<WindowsDisplay.Target>{external};
+    WindowsDisplay.Target Enable(string path) { var t=external with {Name=$"DISPLAY{live.Count+2}",MonitorId=path}; live.Add(t); return t; }
+    var canDetach=true;
+    var pool=new DisplayReservations(()=>live.ToArray(),t=>canDetach && live.Remove(t));
+    var right = screen with {Connector="DP1~2"};
+    var left = screen with {Connector="DP1~1"};
+    for (var cycle=0;cycle<20;cycle++)
+    {
+        using (pool.DeferCleanup())
+        {
+            var baseline=live.Select(t=>t.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            Enable("monitor-1"); Enable("monitor-2"); Enable("monitor-3");
+            pool.TrackEnabled(baseline);
+            var a=pool.Bind("a",[left,right],virtuals,[]);
+            var b=pool.Bind("b",[screen],virtuals,[]);
+            using(pool.DeferCleanup()) pool.Retain("a",new HashSet<string>{left.Connector});
+            Require(live.Count==4,"An unfinished batch must protect pending routes");
+            // First right-side launch failed. Reclaim the allocation at batch exit.
+            Require(a.Length==2 && b.Length==1,"Missing provisional routes");
+        }
+        Require(live.Count==3 && live.Contains(external),"Partial launch failure leaked a display or removed an unrelated display");
+        var leftBefore=pool.Snapshot("a").Single(); var otherBefore=pool.Snapshot("b").Single();
+        var released=virtuals.Single(v=>live.All(t=>t.MonitorId!=v.MonitorPath));
+        Enable(released.MonitorPath);
+        var retry=pool.Bind("a",[right],virtuals,[],onlyConnector:right.Connector).Single();
+        Require(retry.MonitorPath==released.MonitorPath && retry.Slot!=leftBefore.Slot && retry.Slot!=otherBefore.Slot &&
+            pool.Snapshot("a").Contains(leftBefore) && pool.Snapshot("b").Single()==otherBefore,"Targeted retry displaced a sibling route");
+        pool.Release("a"); Require(live.Count==2,"Disconnect did not preserve precisely the other receiver and unmanaged display");
+        canDetach=false; pool.Release("b"); Require(live.Count==2,"Failed detach was reported as successful");
+        canDetach=true; pool.Trim(); Require(live.SequenceEqual([external]),"Failed detach could not be retried");
+        try { using var canceled=pool.DeferCleanup(); Enable(released.MonitorPath); pool.TrackEnabled(new HashSet<string?>{external.MonitorId}); throw new OperationCanceledException(); }
+        catch(OperationCanceledException) { }
+        Require(live.SequenceEqual([external]),"Cancellation before route assignment leaked a virtual monitor");
+    }
+    Console.WriteLine("Passed: 20 split switch, partial failure, retry, cancellation and disconnect cycles with an unrelated monitor.");
+}
+{
+    const string worker="Wyse-test", identity="Info: config: 'sunshine_name' = Wyse-test\n";
+    const string fatal="Fatal: Unable to find display or encoder during startup.\n";
+    const string dxgi="Error: DuplicateOutput failed with 0x887A0022\n";
+    const string missingCapture="Error: Configured capture target unavailable; skipping encoder probe\n";
+    const string ready="Info: Found H.264 encoder: libx264 [software]\n";
+    static ManagedCapture.VideoStartup Parse(string input) => ManagedCapture.ReadVideoStartup(new StringReader(input),worker);
+    Require(Parse(identity+missingCapture+fatal+"Info: Configuration UI available")==ManagedCapture.VideoStartup.TargetUnavailable &&
+        Parse(identity+dxgi+fatal)==ManagedCapture.VideoStartup.DxgiUnavailable && Parse(identity+fatal)==ManagedCapture.VideoStartup.EncoderUnavailable &&
+        Parse(identity+dxgi+ready)==ManagedCapture.VideoStartup.Ready && Parse(fatal+ready+identity)==ManagedCapture.VideoStartup.Pending &&
+        Parse(identity+"Info: Configuration UI available")==ManagedCapture.VideoStartup.Pending,"Start must use video evidence from this worker only");
+    Console.WriteLine("Passed: current worker video readiness, missing capture display and encoder failure classification.");
+}
 {
     var panel=new DisplayInfo("DP1",500,300,new Mode(2560,1440,60),[new Mode(2560,1440,60)],Active:true,EdidSha256:"panel");
     var split=DisplaySplitPlan.Create(panel,2,1) with {ColumnWeights=[1,2]};
@@ -2051,6 +2115,7 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
         foreach (var m in new[] { StreamingPerformanceMode.Balanced, StreamingPerformanceMode.LowLatency, StreamingPerformanceMode.SharpText })
         {
             var cfg = SunshineConfigBuilder.Build(48989, "apps.json", m);
+            Require(cfg.Contains("dd_configuration_option = disabled"),"A managed capture must leave display topology under controller ownership");
             Require(cfg.Contains("keep_display_awake = false"), "Managed Sunshine must let Windows control display-off timing");
             Require(cfg.Contains("lan_encryption_mode = 2") && cfg.Contains("wan_encryption_mode = 2"), "Mandatory LAN/WAN encryption must never be disabled");
             Require(cfg.Contains("hevc_mode = 0") && cfg.Contains("av1_mode = 1"), "HEVC auto-probe and AV1 disabled invariants must hold");
@@ -2218,6 +2283,27 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             !MultiDisplay.CanResumeCoveredOutput(covered with {Occupied=true},running20m,wanted16m,"virtual-screen","virtual-screen",liveMode)&&
             !MultiDisplay.CanResumeCoveredOutput(covered with {PowerState="locked"},running20m,wanted16m,"virtual-screen","virtual-screen",liveMode),
             "Wake must not bypass pairing recovery, another host's ownership, or lock protection");
+
+        // v0.5.0 regression checks: stale layout EDID mismatch, portrait split bounds, and DesktopControl RequestId/WakeSupported serialization
+        var replacedDisp = new DisplayInfo("DP-1", 527, 296, new Mode(1920, 1080, 60), [new Mode(1920, 1080, 60)], Active: true, Primary: true, EdidSha256: "edid-new");
+        var stalePlan = new DisplaySplitPlan("DP-1", "edid-old", [1, 1], [1], [new SplitSlot(1, 0, 0, 1, 1, true), new SplitSlot(2, 1, 0, 1, 1, true)]);
+        var staleStatus = new BoxStatus("dev-stale", 2, "waiting_host", replacedDisp, null, null, null, true, null, "outputs",
+            Displays: [replacedDisp],
+            Config: new ReceiverConfig("epoch-1", 1, "Box", [new PublishedLayout(stalePlan, new Dictionary<int, string> { [1] = "r1", [2] = "r2" }, 1)], [], "cur-1"));
+        var selectableWithStale = staleStatus.SelectableDisplays;
+        Require(selectableWithStale.Length == 1 && selectableWithStale[0].Connector == "DP-1",
+            "Stale published layout with mismatched EDID must not hide the replaced physical display");
+        Require(DisplaySplitPlan.IsSupportedMode(720, 2560, 60) && DisplaySplitPlan.IsSupportedMode(1080, 1920, 60) &&
+            !DisplaySplitPlan.IsSupportedMode(4096, 2160, 60) && !DisplaySplitPlan.IsSupportedMode(2160, 4096, 60),
+            "DisplaySplitPlan.IsSupportedMode must be orientation-agnostic up to 3840x2160");
+        var cmdJson = JsonSerializer.Serialize(new DesktopCommand("refresh-all", RequestId: 42));
+        var cmdBack = JsonSerializer.Deserialize<DesktopCommand>(cmdJson);
+        var replyJson = JsonSerializer.Serialize(new DesktopReply(RequestId: 42, Settings: new DesktopSettings(
+            "zh-CN", true, false, false, "C:\\ScreenBridge", "10.0.0.1", "fp", false, "balanced", false, null,
+            true, false, false, "ready", "100%", true, false, "0.5.0", "ok", false, null, false, null, [], null, WakeSupported: true)));
+        var replyBack = JsonSerializer.Deserialize<DesktopReply>(replyJson);
+        Require(cmdBack?.RequestId == 42 && replyBack?.RequestId == 42 && replyBack.Settings?.WakeSupported == true,
+            "DesktopCommand/DesktopReply must preserve RequestId and WakeSupported across JSON serialization");
     }
     finally { perfDir.Delete(recursive: true); }
 

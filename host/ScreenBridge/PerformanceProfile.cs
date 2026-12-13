@@ -111,10 +111,10 @@ static class SunshineConfigBuilder
 
         // Security invariants (never relaxed by any performance mode):
         // - Mandatory LAN & WAN encryption (lan_encryption_mode = 2, wan_encryption_mode = 2)
-        // - Isolated display verification only, zero remote audio/keyboard/mouse/controller input
+        // - Windows owns the topology; the pinned capture verifies its target GUID.
         // - Auto-probe HEVC (0) while AV1 stays disabled (1) until separately verified; Wyse locks H.264 on receiver side.
         lines.AddRange([
-            "dd_configuration_option = verify_only",
+            "dd_configuration_option = disabled",
             "dd_resolution_option = disabled",
             "dd_refresh_rate_option = disabled",
             "keep_display_awake = false",

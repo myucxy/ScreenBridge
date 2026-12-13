@@ -172,7 +172,6 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             if (videoPort != VideoPort) pairing.PersistIdentity();
             ObjectDisposedException.ThrowIf(_disposed,this);
             // Prefer LocalSystem CaptureService so Win+L (Winlogon secure desktop) never interrupts DXGI capture.
-            var launchedAt = DateTime.UtcNow;
             if(verifySecondary is not null)await verifySecondary();
             var startedByService = await CaptureService.TryStartAsync(videoPort, config, output, name, cancellation, mode);
             Process? process = null;
@@ -190,6 +189,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
                 AttachKillOnCloseJob(process);
             }
             var address = HostComponents.LocalAddress(receiver) ?? IPAddress.Loopback;
+            var log = startedByService ? CaptureService.SlotLogPath(videoPort) : Path.Combine(config, "sunshine.log");
             var timer = Stopwatch.StartNew();
             var delayMs = 50;
             do
@@ -198,16 +198,16 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
                 if(verifySecondary is not null && WindowsDisplay.VirtualPrimary())await verifySecondary();
                 if (await HostComponents.SunshineResponds(address, videoPort, name, cancellation) && (startedByService || !process!.HasExited))
                 {
-                    if(verifySecondary is not null)await verifySecondary();
-                    return;
+                    if (CheckVideoStartup(log, name) == VideoStartup.Ready)
+                    {
+                        if(verifySecondary is not null)await verifySecondary();
+                        return;
+                    }
                 }
                 await Task.Delay(delayMs, cancellation);
                 delayMs = Math.Min(200, delayMs * 2);
             } while ((startedByService || !process!.HasExited) && timer.Elapsed < TimeSpan.FromSeconds(18));
-            var log = startedByService ? CaptureService.SlotLogPath(videoPort) : Path.Combine(config, "sunshine.log");
-            if (DxgiCaptureUnavailable(log, launchedAt))
-                throw new InvalidOperationException(Text("Windows DXGI 桌面采集资源已用尽。请减少同时连接的显示器或分区，再重试。",
-                    "Windows has run out of DXGI desktop capture slots. Reduce the number of simultaneous displays or regions and retry."));
+            CheckVideoStartup(log, name, timedOut:true);
             throw new InvalidOperationException(Text("串流组件未就绪，请查看 Sunshine 日志。", "The streaming component did not become ready. Check the Sunshine log."));
         }
         catch
@@ -217,30 +217,49 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         }
     }
 
-    static bool DxgiCaptureUnavailable(string path, DateTime launchedAt)
+    internal enum VideoStartup { Pending, Ready, TargetUnavailable, DxgiUnavailable, EncoderUnavailable }
+
+    internal sealed class TargetUnavailableException() : InvalidOperationException(Text(
+        "Sunshine 启动时找不到指定的 Windows 采集屏，请重新连接该输出。",
+        "Sunshine lost the selected Windows capture display during startup. Reconnect this output."));
+
+    internal static VideoStartup ReadVideoStartup(TextReader reader, string name, bool timedOut = false)
     {
+        var ours = false;
+        var targetMissing = false;
+        var dxgiUnavailable = false;
+        var identity = $"config: 'sunshine_name' = {name}";
+        while (reader.ReadLine() is { } line)
+        {
+            if (!ours) { ours = line.EndsWith(identity, StringComparison.Ordinal); continue; }
+            if (line.Contains("Configured capture target unavailable; skipping encoder probe", StringComparison.Ordinal)) targetMissing = true;
+            if (line.Contains("DuplicateOutput", StringComparison.OrdinalIgnoreCase) && line.Contains("0x887A0022", StringComparison.OrdinalIgnoreCase)) dxgiUnavailable = true;
+            if (line.Contains("Found H.264 encoder:", StringComparison.Ordinal)) return VideoStartup.Ready;
+            if (line.Contains("Unable to find display or encoder during startup", StringComparison.Ordinal) || line.Contains("Video failed to find working encoder", StringComparison.Ordinal))
+                return targetMissing ? VideoStartup.TargetUnavailable : dxgiUnavailable ? VideoStartup.DxgiUnavailable : VideoStartup.EncoderUnavailable;
+        }
+        return timedOut && dxgiUnavailable ? VideoStartup.DxgiUnavailable : VideoStartup.Pending;
+    }
+
+    static VideoStartup CheckVideoStartup(string path, string name, bool timedOut = false)
+    {
+        VideoStartup state;
         try
         {
-            if (File.GetLastWriteTimeUtc(path) < launchedAt) return false;
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            file.Position = Math.Max(0, file.Length - 32 * 1024);
             using var reader = new StreamReader(file);
-            var lastStart = false;
-            var unavailable = false;
-            while (reader.ReadLine() is { } line)
-            {
-                if (line.Contains("Compiling shaders", StringComparison.OrdinalIgnoreCase))
-                {
-                    lastStart = true;
-                    unavailable = false;
-                }
-                if (line.Contains("DuplicateOutput", StringComparison.OrdinalIgnoreCase) && line.Contains("0x887A0022", StringComparison.OrdinalIgnoreCase))
-                    unavailable = true;
-                else if (line.Contains("Configuration UI available", StringComparison.OrdinalIgnoreCase)) unavailable = false;
-            }
-            return lastStart && unavailable;
+            state = ReadVideoStartup(reader,name,timedOut);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return false; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return VideoStartup.Pending; }
+        return state switch
+        {
+            VideoStartup.TargetUnavailable => throw new TargetUnavailableException(),
+            VideoStartup.DxgiUnavailable => throw new InvalidOperationException(Text("Windows DXGI 桌面采集资源不足，请减少同时连接的显示器或分区，再重试。",
+                "Windows has insufficient DXGI desktop capture resources. Reduce the number of simultaneous displays or regions and retry.")),
+            VideoStartup.EncoderUnavailable => throw new InvalidOperationException(Text("Sunshine 无法为指定屏幕初始化视频采集或编码器，请查看该输出的日志。",
+                "Sunshine could not initialize capture or an encoder for the selected display. Check this output's log.")),
+            _ => state
+        };
     }
 
     public void Dispose()

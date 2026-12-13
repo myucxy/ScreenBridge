@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$InstallerOutput)
 
 $ErrorActionPreference = 'Stop'
@@ -28,7 +28,7 @@ foreach ($folder in 'DesktopDirectory','Programs') {
     # WScript.Shell uses the system ANSI code page for some .lnk paths. Use the Unicode shell namespace.
     $item = $shell.NameSpace($directory).ParseName('屏桥 ScreenBridge.lnk')
     $target = if ($item -and $item.IsLink) { $item.GetLink.Path }
-    if (!(Test-Path -LiteralPath $link) -or !$target -or (Get-Item -LiteralPath $target).FullName -ne (Get-Item -LiteralPath $ui).FullName) {
+    if (!(Test-Path -LiteralPath $link) -or !$target -or !(Test-Path -LiteralPath $target) -or (Get-Item -LiteralPath $target).FullName -ne (Get-Item -LiteralPath $ui).FullName) {
         $details = (Select-String -LiteralPath $log -Pattern 'shortcut|\.lnk|selected tasks' | Select-Object -Last 6).Line -join ' '
         $badLinks += "$folder exists=$(Test-Path -LiteralPath $link) target=$target expected=$ui $details"
     }
@@ -37,9 +37,13 @@ foreach ($problem in $badLinks) { Write-Host "::error file=scripts/Test-DesktopI
 # Hosted Windows runners can expose a 1024-pixel desktop. Request the deterministic
 # 760 x 570 layout and let the same UI tests assert the compact controls are active.
 $p = Start-Process -FilePath $ui -ArgumentList "--zh --dashboard-smoke `"$report`" --narrow" -WorkingDirectory $install -PassThru -WindowStyle Hidden
-if (!$p.WaitForExit(90000)) { throw 'Installed dashboard timed out' }
-if ($p.ExitCode -ne 0 -or (Get-Content $report -Raw) -notlike 'PASS*') {
-    $summary = if (Test-Path $report) { Get-Content $report -First 1 } else { 'No test report' }
+if (!$p.WaitForExit(90000)) {
+    try { $p.Kill($true) } catch { }
+    throw 'Installed dashboard timed out'
+}
+$reportText = if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -Raw } else { '' }
+if ($p.ExitCode -ne 0 -or $reportText -notlike 'PASS*') {
+    $summary = if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -First 1 } else { 'No test report' }
     throw "Installed dashboard failed ($($p.ExitCode)): $summary"
 }
 $start = [Diagnostics.ProcessStartInfo]::new($backend,'--desktop-session --en --test-profile')
@@ -60,5 +64,69 @@ try {
     if (!$session.WaitForExit(15000)) { $session.Kill($true); throw 'Windows backend did not exit' }
 }
 if ($session.ExitCode -ne 0) { throw 'Windows backend returned an error' }
+
+# Exercise production frontend + WindowsHost startup and overwrite upgrade while running in tray.
+$live = Start-Process -FilePath $ui -ArgumentList '--en --sign-in --test-profile' -WorkingDirectory $install -PassThru
+try {
+    $ready = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 250
+        if ($live.HasExited) { throw "Production controller exited prematurely with code $($live.ExitCode)" }
+        try {
+            $m1 = [Threading.Mutex]::OpenExisting('Local\ScreenBridge-Avalonia')
+            $m1.Dispose()
+            $m2 = [Threading.Mutex]::OpenExisting('Local\ScreenBridge')
+            $m2.Dispose()
+            $ready = $true
+            break
+        } catch [Threading.WaitHandleCannotBeOpenedException] { }
+    }
+    if (!$ready) { throw 'Production frontend did not initialize WindowsHost backend' }
+
+    $upgradeLog = Join-Path $env:RUNNER_TEMP 'screenbridge-upgrade.log'
+    $up = Start-Process -FilePath $setup -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /LOG=`"$upgradeLog`" /DIR=`"$install`"" -PassThru -WindowStyle Hidden
+    if (!$up.WaitForExit(180000) -or $up.ExitCode -ne 0) {
+        throw "Overwrite upgrade while running failed, code $($up.ExitCode)"
+    }
+    if (!$live.WaitForExit(10000)) {
+        try { $live.Kill($true) } catch { }
+        throw 'Running controller was not closed during overwrite upgrade'
+    }
+    if ($live.ExitCode -ne 0) {
+        throw "Running controller was force-killed instead of exiting gracefully during upgrade (exit=$($live.ExitCode))"
+    }
+} finally {
+    if (!$live.HasExited) { try { $live.Kill($true) } catch { } }
+}
+
+# Verify silent uninstall while running gracefully exits the controller and removes installed binaries.
+$liveUnins = Start-Process -FilePath $ui -ArgumentList '--en --sign-in --test-profile' -WorkingDirectory $install -PassThru
+try {
+    $readyUnins = $false
+    for ($i = 0; $i -lt 40; $i++) {
+        Start-Sleep -Milliseconds 250
+        if ($liveUnins.HasExited) { throw "Post-upgrade controller exited prematurely with code $($liveUnins.ExitCode)" }
+        try {
+            $frontMutex = [Threading.Mutex]::OpenExisting('Local\ScreenBridge-Avalonia')
+            $frontMutex.Dispose()
+            $hostMutex = [Threading.Mutex]::OpenExisting('Local\ScreenBridge')
+            $hostMutex.Dispose()
+            $readyUnins = $true
+            break
+        } catch [Threading.WaitHandleCannotBeOpenedException] { }
+    }
+    if (!$readyUnins) { throw 'Post-upgrade controller did not start WindowsHost backend' }
+
+    $unins = Join-Path $install 'unins000.exe'
+    if (!(Test-Path -LiteralPath $unins)) { throw 'Uninstaller missing after upgrade' }
+    $u = Start-Process -FilePath $unins -ArgumentList '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART' -PassThru -WindowStyle Hidden
+    if (!$u.WaitForExit(120000) -or $u.ExitCode -ne 0) { throw "Silent uninstall failed, code $($u.ExitCode)" }
+    if (!$liveUnins.WaitForExit(10000) -or $liveUnins.ExitCode -ne 0) {
+        throw "Running controller did not exit gracefully during uninstall (exit=$($liveUnins.ExitCode))"
+    }
+} finally {
+    if (!$liveUnins.HasExited) { try { $liveUnins.Kill($true) } catch { } }
+}
+if (Test-Path -LiteralPath $ui) { throw 'Main executable still present after uninstall' }
 if ($badLinks.Count) { throw "Shortcut mismatch: $($badLinks -join ' / ')" }
-Write-Host "PASS Installed ScreenBridge $Version, shortcuts, Avalonia dashboard and Windows backend"
+Write-Host "PASS Installed ScreenBridge $Version, shortcuts, Avalonia dashboard, live graceful upgrade, and live uninstall"

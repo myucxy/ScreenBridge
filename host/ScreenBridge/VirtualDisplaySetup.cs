@@ -165,17 +165,23 @@ static class VirtualDisplaySetup
         bool Verify()
         {
             var wait=Stopwatch.StartNew();
+            int RemainingAttempts() => Math.Clamp((int)Math.Ceiling((10_000 - wait.ElapsedMilliseconds) / 200.0), 1, 12);
             while(wait.Elapsed<TimeSpan.FromSeconds(10))
             {
                 if(WindowsDisplay.DriverStatus(instance)==WindowsDisplay.DriverState.Ready)
                 {
-                    WindowsDisplay.EnsurePhysicalPrimary(primary,afterDriverChange:true).GetAwaiter().GetResult();
-                    if(HasOriginalPrimary(primary))
+                    try
                     {
-                        WindowsDisplay.TryEnableVirtualDisplays(count);
-                        WindowsDisplay.EnsurePhysicalPrimary(primary).GetAwaiter().GetResult();
-                        if(HasOriginalPrimary(primary) && WindowsDisplay.FindVirtualDisplays(false).Count>=count)return true;
+                        WindowsDisplay.EnsurePhysicalPrimary(primary,afterDriverChange:true,maxAttempts:RemainingAttempts()).GetAwaiter().GetResult();
+                        if(HasOriginalPrimary(primary))
+                        {
+                            WindowsDisplay.TryEnableVirtualDisplays(count);
+                            if(wait.Elapsed>=TimeSpan.FromSeconds(10))break;
+                            WindowsDisplay.EnsurePhysicalPrimary(primary,maxAttempts:RemainingAttempts()).GetAwaiter().GetResult();
+                            if(HasOriginalPrimary(primary) && WindowsDisplay.FindVirtualDisplays(false).Count>=count)return true;
+                        }
                     }
+                    catch(InvalidOperationException) { }
                 }
                 Thread.Sleep(200);
             }

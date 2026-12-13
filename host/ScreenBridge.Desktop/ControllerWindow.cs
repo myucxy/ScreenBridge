@@ -74,8 +74,10 @@ sealed partial class ControllerWindow : Window
         Title = T("屏桥 · ScreenBridge", "ScreenBridge");
         Width = 1120;
         Height = 720;
-        MinWidth = 760;
-        MinHeight = 570;
+        MinWidth = 680;
+        MinHeight = 460;
+        Opened += (_, _) => ClampToWorkingArea();
+        PositionChanged += (_, _) => ClampToWorkingArea();
         Background = BackgroundBrush;
         Foreground = TextBrush;
         FontFamily = new FontFamily("Segoe UI, Microsoft YaHei UI");
@@ -120,6 +122,7 @@ sealed partial class ControllerWindow : Window
         };
         canvas.RatioDragged += (columns, weights) => ApplyRatio(columns, weights, true);
         canvas.RegionClicked += (id,add)=>SelectRegion(id,add||editingReceiver);
+        canvas.SelectionCleared += () => { if (highlighted.Count > 0) { highlighted.Clear(); RefreshLayout(); } };
         merge.Click += (_, _) => EditRegions(true);
         separate.Click += (_, _) => EditRegions(false);
         save.Click += async (_, _) =>
@@ -245,7 +248,8 @@ sealed partial class ControllerWindow : Window
     static StackPanel Field(string title, Control input, Control? detail = null)
     {
         AutomationProperties.SetName(input, title);
-        var field = new StackPanel { Spacing = 4, Children = { new TextBlock { Text = title, Foreground = MutedBrush }, input } };
+        var field = new StackPanel { Spacing = 4, Children = { new TextBlock { Text = title, Foreground = MutedBrush,
+            TextWrapping = TextWrapping.Wrap }, input } };
         if (detail is not null) field.Children.Add(detail);
         return field;
     }
@@ -448,11 +452,27 @@ sealed partial class ControllerWindow : Window
             columnPixels.Text = AxisPixels(mode.Width, plan.ColumnWeights);
             rowPixels.Text = AxisPixels(mode.Height, plan.RowWeights);
             UpdateRows(regions);
-            canvas.Update(mode, plan, regions, highlighted,editingReceiver?regionNames:null);
+            var receiver = selected is null ? null : inventory.GetValueOrDefault(selected.Id);
+            canvas.Update(mode, plan, regions, highlighted, editingReceiver ? regionNames : null,
+                receiver?.SplitWidth ?? 3840, receiver?.SplitHeight ?? 2160);
         }
         finally { updating = false; }
         RefreshFooter(regions);
         if(editingReceiver)UpdateEditorActions();
+    }
+
+    void ClampToWorkingArea()
+    {
+        if (DashboardLab || LayoutLab || WindowState == WindowState.Maximized) return;
+        var screen = Screens.ScreenFromWindow(this);
+        if (screen is null || screen.Scaling <= 0) return;
+        var workW = screen.WorkingArea.Width / screen.Scaling;
+        var workH = screen.WorkingArea.Height / screen.Scaling;
+        if (workW <= 0 || workH <= 0) return;
+        MinWidth = Math.Min(680, Math.Max(480, workW - 24));
+        MinHeight = Math.Min(460, Math.Max(380, workH - 24));
+        if (Width > workW) Width = Math.Max(MinWidth, workW - 12);
+        if (Height > workH) Height = Math.Max(MinHeight, workH - 12);
     }
 
     static string AxisPixels(int length, int[] weights)
@@ -501,7 +521,10 @@ sealed partial class ControllerWindow : Window
             row.Use.IsChecked = region.Selected;
             row.Label.Background = highlighted.Contains(region.Id) ? OutlineBrush : CardBrush;
             row.Size.Text = $"{region.Width} × {region.Height}";
-            var supported = region.ModeSupported && (receiver is null || region.Width <= receiver.SplitWidth && region.Height <= receiver.SplitHeight);
+            var fitsReceiver = receiver is null ||
+                (Math.Max(region.Width, region.Height) <= Math.Max(receiver.SplitWidth, receiver.SplitHeight) &&
+                 Math.Min(region.Width, region.Height) <= Math.Min(receiver.SplitWidth, receiver.SplitHeight));
+            var supported = region.ModeSupported && fitsReceiver;
             row.State.Text = editingReceiver && (supported||Whole)?"":supported ? T("可用", "Supported") : T("尺寸受限", "Size limit");
             row.State.Foreground = supported ? MutedBrush : WarningBrush;
         }
@@ -518,10 +541,12 @@ sealed partial class ControllerWindow : Window
             use.MinWidth=24;use.MinHeight=26;label.FontSize=13;label.Padding=new Thickness(5,2);label.MinHeight=26;
             row.Size.FontSize=12;row.Size.VerticalAlignment=row.State.VerticalAlignment=VerticalAlignment.Center;
             row.Size.HorizontalAlignment=HorizontalAlignment.Right;
+            row.Size.Margin=new Thickness(0,0,6,0);
+            row.State.Margin=new Thickness(0,0,6,0);
         }
         var grid = new Grid { ColumnDefinitions = new ColumnDefinitions(editingReceiver?"Auto,Auto,*,Auto":"Auto,Auto,*"), ColumnSpacing = 5,
             Children = { new Border { Background = BackgroundBrush, CornerRadius = new CornerRadius(6) } } };
-        Grid.SetColumnSpan(grid.Children[0], 3);
+        Grid.SetColumnSpan(grid.Children[0], editingReceiver ? 4 : 3);
         Place(grid, use, 0, 0);
         Place(grid, label, 1, 0);
         if(editingReceiver){Place(grid,row.Size,2,0);Place(grid,row.State,3,0);}
@@ -549,10 +574,11 @@ sealed partial class ControllerWindow : Window
         var limit=device is null?DisplaySplitPlan.MaxAxis:device.Config?.MaxGridAxis??DisplaySplitPlan.LegacyAxis;
         var compatible=plan?.FitsGrid(limit)==true;
         var independent=editingReceiver && device?.Config is {CanShare:true,RegionCapacity:>0};
-        validForPlayback=!split || compatible && selectedRegions.Length>0 && (independent||selectedRegions.Length<=2) && selectedRegions.All(region=>region.ModeSupported&&(device is null || region.Width<=device.SplitWidth && region.Height<=device.SplitHeight)) && (independent||budget<=0||DisplaySplitPlan.MinimumBitrate(regions)<=budget);
+        validForPlayback=!split || compatible && selectedRegions.Length>0 && (independent||selectedRegions.Length<=2) && selectedRegions.All(region=>region.ModeSupported&&(device is null || Math.Max(region.Width,region.Height)<=Math.Max(device.SplitWidth,device.SplitHeight) && Math.Min(region.Width,region.Height)<=Math.Min(device.SplitWidth,device.SplitHeight))) && (independent||budget<=0||DisplaySplitPlan.MinimumBitrate(regions)<=budget);
         if(!editingReceiver)SetOperationsEnabled();else if(!columnsValid||!rowsValid)UpdateEditorActions();
         merge.IsEnabled = highlighted.Count >= 2 && columnsValid && rowsValid;
         separate.IsEnabled = highlighted.Count == 1 && columnsValid && rowsValid && plan?.Slots.Any(s => highlighted.Contains(s.Id) && (s.Columns > 1 || s.Rows > 1)) == true;
+        clearHighlight.IsVisible = highlighted.Count > 0;
         if (!columnsValid || !rowsValid)
         {
             var axis=!columnsValid?T("列比例","Column ratio"):T("行比例","Row ratio");
@@ -561,7 +587,7 @@ sealed partial class ControllerWindow : Window
         }
         var count = regions.Count(region => region.Selected);
         var rate = plan?.RegionRate(mode.Rate) ?? mode.Rate;
-        if(split && !compatible){Message(T($"接收端仅支持 {limit} × {limit} 网格。可先保存草稿，升级接收端后再应用。",$"Receiver limit is {limit} × {limit}. Save a draft or update the receiver to apply."),true);return;}
+        if(split && !compatible){Message(T($"接收端仅支持 {limit} × {limit} 网格。修改已自动暂存到本机，升级接收端后再应用。",$"Receiver limit is {limit} × {limit}. Edits are auto-saved locally; update the receiver to apply."),true);return;}
         if(split && count==0){Message(T("请至少启用一个分区。","Enable at least one region."),true);return;}
         if(split && !independent && count>2){Message(T("此版本最多启用 2 区，升级接收端可独立设置更多分区。","This receiver allows two regions. Update it to enable more."),true);return;}
         if (split && !independent && budget > 0 && DisplaySplitPlan.MinimumBitrate(regions) > budget)

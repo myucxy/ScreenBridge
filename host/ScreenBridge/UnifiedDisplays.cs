@@ -762,8 +762,20 @@ sealed partial class MainWindow
         SetStatus(() => Text($"已断开 {address}，默认方案已保留。", $"Disconnected {address}. Default plan kept."));
     }
 
+    void TrackSavedVirtualDisplays()
+    {
+        if (!Directory.Exists(_settingsFolder)) return;
+        foreach (var file in Directory.EnumerateFiles(_settingsFolder,"outputs-*.json"))
+        {
+            var id=Path.GetFileNameWithoutExtension(file)["outputs-".Length..];
+            _reservations.TrackPreviousBindings(MultiDisplay.ReadSavedBindings(_settingsFolder,id));
+        }
+    }
+
     async Task DisconnectAllAsync()
     {
+        using var cleanup = _reservations.DeferCleanup();
+        TrackSavedVirtualDisplays();
         var activeAddresses = _pairedReceivers.Keys
             .Where(addr => _outputControllers[addr].Requested || _resumePending.Contains(addr) || (_desiredConnection && _client?.Address.ToString() == addr))
             .ToArray();
@@ -788,6 +800,8 @@ sealed partial class MainWindow
             return;
         }
 
+        using var planCleanup = _reservations.DeferCleanup();
+        if (_legacyDisplay is null) TrackSavedVirtualDisplays();
         if(useDrafts)SaveAllDrafts();
         _unifiedConnectErrors.Clear();
         SetStatus(() => Text("正在检查所有已选接收端和显示器…", "Checking selected receivers and displays…"));
@@ -824,7 +838,9 @@ sealed partial class MainWindow
             var client = _pairedReceivers[address];
             var ctrl = _outputControllers[address];
             var prefs = SafeReadPreferences(client);
-            if(useDrafts && _desktopSession && (_releasedRegions.ContainsKey(address)||_temporaryRegions.ContainsKey(address)))
+            // Explicit user Apply/Connect plan clears temporary region releases on targeted receivers.
+            _releasedRegions.Remove(address);
+            if(useDrafts && _desktopSession && _temporaryRegions.ContainsKey(address))
                 prefs=prefs with {Selected=SessionSelection(address,prefs.Selected??[])};
             var selected = prefs.Selected ?? [];
             var status = _inventories.GetValueOrDefault(address);
@@ -902,6 +918,7 @@ sealed partial class MainWindow
 
         var reservationsBefore=new Dictionary<BoxClient,(bool Held,string[] Claims)>();
         var completed=new HashSet<BoxClient>();
+        var existingVirtuals = WindowsDisplay.FindVirtualDisplays(false).Select(d => d.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         try
         {
         foreach(var item in toRun.Where(target=>target.NeedsWork && target.Eligible.Any(display=>display.RegionId!=null)).ToArray())
@@ -928,7 +945,6 @@ sealed partial class MainWindow
             .Where(p => !string.IsNullOrWhiteSpace(p))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        var existingVirtuals = WindowsDisplay.FindVirtualDisplays().Select(d => d.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
 
         if (SetupPayload.Bundled) await _setup.EnsureCapture();
         cancellation.ThrowIfCancellationRequested();
@@ -940,7 +956,7 @@ sealed partial class MainWindow
         if (WindowsDisplay.FindVirtualDisplays().Count < totalNeeded)
         {
             SetStatus(() => Text($"正在统一分配 {totalNeeded} 块虚拟屏…", $"Allocating {totalNeeded} virtual displays…"));
-            if (!WindowsDisplay.HasInstalledDriver()) await _setup.Prepare(extend: false, installDriver: true);
+            if (!WindowsDisplay.HasInstalledDriver()) await _setup.Prepare(extend: false, installDriver: true, cancellation: cancellation);
             cancellation.ThrowIfCancellationRequested();
             await ConfigureVirtualDisplays(totalNeeded, cancellation, preferredPaths, desiredExactModes);
         }
@@ -955,7 +971,7 @@ sealed partial class MainWindow
             if (missing.Length > 0)
             {
                 SetStatus(() => Text("正在为所选显示器统一准备分辨率，虚拟屏会短暂重连…", "Preparing resolutions for selected displays. Virtual displays will reconnect briefly…"));
-                await DriverSetup.RequestVirtualDisplays(totalNeeded, missing);
+                await DriverSetup.RequestVirtualDisplays(totalNeeded, missing, cancellation: cancellation);
                 cancellation.ThrowIfCancellationRequested();
                 var deadline = Stopwatch.StartNew();
                 do
@@ -1015,7 +1031,6 @@ sealed partial class MainWindow
             finally
             {
                 _batchVirtualPaths=null;
-                _reservations.Trim();
             }
             cancellation.ThrowIfCancellationRequested();
         }
@@ -1069,6 +1084,7 @@ sealed partial class MainWindow
         }
         finally
         {
+            _reservations.TrackEnabled(existingVirtuals);
             foreach(var (client,prior) in reservationsBefore.Where(item=>!completed.Contains(item.Key)))
             {
                 if(!prior.Held){await ReleaseReceiverLease(client);continue;}

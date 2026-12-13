@@ -49,6 +49,8 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable orientationTimeout = () -> {
         awaitingOrientation = false;
+        expectedRotation = null;
+        orientationFlippedOnce = false;
         reportDisplay();
     };
     private ScheduledFuture<?> polling;
@@ -66,8 +68,8 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private volatile boolean playerReady;
     private AlertDialog exitDialog;
     private AlertDialog orientationDialog;
-    private int session;
-    private boolean foreground;
+    private volatile int session;
+    private volatile boolean foreground;
     private String requestedDownload = "";
     private String pendingInstall = "";
     private String touchEpoch = "";
@@ -81,7 +83,11 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private final Runnable flushPendingMove = this::flushCoalescedMove;
     private String language;
     private boolean landscape;
-    private boolean awaitingOrientation;
+    private volatile boolean awaitingOrientation;
+    private volatile int orientationEpoch;
+    private Integer expectedRotation;
+    private int requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
+    private boolean orientationFlippedOnce;
     private String lastRotation = "";
     private float gestureX, gestureY;
     private boolean edgeGesture;
@@ -109,12 +115,15 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         super.onStart();
         foreground = true;
         int viewSession = session = ++nextSession;
+        int epoch = orientationEpoch;
         var display = settledDisplayMode();
         playerReady = false;
         WORKER.execute(() -> {
             var negotiated = player.negotiate(display);
             agent.start(viewSession, negotiated);
-            playerReady = negotiated != null && negotiated.decoders() > 0;
+            if (viewSession == session && epoch == orientationEpoch && foreground && !awaitingOrientation) {
+                playerReady = negotiated != null && negotiated.decoders() > 0;
+            }
         });
         if (awaitingOrientation) main.postDelayed(orientationTimeout, 1_500);
         polling = WORKER.scheduleWithFixedDelay(() -> {
@@ -197,11 +206,14 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private void reportDisplay() {
         var mode = settledDisplayMode();
         int viewSession = session;
+        int epoch = orientationEpoch;
         if (mode == null) { playerReady = false; return; }
         if (foreground) WORKER.execute(() -> {
             var negotiated = player.negotiate(mode);
-            agent.setDisplay(viewSession, negotiated);
-            playerReady = negotiated.decoders() > 0;
+            if (viewSession == session && epoch == orientationEpoch && foreground && !awaitingOrientation) {
+                agent.setDisplay(viewSession, negotiated);
+                playerReady = negotiated.decoders() > 0;
+            }
         });
     }
 
@@ -210,7 +222,22 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         if (!awaitingOrientation) return mode;
         int expected = landscape ? Configuration.ORIENTATION_LANDSCAPE : Configuration.ORIENTATION_PORTRAIT;
         if (getResources().getConfiguration().orientation != expected || mode == null || (mode.width() >= mode.height()) != landscape) return null;
+        if (expectedRotation != null && mode.rotation() != expectedRotation) {
+            // Some devices map PORTRAIT/LANDSCAPE to 270/90 opposite of the initial request; try the reverse constant once.
+            if (!orientationFlippedOnce && (mode.rotation() % 180) == (expectedRotation % 180)) {
+                orientationFlippedOnce = true;
+                int alternate = requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+                    : requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+                    : requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_PORTRAIT ? ActivityInfo.SCREEN_ORIENTATION_REVERSE_PORTRAIT
+                    : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+                requestedOrientation = alternate;
+                setRequestedOrientation(alternate);
+            }
+            return null;
+        }
         awaitingOrientation = false;
+        expectedRotation = null;
+        orientationFlippedOnce = false;
         main.removeCallbacks(orientationTimeout);
         return mode;
     }
@@ -315,9 +342,13 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     @SuppressLint("SourceLockedOrientationActivity") // User-selected lock applies only to this receiver window.
     private void applyOrientation() {
         int expected = landscape ? Configuration.ORIENTATION_LANDSCAPE : Configuration.ORIENTATION_PORTRAIT;
+        orientationEpoch++;
+        expectedRotation = null;
+        orientationFlippedOnce = false;
         awaitingOrientation = getResources().getConfiguration().orientation != expected;
         if (awaitingOrientation) playerReady = false;
-        setRequestedOrientation(landscape ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+        requestedOrientation = landscape ? ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT;
+        setRequestedOrientation(requestedOrientation);
         main.removeCallbacks(orientationTimeout);
         if (awaitingOrientation && foreground) main.postDelayed(orientationTimeout, 1_500);
     }
@@ -333,11 +364,16 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         dismissOrientation();
         cancelTouch();
         standby.setOrientationSelection(landscape);
-        awaitingOrientation = true;
+        expectedRotation = angle;
+        orientationEpoch++;
+        requestedOrientation = requested;
+        orientationFlippedOnce = false;
+        awaitingOrientation = current.rotation() != angle;
         playerReady = false;
         setRequestedOrientation(requested);
         main.removeCallbacks(orientationTimeout);
-        main.postDelayed(orientationTimeout, 1500);
+        if (awaitingOrientation) main.postDelayed(orientationTimeout, 2500);
+        else reportDisplay();
     }
 
     private void chooseOrientation() {

@@ -1,0 +1,34 @@
+diff --git a/src/display_device.cpp b/src/display_device.cpp
+index bcc81bd..6b59a96 100644
+--- a/src/display_device.cpp
++++ b/src/display_device.cpp
+@@ -27,6 +27,7 @@
+ 
+ // platform-specific includes
+ #ifdef _WIN32
++  #include <display_device/noop_settings_persistence.h>
+   #include <display_device/windows/settings_manager.h>
+   #include <display_device/windows/win_api_layer.h>
+   #include <display_device/windows/win_display_device.h>
+@@ -655,12 +656,18 @@ namespace display_device {
+      */
+     std::unique_ptr<SettingsManagerInterface> make_settings_manager([[maybe_unused]] const std::filesystem::path &persistence_filepath, [[maybe_unused]] const config::video_t &video_config) {
+ #ifdef _WIN32
++      // A pinned capture with display configuration disabled only resolves the
++      // target GUID. Never import another worker's saved desktop on startup.
++      std::shared_ptr<SettingsPersistenceInterface> persistence;
++      if (!video_config.output_name.empty() && video_config.dd.configuration_option == config::video_t::dd_t::config_option_e::disabled) {
++        persistence = std::make_shared<NoopSettingsPersistence>();
++      } else {
++        persistence = std::make_shared<FileSettingsPersistence>(persistence_filepath);
++      }
+       return std::make_unique<SettingsManager>(
+         std::make_shared<WinDisplayDevice>(std::make_shared<WinApiLayer>()),
+         std::make_shared<sunshine_audio_context_t>(),
+-        std::make_unique<PersistentState>(
+-          std::make_shared<FileSettingsPersistence>(persistence_filepath)
+-        ),
++        std::make_unique<PersistentState>(std::move(persistence)),
+         WinWorkarounds {
+           .m_hdr_blank_delay = video_config.dd.wa.hdr_toggle_delay != std::chrono::milliseconds::zero() ? std::make_optional(video_config.dd.wa.hdr_toggle_delay) : std::nullopt
+         }

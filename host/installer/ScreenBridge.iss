@@ -43,7 +43,7 @@ Compression=lzma2/normal
 SolidCompression=yes
 WizardStyle=modern
 CloseApplications=yes
-CloseApplicationsFilter=ScreenBridge.exe,ScreenBridge.Desktop.exe,ScreenBridge.Desktop.dll
+CloseApplicationsFilter=ScreenBridge.exe,ScreenBridge.Desktop.dll
 RestartApplications=no
 
 [Languages]
@@ -108,6 +108,84 @@ Filename: "{app}\ScreenBridge.exe"; Description: "{cm:LaunchAfter}"; Flags: nowa
 Filename: "{app}\ScreenBridge.exe"; Flags: nowait skipifnotsilent; Check: HasRelaunchParam
 
 [Code]
+const
+  EVENT_MODIFY_STATE = $0002;
+  SYNCHRONIZE = $00100000;
+
+function OpenEventW(dwDesiredAccess: LongWord; bInheritHandle: Boolean; lpName: string): THandle;
+  external 'OpenEventW@kernel32.dll stdcall';
+function SetEvent(hEvent: THandle): Boolean;
+  external 'SetEvent@kernel32.dll stdcall';
+function OpenMutexW(dwDesiredAccess: LongWord; bInheritHandle: Boolean; lpName: string): THandle;
+  external 'OpenMutexW@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Boolean;
+  external 'CloseHandle@kernel32.dll stdcall';
+
+function IsNamedMutexAlive(Name: string): Boolean;
+var
+  H: THandle;
+begin
+  H := OpenMutexW(SYNCHRONIZE, False, Name);
+  Result := H <> 0;
+  if H <> 0 then
+    CloseHandle(H);
+end;
+
+procedure StopInstalledScreenBridge(TargetDir: string);
+var
+  Evt: THandle;
+  Attempt, ResultCode: Integer;
+  NormalizedDir, ExitEventName, EscapedDir, Script: string;
+begin
+  // 1. Ask only the Avalonia controller installed in TargetDir to exit gracefully so it stops streams and releases receiver leases.
+  NormalizedDir := LowerCase(RemoveBackslashUnlessRoot(TargetDir));
+  ExitEventName := 'Local\ScreenBridge-Desktop-Exit-' + LowerCase(GetSHA1OfString(Utf8Encode(NormalizedDir)));
+  Evt := OpenEventW(EVENT_MODIFY_STATE, False, ExitEventName);
+  if Evt <> 0 then
+  begin
+    SetEvent(Evt);
+    CloseHandle(Evt);
+    for Attempt := 1 to 120 do
+    begin
+      if (not IsNamedMutexAlive('Local\ScreenBridge-Avalonia')) and (not IsNamedMutexAlive('Local\ScreenBridge')) then
+        break;
+      Sleep(150);
+    end;
+  end;
+
+  // 2. Scoped fallback: only stop processes belonging to the current user whose executable lives under TargetDir.
+  if (TargetDir <> '') and DirExists(TargetDir) then
+  begin
+    EscapedDir := TargetDir;
+    StringChangeEx(EscapedDir, '''', '''''', True);
+    Script :=
+      '$root = [IO.Path]::GetFullPath(''' + EscapedDir + ''').TrimEnd(''\'') + ''\''; ' +
+      '$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value; ' +
+      'Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object { $_.Name -eq ''ScreenBridge.exe'' } | ForEach-Object { ' +
+      '  $p = $_.ExecutablePath; if ($p -and $p.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { ' +
+      '    $sid = (Invoke-CimMethod -InputObject $_ -MethodName GetOwnerSid -ErrorAction SilentlyContinue).Sid; ' +
+      '    if ($sid -eq $me) { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } ' +
+      '  } ' +
+      '}';
+    Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -NonInteractive -WindowStyle Hidden -Command "' + Script + '"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Sleep(250);
+  end;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+begin
+  StopInstalledScreenBridge(ExpandConstant('{app}'));
+  Result := '';
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  StopInstalledScreenBridge(ExpandConstant('{app}'));
+  Result := True;
+end;
+
 function HasRelaunchParam(): Boolean;
 var
   I: Integer;

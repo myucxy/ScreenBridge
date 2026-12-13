@@ -112,7 +112,7 @@ sealed partial class MainWindow
             return btn;
         }
         _checkUpdatesBtn = MakeBtn("CheckUpdatesButton", "检查更新", "Check for updates", () => CheckForUpdatesAsync(forceNetwork: true, silent: false));
-        _downloadClientUpdateBtn = MakeBtn("DownloadClientUpdateButton", "下载更新", "Download update", DownloadClientUpdateAsync);
+        _downloadClientUpdateBtn = MakeBtn("DownloadClientUpdateButton", "下载更新", "Download update", () => DownloadClientUpdateAsync());
         _downloadClientUpdateBtn.Selected = true;
         _restartClientUpdateBtn = MakeBtn("RestartClientUpdateButton", "立即重启并更新", "Restart and update", () => RestartToApplyClientUpdateAsync());
         _restartClientUpdateBtn.Selected = true;
@@ -438,15 +438,21 @@ sealed partial class MainWindow
         if (!IsDisposed) RefreshUpdateUi();
     }
 
-    void ScheduleStartupUpdateCheck()
+    string? _deferredUpdateResumeAddress;
+
+    void ScheduleStartupUpdateCheck(bool deferResume = false)
     {
         SelfUpdateManager.CleanupBackupAfterBoot();
         _pendingClientUpdate = _updates.ReadPendingClientUpdate();
         var resumeAddr = _updates.ConsumeResumeAfterUpdate();
         if (resumeAddr is not null && _pairedReceivers.ContainsKey(resumeAddr))
         {
-            SelectReceiver(resumeAddr);
-            _ = Act(DashboardConnect, userAction: false);
+            if (deferResume) _deferredUpdateResumeAddress = resumeAddr;
+            else
+            {
+                SelectReceiver(resumeAddr);
+                _ = Act(DashboardConnect, userAction: false);
+            }
         }
         var prefs = _updates.ReadPreferences();
         // Hydrate any cached GitHub Release immediately so detected updates show the Download button right away.
@@ -478,7 +484,7 @@ sealed partial class MainWindow
         });
     }
 
-    async Task CheckForUpdatesAsync(bool forceNetwork, bool silent)
+    async Task CheckForUpdatesAsync(bool forceNetwork, bool silent, CancellationToken cancellation = default)
     {
         var gen = ++_updateCheckGeneration;
         var prefs = _updates.ReadPreferences();
@@ -486,7 +492,7 @@ sealed partial class MainWindow
         {
             _clientUpdateProgress = Text("正在检查 GitHub Release…", "Checking GitHub Releases…");
             RefreshUpdateUi();
-            var latest = await _updates.CheckLatestReleaseAsync(prefs.IncludePrereleases, forceNetwork);
+            var latest = await _updates.CheckLatestReleaseAsync(prefs.IncludePrereleases, forceNetwork, cancellation);
             if (gen == _updateCheckGeneration) _latestRelease = latest;
             _pendingClientUpdate = _updates.ReadPendingClientUpdate();
             await RefreshAllReceiverInfosForUpdatesAsync();
@@ -895,7 +901,7 @@ sealed partial class MainWindow
         }
     }
 
-    async Task DownloadClientUpdateAsync()
+    async Task DownloadClientUpdateAsync(CancellationToken cancellation = default)
     {
         if (_latestRelease is not { WindowsAsset: { } asset } rel) return;
         var progress = new Progress<int>(p =>
@@ -903,7 +909,7 @@ sealed partial class MainWindow
             _clientUpdateProgress = Text($"正在下载并校验 v{rel.CleanVersion}… {p}%", $"Downloading and verifying v{rel.CleanVersion}… {p}%");
             RefreshUpdateUi();
         });
-        var downloaded = await _updates.DownloadAndVerifyAssetAsync(rel, asset, _updates.PendingDir, progress, CancellationToken.None);
+        var downloaded = await _updates.DownloadAndVerifyAssetAsync(rel, asset, _updates.PendingDir, progress, cancellation);
         var sumsPath = Path.Combine(_updates.PendingDir, "SHA256SUMS.txt");
         var sigPath = Path.Combine(_updates.PendingDir, "SHA256SUMS.txt.sig");
         await File.WriteAllBytesAsync(sumsPath, downloaded.SumsBytes);
@@ -1027,7 +1033,7 @@ sealed partial class MainWindow
         return Task.CompletedTask;
     }
 
-    async Task StageReceiverFromReleaseAsync(BoxClient client, bool applyNow, bool confirmed = false)
+    async Task StageReceiverFromReleaseAsync(BoxClient client, bool applyNow, bool confirmed = false, CancellationToken cancellation = default)
     {
         if (_latestRelease is not { ReceiverAsset: { } asset, ReceiverDebVersion: { } debVer } rel) return;
         var versionLabel=UpdateVersion.ReceiverVersionLabel("linux",debVer);
@@ -1049,14 +1055,14 @@ sealed partial class MainWindow
         RefreshUpdateUi();
         try
         {
-            await client.FetchReceiverUpdate(rel.TagName, asset.Name, debVer);
+            await client.FetchReceiverUpdate(rel.TagName, asset.Name, debVer, cancellation);
             staged = true;
         }
         catch (BoxRequestException error) when (error.Code is "UPDATE_DOWNLOAD_UNAVAILABLE" or "HTTP 503")
         {
             // Expected when the receiver has no Internet / cannot reach GitHub: fall back seamlessly to Windows download + upload.
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
         {
             // Timeout on receiver direct fetch: fall back to Windows download + upload.
         }
@@ -1069,12 +1075,12 @@ sealed partial class MainWindow
                 RefreshUpdateUi();
             });
             var tempFolder = Path.Combine(_updates.PendingDir, "receiver-cache");
-            var downloaded = await _updates.DownloadAndVerifyAssetAsync(rel, asset, tempFolder, progress, CancellationToken.None);
+            var downloaded = await _updates.DownloadAndVerifyAssetAsync(rel, asset, tempFolder, progress, cancellation);
             try
             {
                 _receiverUpdateProgress = Text($"正在上传更新包至接收端 {address}…", $"Uploading update package to {address}…");
                 RefreshUpdateUi();
-                await client.StageReceiverUpdate(downloaded.FilePath, downloaded.AssetName, debVer, downloaded.SumsBytes, downloaded.SigBytes);
+                await client.StageReceiverUpdate(downloaded.FilePath, downloaded.AssetName, debVer, downloaded.SumsBytes, downloaded.SigBytes, cancellation);
             }
             finally
             {
@@ -1082,7 +1088,7 @@ sealed partial class MainWindow
             }
         }
 
-        _receiverInfo[address] = await client.Info();
+        _receiverInfo[address] = await client.Info(cancellation);
         if (!applyNow)
         {
             if (!IsDisposed)
@@ -1095,10 +1101,10 @@ sealed partial class MainWindow
             return;
         }
 
-        await ApplyReceiverUpdateAndRestoreAsync(client);
+        await ApplyReceiverUpdateAndRestoreAsync(client, cancellation);
     }
 
-    async Task UploadLocalDebAsync(BoxClient client, string? selectedPath = null)
+    async Task UploadLocalDebAsync(BoxClient client, string? selectedPath = null, CancellationToken cancellation = default)
     {
         var address = client.Address.ToString();
         _receiverUpdateTargetAddress = address;
@@ -1122,16 +1128,16 @@ sealed partial class MainWindow
                 "所选 .deb 同目录缺少 SHA256SUMS.txt 或 Ed25519 签名文件 SHA256SUMS.txt.sig，无法通过接收端安全校验。",
                 "SHA256SUMS.txt or SHA256SUMS.txt.sig is missing alongside the selected .deb file."));
         }
-        var sumsBytes = await File.ReadAllBytesAsync(sumsPath);
-        var sigBytes = await File.ReadAllBytesAsync(sigPath);
+        var sumsBytes = await File.ReadAllBytesAsync(sumsPath, cancellation);
+        var sigBytes = await File.ReadAllBytesAsync(sigPath, cancellation);
         var assetName = Path.GetFileName(debPath);
         var debVer = UpdateVersion.ExtractDebVersion(assetName);
         var versionLabel=UpdateVersion.ReceiverVersionLabel("linux",debVer);
 
         _receiverUpdateProgress = Text($"正在校验并上传 {versionLabel}…", $"Verifying and uploading {versionLabel}…");
         RefreshUpdateUi();
-        await client.StageReceiverUpdate(debPath, assetName, debVer, sumsBytes, sigBytes);
-        _receiverInfo[address] = await client.Info();
+        await client.StageReceiverUpdate(debPath, assetName, debVer, sumsBytes, sigBytes, cancellation);
+        _receiverInfo[address] = await client.Info(cancellation);
         RefreshUpdateUi();
 
         if (_desktopSession)
@@ -1146,12 +1152,12 @@ sealed partial class MainWindow
             Text("选择升级时机", "Choose upgrade timing"),
             MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (choice == DialogResult.Yes)
-            await ApplyReceiverUpdateAndRestoreAsync(client);
+            await ApplyReceiverUpdateAndRestoreAsync(client, cancellation);
         else if (!IsDisposed)
             _settingsStatus.Text = Text($"已暂存 {versionLabel}，接收端下次重启将自动升级。", $"Staged {versionLabel} for next reboot.");
     }
 
-    async Task ApplyExistingStagedReceiverAsync(BoxClient client, bool confirmed = false)
+    async Task ApplyExistingStagedReceiverAsync(BoxClient client, bool confirmed = false, CancellationToken cancellation = default)
     {
         _receiverUpdateTargetAddress = client.Address.ToString();
         var confirm = confirmed ? DialogResult.OK : MessageBox.Show(_settingsWindow.Visible ? _settingsWindow : this,
@@ -1160,14 +1166,14 @@ sealed partial class MainWindow
             Text("立即安装接收端更新", "Install staged receiver update"),
             MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
         if (confirm != DialogResult.OK) return;
-        await ApplyReceiverUpdateAndRestoreAsync(client);
+        await ApplyReceiverUpdateAndRestoreAsync(client, cancellation);
     }
 
-    async Task CancelStagedReceiverAsync(BoxClient client)
+    async Task CancelStagedReceiverAsync(BoxClient client, CancellationToken cancellation = default)
     {
         _receiverUpdateTargetAddress = client.Address.ToString();
-        await client.CancelStagedReceiverUpdate();
-        _receiverInfo[client.Address.ToString()] = await client.Info();
+        await client.CancelStagedReceiverUpdate(cancellation);
+        _receiverInfo[client.Address.ToString()] = await client.Info(cancellation);
         if (!IsDisposed)
         {
             _settingsStatus.Text = Text($"已取消 {client.Address} 的待重启更新。", $"Canceled the staged update on {client.Address}.");
@@ -1175,15 +1181,17 @@ sealed partial class MainWindow
         }
     }
 
-    async Task ApplyReceiverUpdateAndRestoreAsync(BoxClient client)
+    async Task ApplyReceiverUpdateAndRestoreAsync(BoxClient client, CancellationToken cancellation = default)
     {
         var address = client.Address.ToString();
         _receiverUpdateTargetAddress = address;
-        var wasExtending = (_client == client && _desiredConnection) || (_outputControllers.TryGetValue(address, out var ctrl) && ctrl.Requested);
+        var previousLive = _outputControllers.TryGetValue(address, out var ctrl) && ctrl.Requested ? ctrl.LivePreferences : null;
+        var wasLegacy = _client == client && _desiredConnection && previousLive is null;
+        var wasExtending = previousLive is not null || wasLegacy;
 
         _receiverUpdateProgress = Text("正在触发接收端升级…", "Triggering receiver upgrade…");
         RefreshUpdateUi();
-        var apply = await client.ApplyReceiverUpdate();
+        var apply = await client.ApplyReceiverUpdate(cancellation);
 
         // Pause local Windows virtual displays cleanly without wiping the saved display selection.
         if (wasExtending)
@@ -1202,13 +1210,14 @@ sealed partial class MainWindow
         BoxInfo? latestInfo = null;
         var deadline = Stopwatch.StartNew();
         // Give systemd + dpkg a brief head start before polling.
-        await Task.Delay(TimeSpan.FromSeconds(2));
+        await Task.Delay(TimeSpan.FromSeconds(2), cancellation);
         while (deadline.Elapsed < TimeSpan.FromSeconds(50))
         {
+            cancellation.ThrowIfCancellationRequested();
             if (IsDisposed) return;
             try
             {
-                var probed = await client.Info();
+                var probed = await client.Info(cancellation);
                 var jobMatched = !string.IsNullOrEmpty(apply.JobId)
                     ? string.Equals(probed.LastUpdate?.JobId, apply.JobId, StringComparison.Ordinal)
                     : string.Equals(probed.Version, apply.Version, StringComparison.Ordinal);
@@ -1218,11 +1227,11 @@ sealed partial class MainWindow
                     break;
                 }
             }
-            catch (Exception error) when (error is HttpRequestException or OperationCanceledException or IOException or JsonException)
+            catch (Exception error) when (!cancellation.IsCancellationRequested && error is HttpRequestException or OperationCanceledException or IOException or JsonException)
             {
                 // Expected during the 1–3s session reload window.
             }
-            await Task.Delay(TimeSpan.FromMilliseconds(1200));
+            await Task.Delay(TimeSpan.FromMilliseconds(1200), cancellation);
         }
 
         if (latestInfo is null)
@@ -1239,7 +1248,7 @@ sealed partial class MainWindow
                 $"Receiver upgrade failed: {TranslateUpdateError(latestInfo.LastUpdate.Error ?? "FAILED")}"));
         }
 
-        await RefreshSingleReceiverAsync(address, CancellationToken.None);
+        await RefreshSingleReceiverAsync(address, cancellation);
         var finalVer = UpdateVersion.ReceiverVersionLabel("linux",latestInfo.Version ?? apply.Version);
         var restored = false;
         if (wasExtending && _pairedReceivers.ContainsKey(address))
@@ -1247,13 +1256,7 @@ sealed partial class MainWindow
             _receiverUpdateProgress = Text($"接收端已升级至 {finalVer}，正在按原配置恢复投屏…",
                 $"Receiver upgraded to {finalVer}. Restoring previous display streams…");
             RefreshUpdateUi();
-            var previousClient = _client;
-            if (_client != client) SelectReceiver(address);
-            await Act(DashboardConnect, userAction: true);
-            restored = (_outputControllers.TryGetValue(address, out var postCtrl) && postCtrl.Requested) ||
-                (_client == client && _desiredConnection);
-            if (previousClient is not null && previousClient != client && _pairedReceivers.ContainsKey(previousClient.Address.ToString()))
-                SelectReceiver(previousClient.Address.ToString());
+            restored = await RestoreReceiverAfterUpdateAsync(client, latestInfo, previousLive, wasLegacy, cancellation);
         }
 
         _settingsStatus.Text = restored
@@ -1261,6 +1264,46 @@ sealed partial class MainWindow
             : Text($"接收端 {address} 已成功升级至 {finalVer}。", $"Receiver {address} upgraded to {finalVer}.");
         SetStatus(() => _settingsStatus.Text);
         RefreshUpdateUi();
+    }
+
+    async Task<bool> RestoreReceiverAfterUpdateAsync(BoxClient client, BoxInfo info, ReceiverPreferences? previousLive, bool wasLegacy, CancellationToken cancellation)
+    {
+        var address = client.Address.ToString();
+        if (previousLive is not null && info.OutputStreaming && _inventories.TryGetValue(address, out var latest) && latest.PlaybackSupported != false)
+        {
+            var effective = previousLive with { Selected = SessionSelection(address, previousLive.Selected ?? []) };
+            if (effective.Eligible(latest).Length > 0)
+            {
+                await WithReceiverLease(client, info, cancellation, async () =>
+                {
+                    await ConnectOutputs(client, latest, effective, info.ExactOutputModes, allowElevation: true, cancellation);
+                    await ReadInventory(client, cancellation);
+                }, shared: UseSharedLease(info, latest));
+                UpdateOutputList();
+                return _outputControllers.TryGetValue(address, out var postCtrl) && postCtrl.Requested;
+            }
+            return false;
+        }
+        if (wasLegacy && _inventories.TryGetValue(address, out var legacyStatus))
+        {
+            var previousClient = _client;
+            if (_client != client) SelectReceiver(address);
+            try
+            {
+                await WithReceiverLease(client, info, cancellation, async () =>
+                {
+                    await ConnectPrepared(client, legacyStatus, info, cancellation, useDraft: false);
+                }, shared: false);
+                return (_outputControllers.TryGetValue(address, out var postCtrl) && postCtrl.Requested) ||
+                    (_client == client && _desiredConnection);
+            }
+            finally
+            {
+                if (previousClient is not null && previousClient != client && _pairedReceivers.ContainsKey(previousClient.Address.ToString()))
+                    SelectReceiver(previousClient.Address.ToString());
+            }
+        }
+        return false;
     }
 
     async Task PauseLocalCaptureWithoutClearingSelectionAsync(string address, BoxClient client)

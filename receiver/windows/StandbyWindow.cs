@@ -36,7 +36,11 @@ sealed class StandbyWindow : Form
     readonly System.Windows.Forms.Timer pointerTimer = new() { Interval = 75 };
     readonly TouchOverlay touchOverlay;
     readonly PairingCodeView pin = new() { Name = "PairingCode" };
-    readonly ComboBox language = new() { Name = "Language", DropDownStyle = ComboBoxStyle.DropDownList, BackColor = Color.FromArgb(24, 43, 68), ForeColor = Ink };
+    readonly ComboBox language = new()
+    {
+        Name = "Language", DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat,
+        DrawMode = DrawMode.OwnerDrawFixed, BackColor = Color.FromArgb(24, 43, 68), ForeColor = Ink
+    };
     readonly LinkLabel updateLink = new() { AutoEllipsis = true, LinkColor = Accent, ActiveLinkColor = Ink, VisitedLinkColor = Accent, Visible = false, TextAlign = ContentAlignment.MiddleRight, BackColor = Color.Transparent };
     static readonly Regex ReleaseTag = new(@"\Av(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\z", RegexOptions.CultureInvariant);
     string? releaseTag;
@@ -72,6 +76,7 @@ sealed class StandbyWindow : Form
     int primaryDisplay;
     string? primaryConnector;
     string? splitParent;
+    string receiverName = "";
     readonly HashSet<string> splitParents = new(StringComparer.OrdinalIgnoreCase);
     string? sessionState;
     bool available, busy, paired, playable;
@@ -120,6 +125,15 @@ sealed class StandbyWindow : Form
         language.Items.AddRange(["简体中文", "English"]);
         language.SelectedIndex = chinese ? 0 : 1;
         language.AccessibleName = T("界面语言", "Language");
+        language.DrawItem += (_, e) =>
+        {
+            if (e.Index < 0) return;
+            var selected = (e.State & DrawItemState.Selected) != 0;
+            using var bg = new SolidBrush(selected ? Color.FromArgb(32, 62, 92) : Color.FromArgb(20, 38, 60));
+            e.Graphics.FillRectangle(bg, e.Bounds);
+            var text = language.Items[e.Index]?.ToString() ?? "";
+            TextRenderer.DrawText(e.Graphics, text, e.Font ?? language.Font, e.Bounds, selected ? Accent : Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.Left);
+        };
         language.SelectedIndexChanged += (_, _) =>
         {
             chinese = language.SelectedIndex == 0;
@@ -209,7 +223,7 @@ sealed class StandbyWindow : Form
     {
         powerMenuVisible = true;
         powerMenuSelected = PowerMenuOptions.Length - 1; // Default safely to Cancel
-        powerMenuExpiresTick = Environment.TickCount64 + 5000;
+        powerMenuExpiresTick = Environment.TickCount64 + 10000;
         SyncPowerMenuOverlay();
         Invalidate();
     }
@@ -232,7 +246,7 @@ sealed class StandbyWindow : Form
             return;
         }
         powerMenuSelected = (powerMenuSelected + delta + PowerMenuOptions.Length) % PowerMenuOptions.Length;
-        powerMenuExpiresTick = Environment.TickCount64 + 5000;
+        powerMenuExpiresTick = Environment.TickCount64 + 10000;
         SyncPowerMenuOverlay();
         Invalidate();
     }
@@ -253,7 +267,7 @@ sealed class StandbyWindow : Form
             return;
         }
         powerMenuSelected = index;
-        powerMenuExpiresTick = Environment.TickCount64 + 5000;
+        powerMenuExpiresTick = Environment.TickCount64 + 10000;
         SyncPowerMenuOverlay();
         Invalidate();
     }
@@ -431,6 +445,7 @@ sealed class StandbyWindow : Form
             {
                 currentVersion = FormatReceiverVersion(curVer.GetString()!);
             }
+            receiverName = details.TryGetProperty("receiver_name", out var rName) ? (rName.GetString() ?? "").Trim() : "";
             var usageStr = details.TryGetProperty("usage", out var usage) ? usage.GetString() : null;
             busy = usageStr is "busy" or "shared";
             releaseTag = null;
@@ -711,7 +726,7 @@ sealed class StandbyWindow : Form
                 secondaryWindows[connector] = sec;
             }
             var sleeping = sleepingConnectors.Contains(connector) || splitParents.Contains(connector);
-            sec.UpdateContent(row, pin.Text, addresses, chinese, currentVersion, sleeping);
+            sec.UpdateContent(row, pin.Text, addresses, chinese, currentVersion, sleeping, receiverName);
             if (!sec.Visible) sec.Show();
         }
     }
@@ -828,24 +843,34 @@ sealed class StandbyWindow : Form
         Panel(12, 45, 33, 25, "#142d43", "#76ead4");
         Box(23, 77, 21, 2, Accent);
         TextAt(T("屏桥", "ScreenBridge"), 62, 40, 370, 47, 34, Ink, FontStyle.Bold);
-        TextAt(T("ScreenBridge  /  接收端", "LAN DISPLAY RECEIVER"), 62, 84, 370, 24, 16, Muted);
+        var subBrand = string.IsNullOrWhiteSpace(receiverName)
+            ? T("ScreenBridge  /  接收端", "LAN DISPLAY RECEIVER")
+            : $"ScreenBridge  /  {receiverName}";
+        TextAt(subBrand, 62, 84, 520, 24, 16, Muted);
         if (primaryDisplay > 0)
             TextAt(T($"显示器 {primaryDisplay}", $"DISPLAY {primaryDisplay}"), 850, 101, 190, 28, 17, Muted, align: StringAlignment.Far);
 
         bool connecting = !showingPlayer && sessionState is ("video_pairing" or "starting" or "rendering_unverified");
+        var hasError = !string.IsNullOrWhiteSpace(playerError);
         var title = !agent.Running ? T("接收服务未运行", "Receiver is offline") : !available ? T("正在启动", "Starting up") :
+            hasError ? T("播放器准备失败", "Player setup failed") :
             connecting ? T("正在连接画面", "Connecting display") :
             busy ? T("接收端使用中", "Receiver in use") : sessionState == "paused" ? T("连接已暂停", "Connection paused") :
             paired ? T("等待 Windows 连接", "Ready to connect") : T("配对接收端", "Pair this receiver");
-        var badge = !available ? T("接收服务", "Receiver service") : busy ? T("使用中", "In use") :
+        var badge = !available ? T("接收服务", "Receiver service") : hasError ? T("需要处理", "Action required") : busy ? T("使用中", "In use") :
             paired ? T("已配对", "Paired") : T("首次连接", "First connection");
         var hint = !agent.Running ? T("请检查本机 TCP 47995 是否被占用。", "Check whether local TCP port 47995 is already in use.") :
+            hasError ? T("内置播放器校验或启动失败，请重新下载完整接收端包。", "Bundled player failed verification or startup. Download a fresh receiver package.") :
+            connecting ? T("已收到主机连接请求，正在建立视频画面…", "Host connection received. Establishing video display…") :
+            busy ? T("其他主机或屏幕正在使用此接收端。", "Another host or active stream is currently using this receiver.") :
+            sessionState == "paused" ? T("主机已暂时断开或休眠，恢复后将自动重连。", "The host paused or slept. Display will reconnect automatically when resumed.") :
             lan && paired ? T("在 Windows 控制端选择显示器或空闲分区，点击连接。", "Select a display or a free region in ScreenBridge on Windows, then click Connect.") :
             lan ? T("在 Windows 控制端添加此接收端，输入右侧配对码。", "Add this receiver in ScreenBridge on Windows and enter the code on the right.") :
             T("本机联调模式仅允许本机连接。", "Loopback testing accepts connections from this computer only.");
-        Box(0, 207, 7, 7, Accent);
-        TextAt(badge, 18, 195, 680, 32, 19, Accent, FontStyle.Bold);
-        TextAt(title, 0, 230, 740, 70, 50, Ink, FontStyle.Bold);
+        var badgeColor = hasError ? Color.FromArgb(255, 196, 107) : Accent;
+        Box(0, 207, 7, 7, badgeColor);
+        TextAt(badge, 18, 195, 680, 32, 19, badgeColor, FontStyle.Bold);
+        TextAt(title, 0, 230, 740, 70, 50, hasError ? Color.FromArgb(255, 224, 160) : Ink, FontStyle.Bold);
         TextAt(hint, 0, 311, 740, 64, 21, Muted, wrap: true);
 
         Panel(782, 172, 258, 146, "#10283e", "#427487");
@@ -1000,9 +1025,7 @@ sealed class StandbyWindow : Form
                     CyclePowerMenu();
                     return true;
                 case Keys.Up:
-                    powerMenuSelected = (powerMenuSelected - 1 + PowerMenuOptions.Length) % PowerMenuOptions.Length;
-                    powerMenuExpiresTick = Environment.TickCount64 + 5000;
-                    Invalidate();
+                    MovePowerMenuSelection(-1);
                     return true;
                 case Keys.Enter:
                 case Keys.Space:
@@ -1059,6 +1082,7 @@ sealed class StandbyWindow : Form
         string[] ipList = [];
         bool zh;
         string ver = BuildVersion;
+        string displayName = "";
         bool sleeping;
 
         internal SecondaryStandbyWindow()
@@ -1071,7 +1095,7 @@ sealed class StandbyWindow : Form
             BackColor = Background;
         }
 
-        internal void UpdateContent(DisplayRow display, string pin, string[] ips, bool chinese, string version, bool isSleeping)
+        internal void UpdateContent(DisplayRow display, string pin, string[] ips, bool chinese, string version, bool isSleeping, string receiverDisplayName = "")
         {
             var nextBounds = new Rectangle(display.X, display.Y, Math.Max(320, display.Width), Math.Max(240, display.Height));
             if (Bounds != nextBounds) Bounds = nextBounds;
@@ -1080,6 +1104,7 @@ sealed class StandbyWindow : Form
             ipList = ips;
             zh = chinese;
             ver = version;
+            displayName = receiverDisplayName;
             sleeping = isSleeping;
             Invalidate();
         }
@@ -1111,7 +1136,10 @@ sealed class StandbyWindow : Form
             using var far = new StringFormat { Alignment = StringAlignment.Far };
 
             var num = row?.Number ?? 2;
-            g.DrawString(zh ? "屏桥 · 扩展显示器" : "ScreenBridge · Display", titleFont, ink, 0, 210);
+            var heading = string.IsNullOrWhiteSpace(displayName)
+                ? (zh ? "屏桥 · 扩展显示器" : "ScreenBridge · Display")
+                : $"{displayName} · {(zh ? "扩展显示器" : "Display")}";
+            g.DrawString(heading, titleFont, ink, 0, 210);
             g.DrawString(zh ? $"显示器 {num} · {row?.Port}" : $"DISPLAY {num} · {row?.Port}", subFont, muted, new RectangleF(600, 56, 440, 32), far);
             g.DrawString(zh ? "等待 Windows 主机连接此屏幕" : "Ready for a Windows host to connect", subFont, muted, 0, 286);
             g.DrawString(zh ? $"配对码：{pinText}" : $"Pairing code: {pinText}", pinFont, accent, 0, 360);
@@ -1204,7 +1232,7 @@ sealed class StandbyWindow : Form
             using var center = new StringFormat { Alignment = StringAlignment.Center };
             using var left = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center };
             g.DrawString(zh ? "电源选项" : "Power Options", tf, ink, new RectangleF(0, 22, Width, 34), center);
-            g.DrawString(zh ? $"点击选择 · {remaining} 秒后自动关闭" : $"Click to choose · {remaining}s", sf, muted, new RectangleF(0, 62, Width, 24), center);
+            g.DrawString(zh ? $"方向键/单击选择 · 再次点击或 Enter 确认 · {remaining} 秒关闭" : $"Select with Arrows/Click · Click again or Enter · {remaining}s", sf, muted, new RectangleF(0, 62, Width, 24), center);
             for (var i = 0; i < PowerMenuOptions.Length; i++)
             {
                 var r = new Rectangle(32, 106 + i * 60, Width - 64, 50);

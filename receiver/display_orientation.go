@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"slices"
 	"time"
@@ -14,11 +15,13 @@ type screenDirection struct {
 }
 
 type rotationRecovery struct {
-	Original Display `json:"original"`
+	Original Display   `json:"original"`
+	Siblings []Display `json:"siblings,omitempty"`
 }
 type rotationTrial struct {
 	ID, Owner string
 	Original  Display
+	Siblings  []Display
 	Angle     int
 	Until     time.Time
 }
@@ -38,13 +41,26 @@ func rotatePlan(plan splitPlan, delta int) splitPlan {
 	return plan
 }
 
-func (a *Agent) rotateAndProbe(original Display, angle int) error {
+func activeSiblings(displays []Display, connector string) []Display {
+	var siblings []Display
+	for _, d := range displays {
+		if d.Connector != connector && d.Active {
+			siblings = append(siblings, d)
+		}
+	}
+	return siblings
+}
+
+func (a *Agent) rotateAndProbe(original Display, angle int, expectedSiblings []Display) error {
 	a.displayIOMu.Lock()
 	defer a.displayIOMu.Unlock()
 	before, ok := a.probeDisplaysUnlocked(a.platformDisplays)
 	current, valid := outputTarget(before, original.Connector, original.EDIDHash)
 	if !ok || !valid {
 		return errors.New("display changed")
+	}
+	if expectedSiblings == nil {
+		expectedSiblings = activeSiblings(before, original.Connector)
 	}
 	if current.Rotation != angle {
 		if err := a.rotateScreen(current, angle); err != nil {
@@ -59,8 +75,10 @@ func (a *Agent) rotateAndProbe(original Display, angle int) error {
 	for {
 		displays, available := a.probeDisplaysUnlocked(a.platformDisplays)
 		actual, found := outputTarget(displays, original.Connector, original.EDIDHash)
-		if available && found && actual.Rotation == angle && actual.Current.Width == width && actual.Current.Height == height {
-			for _, sibling := range before {
+		rateOK := original.Current.Rate <= 0 || math.Abs(actual.Current.Rate-original.Current.Rate) <= 0.51
+		originOK := angle != original.Rotation || (actual.X == original.X && actual.Y == original.Y)
+		if available && found && actual.Rotation == angle && actual.Current.Width == width && actual.Current.Height == height && rateOK && originOK {
+			for _, sibling := range expectedSiblings {
 				if sibling.Connector != original.Connector && sibling.Active {
 					after, present := outputTarget(displays, sibling.Connector, sibling.EDIDHash)
 					if !present || !sameOutputGeometry(sibling, after) {
@@ -90,11 +108,15 @@ func (a *Agent) startRotationLocked(w http.ResponseWriter, r *http.Request, owne
 		fail(w, 409, "DISPLAY_CHANGED")
 		return
 	}
+	if a.lease.Owner != "" && a.lease.Owner != owner {
+		fail(w, 409, "RECEIVER_IN_USE")
+		return
+	}
 	if a.trial != nil || a.saved.Recovery != nil || a.splitPlan != nil || a.parentBusyLocked(edit.Connector) || a.power.state == "standby" || a.privateForOther(edit.Connector, owner) {
 		fail(w, 409, "LAYOUT_IN_USE")
 		return
 	}
-	if layout := a.layoutForLocked(edit.Connector); layout != nil {
+	if layout := a.activeLayoutForLocked(a.status.Displays, edit.Connector); layout != nil {
 		mode := parent.Current
 		if (*edit.Angle-parent.Rotation)%180 != 0 {
 			mode.Width, mode.Height = mode.Height, mode.Width
@@ -105,8 +127,9 @@ func (a *Agent) startRotationLocked(w http.ResponseWriter, r *http.Request, owne
 			return
 		}
 	}
-	trial := &rotationTrial{ID: configID(), Owner: owner, Original: parent, Angle: *edit.Angle}
-	a.saved.Recovery = &rotationRecovery{Original: parent}
+	siblings := activeSiblings(a.status.Displays, parent.Connector)
+	trial := &rotationTrial{ID: configID(), Owner: owner, Original: parent, Siblings: siblings, Angle: *edit.Angle}
+	a.saved.Recovery = &rotationRecovery{Original: parent, Siblings: siblings}
 	if err := a.persistLocked(); err != nil {
 		a.saved.Recovery = nil
 		fail(w, 500, "SAVE_FAILED")
@@ -115,7 +138,7 @@ func (a *Agent) startRotationLocked(w http.ResponseWriter, r *http.Request, owne
 	a.trial = trial
 	a.publishLocked()
 	a.mu.Unlock()
-	err := a.rotateAndProbe(parent, trial.Angle)
+	err := a.rotateAndProbe(parent, trial.Angle, trial.Siblings)
 	a.mu.Lock()
 	current, _ := a.authenticateLocked(r)
 	if err != nil || current != owner || r.Context().Err() != nil {
@@ -139,12 +162,16 @@ func (a *Agent) startRotationLocked(w http.ResponseWriter, r *http.Request, owne
 
 func (a *Agent) rollbackRotationLocked(trial *rotationTrial) bool {
 	trial.Until = time.Time{}
+	expectedSiblings := trial.Siblings
 	a.mu.Unlock()
-	err := a.rotateAndProbe(trial.Original, trial.Original.Rotation)
+	err := a.rotateAndProbe(trial.Original, trial.Original.Rotation, expectedSiblings)
 	a.mu.Lock()
 	if err == nil {
+		prevRecovery := a.saved.Recovery
 		a.saved.Recovery = nil
-		err = a.persistLocked()
+		if err = a.persistLocked(); err != nil {
+			a.saved.Recovery = prevRecovery
+		}
 	}
 	a.trial = nil
 	if err != nil {
@@ -206,19 +233,35 @@ func (a *Agent) restoreScreenDirections() {
 	// interpret replaying that orientation on launch as a new layout edit.
 	a.mu.Lock()
 	a.restoringDirections = true
+	var recovery *rotationRecovery
+	if a.saved.Recovery != nil {
+		copyRec := *a.saved.Recovery
+		copyRec.Siblings = slices.Clone(a.saved.Recovery.Siblings)
+		recovery = &copyRec
+	}
+	directions := slices.Clone(a.saved.Config.Directions)
 	a.mu.Unlock()
 	defer func() { a.mu.Lock(); a.restoringDirections = false; a.mu.Unlock() }()
-	if recovery := a.saved.Recovery; recovery != nil {
-		if a.rotateAndProbe(recovery.Original, recovery.Original.Rotation) != nil {
+	if recovery != nil {
+		if a.rotateAndProbe(recovery.Original, recovery.Original.Rotation, recovery.Siblings) != nil {
 			return
 		}
+		a.mu.Lock()
+		prev := a.saved.Recovery
 		a.saved.Recovery = nil
-		_ = a.persistLocked()
+		if err := a.persistLocked(); err != nil {
+			a.saved.Recovery = prev
+		}
+		a.mu.Unlock()
 	}
-	for _, direction := range a.saved.Config.Directions {
-		if parent, ok := outputTarget(a.status.Displays, direction.Connector, direction.EDID); ok && parent.Rotation != direction.Angle {
-			if a.rotateAndProbe(parent, direction.Angle) != nil {
-				_ = a.rotateAndProbe(parent, parent.Rotation)
+	for _, direction := range directions {
+		a.mu.Lock()
+		displays := slices.Clone(a.status.Displays)
+		a.mu.Unlock()
+		if parent, ok := outputTarget(displays, direction.Connector, direction.EDID); ok && parent.Rotation != direction.Angle {
+			siblings := activeSiblings(displays, parent.Connector)
+			if a.rotateAndProbe(parent, direction.Angle, siblings) != nil {
+				_ = a.rotateAndProbe(parent, parent.Rotation, siblings)
 			}
 		}
 	}

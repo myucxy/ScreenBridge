@@ -10,7 +10,7 @@
 
 ```bash
 sudo apt update
-sudo apt install ./screenbridge-receiver_0.5.0-1_amd64.deb
+sudo apt install ./screenbridge-receiver_0.5.1-1_amd64.deb
 ```
 
 - **现代 Intel / AMD Debian 主机**：`Recommends` 会自动安装 `intel-media-va-driver` / `mesa-va-drivers`，接收端自动启用 `iHD` 或 `radeonsi` 硬解与 H.264 / HEVC 自适应协商。

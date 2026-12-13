@@ -62,7 +62,7 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
                 try { capabilities = entry.getCapabilitiesForType(mime); }
                 catch (IllegalArgumentException badEntry) { continue; }
                 var caps = capabilities.getVideoCapabilities();
-                if (!caps.areSizeAndRateSupported(width, height, codecRate)) continue;
+                if (caps == null || !caps.areSizeAndRateSupported(width, height, codecRate)) continue;
                 String name = entry.getName();
                 boolean hardware = Build.VERSION.SDK_INT >= 29 ? entry.isHardwareAccelerated() :
                     !name.startsWith("OMX.google.") && !name.startsWith("c2.android.");

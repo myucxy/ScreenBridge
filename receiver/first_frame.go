@@ -25,6 +25,10 @@ func (a *Agent) confirmOutputFrameLocked(session *outputSession) bool {
 	if a.outputs[session.Connector] != session || session.cancel == nil || session.State != "rendering_unverified" || session.LastError != "" {
 		return false
 	}
+	if session.timer != nil {
+		session.timer.Stop()
+		session.timer = nil
+	}
 	session.State = "streaming"
 	return true
 }

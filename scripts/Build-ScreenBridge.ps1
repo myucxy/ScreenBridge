@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [ValidateSet('Verify','Windows','Receiver','WindowsReceiver','All')]
     [string]$Target = 'Verify',
@@ -72,6 +72,9 @@ function Test-WindowsHost {
     $testOutput = Join-Path $build 'windows-tests'
     Invoke-Tool $dotnet @('build', $testProject, '-c', $configuration, "-p:WyseSetupAssets=$assets", "-p:ScreenBridgePairingHelper=$pairing", "-p:Version=$WindowsVersion", "-p:ArtifactsPath=$build\obj", '-o', $testOutput)
     Invoke-Tool $dotnet @((Join-Path $testOutput 'ScreenBridge.Tests.dll'))
+    $desktopProject = Join-Path $project 'host\ScreenBridge.Desktop\ScreenBridge.Desktop.csproj'
+    Invoke-Tool $dotnet @('restore', $desktopProject, '--locked-mode', "-p:ArtifactsPath=$build\desktop-obj")
+    Invoke-Tool $dotnet @('build', $desktopProject, '-c', $configuration, '--no-restore', "-p:ArtifactsPath=$build\desktop-obj", "-p:Version=$WindowsVersion", '-o', (Join-Path $build 'desktop-verify'))
     if ($Target -in 'Windows','All') {
         $publish = Join-Path $build 'windows'
         New-Item -ItemType Directory -Path $publish -Force | Out-Null

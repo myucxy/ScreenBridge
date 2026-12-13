@@ -117,26 +117,45 @@ static partial class WindowsDisplay
         primary.Primary && primary.Bounds.Location == Point.Empty && !string.IsNullOrWhiteSpace(primary.MonitorId) &&
         savedOrigin is { } saved && saved != Point.Empty;
 
-    static bool StagePhysicalOrigin(PhysicalTarget primary)
+    static bool StagePhysicalOrigin(PhysicalTarget primary, out (string Name, DevMode Mode)? priorRegistry)
     {
+        priorRegistry = null;
         if (!primary.Primary || primary.Bounds.Location != Point.Empty ||
             !StringComparer.OrdinalIgnoreCase.Equals(primary.MonitorId, MonitorId(primary.Name))) return false;
         var saved = EmptyMode();
         if (!EnumDisplaySettings(primary.Name, -2, ref saved) || !NeedsPrimaryStage(primary, new Point(saved.X, saved.Y))) return true;
-        const uint position=0x20, setPrimary=0x10, test=2, stage=0x10000001;
-        var origin=EmptyMode();
-        origin.Fields=position;
-        return ChangeDisplaySettingsEx(primary.Name, ref origin, 0, test | setPrimary, 0)==0 &&
-            ChangeDisplaySettingsEx(primary.Name, ref origin, 0, stage | setPrimary, 0)==0;
+        var live = EmptyMode();
+        if (!EnumDisplaySettings(primary.Name, -1, ref live) || live.Width == 0 || live.Height == 0) return false;
+        const uint position = 0x20, pelsWidth = 0x80000, pelsHeight = 0x100000, frequency = 0x400000, setPrimary = 0x10, test = 2, stage = 0x10000001;
+        var origin = EmptyMode();
+        origin.X = 0; origin.Y = 0;
+        origin.Width = live.Width; origin.Height = live.Height; origin.Frequency = live.Frequency;
+        origin.Fields = position | pelsWidth | pelsHeight | frequency;
+        if (ChangeDisplaySettingsEx(primary.Name, ref origin, 0, test | setPrimary, 0) != 0) return false;
+        if (ChangeDisplaySettingsEx(primary.Name, ref origin, 0, stage | setPrimary, 0) != 0) return false;
+        var restore = EmptyMode();
+        restore.X = saved.X; restore.Y = saved.Y;
+        restore.Width = saved.Width > 0 ? saved.Width : live.Width;
+        restore.Height = saved.Height > 0 ? saved.Height : live.Height;
+        restore.Frequency = saved.Frequency > 0 ? saved.Frequency : live.Frequency;
+        restore.Fields = position | pelsWidth | pelsHeight | frequency;
+        priorRegistry = (primary.Name, restore);
+        return true;
     }
 
-    internal static Target? VerifiedSecondary(Target expected, IReadOnlyList<Target> active)
+    internal static Target? UniqueSecondary(Target expected, IReadOnlyList<Target> active)
     {
         if (string.IsNullOrWhiteSpace(expected.MonitorId)) return null;
         var matches=active.Where(item=>StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,expected.MonitorId)).ToArray();
-        return matches.Length==1 && StringComparer.OrdinalIgnoreCase.Equals(matches[0].Name, expected.Name) &&
-            matches[0].Bounds.Location!=Point.Empty ? matches[0] : null;
+        return matches.Length==1 && matches[0].Bounds.Location!=Point.Empty ? matches[0] : null;
     }
+
+    internal static Target? VerifiedSecondary(Target expected, IReadOnlyList<Target> active) =>
+        UniqueSecondary(expected, active) is { } target && StringComparer.OrdinalIgnoreCase.Equals(target.Name, expected.Name) ? target : null;
+
+    internal static Target? VerifiedCaptureSecondary(Target expected, IReadOnlyList<Target> active,
+        Guid captureId, SetupPayload.DisplayOutput[] outputs) =>
+        UniqueSecondary(expected, active) is { } target && SetupPayload.FindOutput(outputs,target.MonitorId,target.Name)==captureId ? target : null;
 
     internal static async Task VerifyPhysicalAnchor(string? original)
     {
@@ -146,26 +165,35 @@ static partial class WindowsDisplay
             StringComparer.OrdinalIgnoreCase.Equals(p.MonitorId,original)))throw PrimaryUnavailable();
     }
 
-    internal static async Task<bool> EnsurePhysicalPrimary(string? previous = null, bool afterDriverChange = false)
+    internal static async Task<bool> EnsurePhysicalPrimary(string? previous = null, bool afterDriverChange = false, int maxAttempts = 12)
     {
         if (!afterDriverChange && !VirtualPrimary()) return false;
         if (System.Diagnostics.Process.GetCurrentProcess().SessionId == 0) throw PrimaryUnavailable();
         PrimaryPath[]? expected = null;
-        for (var attempt = 0; attempt < 12; ++attempt)
+        for (var attempt = 0; attempt < Math.Max(1, maxAttempts); ++attempt)
         {
             if (attempt != 0) await Task.Delay(200);
             if (!VirtualPrimary())
             {
                 if (expected != null)
                 {
-                    if (!ReadPrimaryPaths(out var actual) || !expected.SequenceEqual(actual)) continue;
+                    if (!ReadPrimaryPaths(out var actual)) continue;
+                    var plannedPrimary = expected.FirstOrDefault(p => p.Bounds.Location == Point.Empty && !p.Virtual);
+                    var actualPrimary = actual.FirstOrDefault(p => p.Bounds.Location == Point.Empty && !p.Virtual);
+                    var primaryMatched = plannedPrimary is not null && actualPrimary is not null &&
+                        StringComparer.OrdinalIgnoreCase.Equals(plannedPrimary.Monitor, actualPrimary.Monitor);
+                    var noOverlap = actual.All(a => a.Bounds.Width > 0 && a.Bounds.Height > 0) &&
+                        !actual.Where((a, i) => actual.Skip(i + 1).Any(b => a.Bounds.IntersectsWith(b.Bounds))).Any();
+                    if (!primaryMatched || !noOverlap) continue;
                     MultiDisplay.InvalidateTopologyCache();
                     return true;
                 }
                 if (!afterDriverChange || attempt >= 3 && FindPhysicalDisplays(false).Any(p => p.Primary)) return false;
                 continue;
             }
-            if (expected != null || !ReadPrimaryPaths(out var current)) continue;
+            // If PnP settling flipped primary back to virtual, clear previous plan and re-plan from live paths.
+            if (expected != null) expected = null;
+            if (!ReadPrimaryPaths(out var current)) continue;
             var plan = PlanPhysicalPrimary(current, previous);
             if (plan == null || !SetPhysicalPrimary(current, plan, false)) continue;
             MultiDisplay.InvalidateTopologyCache();

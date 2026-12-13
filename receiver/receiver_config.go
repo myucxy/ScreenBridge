@@ -86,8 +86,14 @@ func (a *Agent) notifyConfigLocked() {
 		Paired               int
 		Legacy               bool
 		LayoutSequence       uint64
+		ExclusiveLease       string
+		SharedLeases         int
+		HasRecovery          bool
+		PowerState           string
+		Sleeping             []string
 	}{
-		a.saved.Config.Revision, a.status.Generation, "", a.outputSnapshotLocked(), a.claims, len(a.saved.Paired), a.saved.TokenHash != "", a.layoutSequence}
+		a.saved.Config.Revision, a.status.Generation, "", a.outputSnapshotLocked(), a.claims, len(a.saved.Paired), a.saved.TokenHash != "", a.layoutSequence,
+		a.lease.Owner, len(a.leases), a.saved.Recovery != nil, a.power.state, a.sleepingConnectorsLocked()}
 	if a.trial != nil {
 		state.Trial = a.trial.ID
 	}
@@ -113,6 +119,14 @@ func (a *Agent) layoutForLocked(connector string) *publishedLayout {
 	return nil
 }
 
+func (a *Agent) activeLayoutForLocked(displays []Display, connector string) *publishedLayout {
+	layout := a.layoutForLocked(connector)
+	if layout == nil || len(layout.displays(displays)) == 0 {
+		return nil
+	}
+	return layout
+}
+
 func (layout publishedLayout) displays(displays []Display) []Display {
 	parent, ok := outputTarget(displays, layout.Plan.Connector, layout.Plan.EDID)
 	if !ok {
@@ -124,8 +138,11 @@ func (layout publishedLayout) displays(displays []Display) []Display {
 	}
 	var result []Display
 	for _, region := range preview.Regions {
-		if !region.Selected || !region.ModeSupported || layout.IDs[region.ID] == "" {
+		if !region.Selected {
 			continue
+		}
+		if !region.ModeSupported || layout.IDs[region.ID] == "" {
+			return nil
 		}
 		mode := Mode{region.Width, region.Height, splitFrameRate(layout.Plan, parent.Current)}
 		result = append(result, Display{Connector: parent.Connector + "~" + strconv.Itoa(region.ID), Parent: parent.Connector, RegionID: layout.IDs[region.ID], Number: region.ID,
@@ -189,7 +206,7 @@ func (a *Agent) clientSnapshotLocked(owner string, request *http.Request) Status
 	}
 	status.Config = &config
 	for _, d := range status.Displays {
-		if a.layoutForLocked(d.Connector) != nil {
+		if a.activeLayoutForLocked(status.Displays, d.Connector) != nil {
 			continue
 		}
 		// An exclusive Android stream hides its session details. Still expose the
@@ -217,7 +234,7 @@ func (a *Agent) clientSnapshotLocked(owner string, request *http.Request) Status
 	if len(status.Published) > 0 && a.lease.Owner == "" && a.leases[owner] == nil {
 		available := false
 		for _, display := range append(slices.Clone(status.Displays), status.Published...) {
-			if display.Active && a.layoutForLocked(display.Connector) == nil && !slices.ContainsFunc(status.Outputs, func(output outputStatus) bool { return output.Connector == display.Connector && output.Occupied }) {
+			if display.Active && a.activeLayoutForLocked(status.Displays, display.Connector) == nil && !slices.ContainsFunc(status.Outputs, func(output outputStatus) bool { return output.Connector == display.Connector && output.Occupied }) {
 				available = true
 				break
 			}
@@ -279,7 +296,13 @@ func (a *Agent) handleReceiverConfig(w http.ResponseWriter, r *http.Request, rou
 		fail(w, 409, "UPDATE_IN_PROGRESS")
 		return
 	}
+	resOwner := a.activeResumeOwnerLocked(time.Now())
+	blockedByResume := resOwner != "" && resOwner != owner
 	if route == "POST /v5/layout/change" {
+		if blockedByResume && edit.Decision != "reject" && edit.Decision != "cancel" {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return
+		}
 		a.handleLayoutChangeLocked(w, r, owner, edit)
 		return
 	}
@@ -299,7 +322,15 @@ func (a *Agent) handleReceiverConfig(w http.ResponseWriter, r *http.Request, rou
 		return
 	}
 	if route == "POST /v5/screens/trial" {
+		if blockedByResume {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return
+		}
 		a.startRotationLocked(w, r, owner, edit)
+		return
+	}
+	if blockedByResume && (edit.IdleSeconds != nil || edit.Plan != nil || edit.Clear) {
+		fail(w, 409, "RECEIVER_IN_USE")
 		return
 	}
 	if code := a.applyConfigLocked(owner, edit); code != "" {
@@ -331,6 +362,9 @@ func (a *Agent) commitConfigLocked(owner string, edit configEdit, approved *layo
 		next.Name = name
 	}
 	if edit.IdleSeconds != nil {
+		if a.hasOtherLeaseLocked(owner) {
+			return "RECEIVER_IN_USE"
+		}
 		if !supportedIdle(*edit.IdleSeconds) {
 			return "INVALID_IDLE_TIMEOUT"
 		}
@@ -340,7 +374,7 @@ func (a *Agent) commitConfigLocked(owner string, edit configEdit, approved *layo
 	}
 	layoutChange := edit.Plan != nil || edit.Clear
 	if layoutChange {
-		if a.trial != nil || approved == nil && (a.splitPlan != nil || a.parentBusyLocked(edit.Connector) || a.lease.Owner != "") || a.privateForOther(edit.Connector, owner) {
+		if a.trial != nil || approved == nil && (a.splitPlan != nil || a.parentBusyLocked(edit.Connector) || a.lease.Owner != "" && a.lease.Owner != owner) || a.privateForOther(edit.Connector, owner) {
 			return "LAYOUT_IN_USE"
 		}
 		parent, ok := outputTarget(a.status.Displays, edit.Connector, edit.EDID)
@@ -402,6 +436,8 @@ func (a *Agent) commitConfigLocked(owner string, edit configEdit, approved *layo
 		a.status.Generation++
 		if approved != nil {
 			a.completeLayoutLocked(approved)
+		} else {
+			a.reconcileAndroidLeasesLocked(nil)
 		}
 	}
 	a.updatePowerLocked()

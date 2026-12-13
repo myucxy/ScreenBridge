@@ -14,7 +14,9 @@ sealed partial class ControllerWindow
     readonly TextBox receiverName=new(){MaxLength=40};
     readonly ComboBox standby=new(),orientation=new();
     static readonly int[] IdleIntervals=[60,120,300,600,0];
-    readonly Button saveDevice=new(),tryDirection=new(),resetPreview=new(),undoGrid=new(),privateScope=new(),sharedScope=new();
+    readonly Button saveDevice=new(),tryDirection=new(),resetPreview=new(),undoGrid=new(),clearHighlight=new(),clearStaleLayout=new();
+    readonly RadioButton privateScope = new(), sharedScope = new();
+    readonly Button scopeHelp = new();
     readonly Button[] shapeButtons=[new(),new(),new(),new(),new()];
     static readonly int[] ShapePresets=[0,1,4,6,7];
     readonly WrapPanel ports=new();
@@ -69,11 +71,12 @@ sealed partial class ControllerWindow
         Place(nameField,Small(T("设备名称","Name")),0,0);Place(nameField,receiverName,1,0);
         standby.MinWidth=chinese?100:116;
         standbyField=Line(Small(T("闲置熄屏","Standby")),standby);
-        Open(saveDevice,T("保存设备信息","Save device info"),()=>ReviewChange(ChangeKind.Device));Quiet(saveDevice);
+        Open(saveDevice,T("保存设备信息","Save device info"),()=>ReviewChange(ChangeKind.Device));
         Place(info,nameField,0,0);Place(info,standbyField,1,0);Place(info,saveDevice,2,0);
         var baseCard=Card(info);baseCard.Padding=new Thickness(11,8);baseFields=baseCard;
         Place(root,baseCard,0,1);Place(root,deviceNotice,0,2);
         receiverName.TextChanging+=(_,_)=>DeviceFieldChanged();standby.SelectionChanged+=(_,_)=>DeviceFieldChanged();
+        receiverName.KeyDown+=async (_,e)=>{if(e.Key==Key.Enter && CanSubmit(ChangeKind.Device)){e.Handled=true;await ReviewChange(ChangeKind.Device);}};
         var target=new Grid{ColumnDefinitions=new ColumnDefinitions("*,Auto"),ColumnSpacing=6,RowDefinitions=new RowDefinitions("Auto,Auto")};
         AutomationProperties.SetName(orientation,T("显示方向","Orientation"));
         orientation.MinWidth=chinese?122:154;
@@ -81,17 +84,24 @@ sealed partial class ControllerWindow
         Open(tryDirection,T("试用 15 秒","Try for 15s"),()=>ReviewChange(ChangeKind.Direction));
         var orientationRow=Line(Small(T("显示方向","Orientation")),orientation,tryDirection);
         Place(target,ports,0,0);Place(target,orientationRow,1,0);
-        target.SizeChanged+=(_,e)=>{
-            var wrap=e.NewSize.Width<(chinese?620:650) || tryDirection.IsVisible && e.NewSize.Width<785;
+        void LayoutPortRow()
+        {
+            var w=target.Bounds.Width;
+            if(w<=0)return;
+            var wrap=w<(chinese?620:650) || tryDirection.IsVisible && w<785;
             Grid.SetColumn(orientationRow,wrap?0:1);Grid.SetRow(orientationRow,wrap?1:0);
             Grid.SetColumnSpan(ports,wrap?2:1);Grid.SetColumnSpan(orientationRow,wrap?2:1);target.RowSpacing=wrap?5:0;
-        };
+        }
+        target.SizeChanged+=(_,_)=>LayoutPortRow();
+        tryDirection.PropertyChanged+=(_,e)=>{if(e.Property==IsVisibleProperty)LayoutPortRow();};
         portRow=target;Place(root,target,0,3);
         var notices=new StackPanel{Spacing=4,Children={turnNotice,rotationHint}};
         Open(reloadConfig,T("使用最新设置","Load latest"),()=>ReviewChange(ChangeKind.Reload));
         Open(rebaseConfig,T("基于最新核对","Review on latest"),()=>{RebaseEditor();return Task.CompletedTask;});
+        Open(clearStaleLayout,T("清除旧布局","Clear stale layout"),()=>ReviewChange(ChangeKind.ClearStale));
+        clearStaleLayout.IsVisible=false;
         sharedNotice.FontSize=12;
-        editorConflict=Pair(sharedNotice,Line(reloadConfig,rebaseConfig));
+        editorConflict=Pair(sharedNotice,Line(clearStaleLayout,reloadConfig,rebaseConfig));
         notices.Children.Add(editorConflict);Place(root,notices,0,4);
         splitFields=BuildScreenFields();
         var content=new StackPanel{Spacing=8};
@@ -103,15 +113,15 @@ sealed partial class ControllerWindow
         content.Children.Add(noScreen);content.Children.Add(splitFields);
         editorScroll.Content=content;Place(root,editorScroll,0,5);
         var bottom=new StackPanel{Spacing=7};
-        Open(privateScope,T("仅本机","This PC only"),()=>SetShare(false));Open(sharedScope,T("共享分区","Shared"),()=>SetShare(true));
-        scopeSelector=new Expander{Header=T("高级设置","Advanced"),Content=Line(privateScope,sharedScope),Padding=new Thickness(4)};
-        Open(resetPreview,T("还原修改","Reset"),()=>{DiscardScreenDraft();ResetScreenEdit();return Task.CompletedTask;});
+        scopeSelector=BuildRegionAccess();
+        Open(resetPreview,T("还原修改","Reset edits"),()=>{DiscardScreenDraft();ResetScreenEdit();return Task.CompletedTask;});
         Open(loadSplitDraft,T("继续编辑","Continue editing"),()=>{LoadLocalSplitDraft();return Task.CompletedTask;});
         Open(undoGrid,T("撤销网格重置","Undo grid reset"),()=>{RestorePreviousGrid();return Task.CompletedTask;});
         foreach(var b in new[]{resetPreview,loadSplitDraft,undoGrid})Quiet(b);
         var tools=Buttons(undoGrid,loadSplitDraft,resetPreview);tools.HorizontalAlignment=HorizontalAlignment.Right;
-        var options=new Grid{ColumnDefinitions=new ColumnDefinitions("Auto,*"),ColumnSpacing=5};
-        Place(options,scopeSelector,0,0);Place(options,tools,1,0);editorControls=options;
+        var options=new WrapPanel();
+        scopeSelector.Margin=new Thickness(0,0,12,0);
+        options.Children.Add(scopeSelector);options.Children.Add(tools);editorControls=options;
         bottom.Children.Add(options);bottom.Children.Add(Divider());bottom.Children.Add(editorResult);
         layoutStatus.FontSize=12;previewTitle.TextWrapping=TextWrapping.Wrap;
         var summary=new StackPanel{Spacing=2,VerticalAlignment=VerticalAlignment.Center,Children={previewTitle,layoutStatus}};
@@ -123,8 +133,48 @@ sealed partial class ControllerWindow
             if(trialDecision!=null){trialDecision.TrySetResult(false);e.Handled=true;}
             else if(pendingChange!=null){CancelReview();e.Handled=true;}
         };
-        Closing+=(_,_)=>trialDecision?.TrySetResult(false);
+        Closing+=(_,e)=>{if(!e.Cancel)trialDecision?.TrySetResult(false);};
         return root;
+    }
+
+    Control BuildRegionAccess()
+    {
+        var label = T("分区使用范围", "Region access");
+        var help = T("仅本机将这块物理屏的所有分区保留给本机。\n\n共享分区允许其他已配对电脑连接空闲分区，多台电脑可同时使用不同分区。\n\n点击「应用」提交。若显示「请求更改」，需由正在使用的电脑确认。",
+            "This PC only reserves every region on this physical display for this PC.\n\nShared regions lets other paired PCs connect to free regions. Different PCs can use different regions at the same time.\n\nSelect Apply to submit. If you see Request change, the PCs using the display must approve.");
+        TextBlock Explanation() => new() { Text = help, TextWrapping = TextWrapping.Wrap, MaxWidth = 310 };
+        var helpName = T("分区使用范围说明", "Region access help");
+        scopeHelp.Content="?"; scopeHelp.Width=scopeHelp.Height=26; scopeHelp.MinHeight=0;
+        scopeHelp.CornerRadius=new CornerRadius(13);scopeHelp.Padding=new Thickness(0);
+        scopeHelp.HorizontalContentAlignment=HorizontalAlignment.Center;scopeHelp.VerticalContentAlignment=VerticalAlignment.Center;
+        AutomationProperties.SetName(scopeHelp,helpName);AutomationProperties.SetHelpText(scopeHelp,help);
+        var tip=Explanation(); ToolTip.SetTip(scopeHelp,tip);
+        var flyout=new Flyout { Placement=PlacementMode.Top, Content=Explanation() };
+        flyout.Opening+=(_,_)=>{ToolTip.SetIsOpen(scopeHelp,false);ToolTip.SetTip(scopeHelp,null);};
+        flyout.Closed+=(_,_)=>ToolTip.SetTip(scopeHelp,tip);
+        scopeHelp.Flyout=flyout;
+
+        privateScope.Content=T("仅本机","This PC only"); sharedScope.Content=T("共享分区","Shared regions");
+        privateScope.GroupName=sharedScope.GroupName=Guid.NewGuid().ToString("N");
+        foreach(var radio in new[]{privateScope,sharedScope})
+        {
+            radio.MinHeight=32; radio.VerticalContentAlignment=VerticalAlignment.Center;
+            // UI Automation selects native radio buttons by setting IsChecked. A model
+            // refresh already matches sharedLayout and must not cancel a pending review.
+            radio.IsCheckedChanged+=(_,_)=>
+            {
+                if(radio.IsChecked==true && sharedLayout!=(radio==sharedScope))SetShare(radio==sharedScope);
+            };
+            radio.KeyDown+=(_,e)=>
+            {
+                if(e.Key is not (Key.Left or Key.Right or Key.Up or Key.Down))return;
+                var next=radio==privateScope?sharedScope:privateScope;
+                next.Focus(NavigationMethod.Directional);SetShare(next==sharedScope);e.Handled=true;
+            };
+        }
+        var choices=Buttons(Line(Small(label),scopeHelp),privateScope,sharedScope);
+        AutomationProperties.SetName(choices,label);
+        return choices;
     }
 
     Control BuildScreenFields()
@@ -134,12 +184,14 @@ sealed partial class ControllerWindow
         resolution.FontSize=12;resolution.VerticalAlignment=VerticalAlignment.Center;
         Place(left,Pair(Section(T("分屏预览","Preview")),resolution),0,0);Place(left,canvas,0,1);
         merge.Content=T("合并","Merge");separate.Content=T("拆开","Split");
-        foreach(var b in new[]{merge,separate}){b.FontSize=12;b.Padding=new Thickness(8,4);b.MinHeight=28;}
+        Open(clearHighlight,T("取消选区","Clear"),()=>{highlighted.Clear();RefreshLayout();return Task.CompletedTask;});
+        Quiet(clearHighlight);clearHighlight.IsVisible=false;
+        foreach(var b in new[]{merge,separate,clearHighlight}){b.FontSize=12;b.Padding=new Thickness(8,4);b.MinHeight=28;}
         previewHelp.TextWrapping=TextWrapping.Wrap;
-        Place(left,Pair(previewHelp,Line(merge,separate)),0,2);
+        Place(left,Pair(previewHelp,Line(clearHighlight,merge,separate)),0,2);
         var leftCard=Card(left);leftCard.MinHeight=295;Place(fields,leftCard,0,0);
         var right=new Grid{RowDefinitions=new RowDefinitions("Auto,Auto,Auto,Auto,Auto,*"),RowSpacing=7};
-        playbackRate.FontSize=12;playbackRate.MinWidth=chinese?108:132;
+        playbackRate.MinWidth=chinese?108:132;
         AutomationProperties.SetName(playbackRate,T("分区帧率上限","Region frame rate limit"));
         Place(right,Pair(Section(T("屏幕拆分","Display split")),playbackRate),0,0);
         var presets=new Grid{ColumnDefinitions=new ColumnDefinitions("*,*,*,*,*"),ColumnSpacing=5};
@@ -159,7 +211,7 @@ sealed partial class ControllerWindow
         Control Axis(bool col)
         {
             var count=col?columnCount:rowCount;var ratio=col?columnRatio:rowRatio;var pixels=col?columnPixels:rowPixels;
-            count.MinWidth=54;count.FontSize=12;count.Padding=new Thickness(6,3);count.MinHeight=26;
+            count.MinWidth=58;
             pixels.FontSize=11;pixels.MaxLines=2;pixels.TextTrimming=TextTrimming.CharacterEllipsis;
             AutomationProperties.SetName(count,col?T("列数","Columns"):T("行数","Rows"));
             AutomationProperties.SetName(ratio,col?T("列比例","Column ratio"):T("行比例","Row ratio"));
@@ -169,7 +221,8 @@ sealed partial class ControllerWindow
         }
         Place(axes,Axis(true),0,0);Place(axes,Axis(false),1,0);Place(right,axes,0,2);
         Place(right,Divider(),0,3);Place(right,Pair(Section(T("启用分区","Enable regions")),zoneUsage),0,4);
-        var scroll=new ScrollViewer{Content=regionList,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled};
+        regionList.Margin=new Thickness(0,0,12,0);
+        var scroll=new ScrollViewer{Content=regionList,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,MinHeight=92};
         Open(uncheckRegions,T("清空勾选","Clear selection"),()=>{
             if(plan!=null && !Whole){plan=plan with{Slots=plan.Slots.Select(slot=>slot with{Selected=false}).ToArray()};RefreshLayout();}
             return Task.CompletedTask;
@@ -182,18 +235,18 @@ sealed partial class ControllerWindow
         void Reflow()
         {
             var vertical=editorScroll.Bounds.Width<644;
+            var compact=editorScroll.Bounds.Height<336;
             if(vertical!=stacked)
             {
                 stacked=vertical;
                 fields.ColumnDefinitions=new ColumnDefinitions(vertical?"*":"1.12*,*");
-                fields.RowDefinitions=new RowDefinitions(vertical?"295,*":"*");
                 Grid.SetRow(rightCard,vertical?1:0);Grid.SetColumn(rightCard,vertical?0:1);
             }
-            var compact=editorScroll.Bounds.Height<336;
-            leftCard.MinHeight=compact?251:295;
+            fields.RowDefinitions=new RowDefinitions(vertical?(compact?"251,*":"295,*"):"*");
+            leftCard.MinHeight=compact?240:295;
             right.RowSpacing=compact?4:7;
             leftCard.Padding=rightCard.Padding=new Thickness(compact?9:13);
-            fields.Height=vertical?675:Math.Max(278,editorScroll.Bounds.Height-8);
+            fields.Height=vertical?(compact?620:675):Math.Max(340,editorScroll.Bounds.Height-8);
         }
         editorScroll.SizeChanged+=(_,_)=>Reflow();
         fields.Height=365;

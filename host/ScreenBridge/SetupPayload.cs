@@ -8,8 +8,8 @@ namespace ScreenBridge;
 
 sealed class SetupPayload(string settings)
 {
-    internal const string CaptureArchiveHash = "21F8D6AE03FF2893B11F19F11C178EE7BC7C8898FC7D41ABA67AEC7A1480B610";
-    internal const string CaptureHash = "5A68108D46AE243B9699CC43A9B02BEABC2AF715D72FC635DAC862FAE7999453";
+    internal const string CaptureArchiveHash = "21C832C50FFB075FFAEBFE836D40585C6D81B113564BD2F97C1B0EFFC3501463";
+    internal const string CaptureHash = "8F059D04FFFC372206C28BDDEAC382A5C6A3D2F3E2BDB227E52E74E5B1366031";
     const string ProbeHash = "DAA120C46B6EB023F9D4DF535F1DBF9D24CB87DC14271E0177EDBE7F3056FD73";
     internal const string DriverHash = "E24210692B442B39AF763536330CE78B423F19342B7A7792C26DE3944E418B3A";
     readonly string _root = Path.Combine(settings,"capture");
@@ -82,17 +82,18 @@ sealed class SetupPayload(string settings)
         return actual.Equals(sha256,StringComparison.OrdinalIgnoreCase);
     }
 
-    public async Task Prepare(bool extend, bool installDriver=false)
+    public async Task Prepare(bool extend, bool installDriver=false, CancellationToken cancellation = default)
     {
         if(!OperatingSystem.IsWindowsVersionAtLeast(10,0,19045)||System.Runtime.InteropServices.RuntimeInformation.OSArchitecture!=System.Runtime.InteropServices.Architecture.X64)
             throw new InvalidOperationException(Text("请使用 Windows 10 22H2 或 Windows 11 的 x64 版本。", "Use an x64 edition of Windows 10 22H2 or Windows 11."));
+        cancellation.ThrowIfCancellationRequested();
         await EnsureCapture();
         var driverMissing=(extend||installDriver)&&!WindowsDisplay.HasInstalledDriver();
         var engine=Path.Combine(_root,"sunshine.exe");
-        var serviceMissing=installDriver&&IsDefaultInstallLocation()&&!CaptureService.IsInstalled();
-        if(driverMissing||serviceMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing);
+        var serviceMissing=installDriver&&IsDefaultInstallLocation()&&!CaptureService.HasCurrentRuntime();
+        if(driverMissing||serviceMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing,cancellation);
         if((extend||installDriver) && DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),interactive:true))
-            await DriverSetup.RequestVirtualDisplays(1,enable:true);
+            await DriverSetup.RequestVirtualDisplays(1,enable:true,cancellation:cancellation);
         if(extend||installDriver)await WindowsDisplay.EnsurePhysicalPrimary();
         if(extend && WindowsDisplay.FindVirtualDisplays().Count==0)
         {
@@ -100,7 +101,7 @@ sealed class SetupPayload(string settings)
             do
             {
                 if(WindowsDisplay.TryEnableVirtualDisplays(1)||WindowsDisplay.TryEnableSecondary()||WindowsDisplay.FindVirtualDisplays().Count>0)break;
-                await Task.Delay(900);
+                await Task.Delay(900,cancellation);
             }while(timer.Elapsed<TimeSpan.FromSeconds(12));
         }
         var virtualScreen=WindowsDisplay.FindVirtualDisplays().FirstOrDefault();
@@ -135,18 +136,19 @@ sealed class SetupPayload(string settings)
         var driverMissing=!WindowsDisplay.HasInstalledDriver();
         var engine=Path.Combine(_root,"sunshine.exe");
         var firewallMissing=IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine);
-        var serviceMissing=IsDefaultInstallLocation()&&!CaptureService.IsInstalled();
+        var serviceMissing=IsDefaultInstallLocation()&&!CaptureService.HasCurrentRuntime();
         if(driverMissing||firewallMissing||serviceMissing)
             await DriverSetup.RequestInstall(engine,driverMissing);
     }
 
-    public async Task AllowNetwork(string[]? outputExecutables = null)
+    public async Task AllowNetwork(string[]? outputExecutables = null, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         await EnsureCapture();
         if(outputExecutables is {Length:>0})
-            await DriverSetup.RequestOutputNetwork([Path.Combine(_root,"sunshine.exe"),..outputExecutables]);
+            await DriverSetup.RequestOutputNetwork([Path.Combine(_root,"sunshine.exe"),..outputExecutables],cancellation);
         else
-            await DriverSetup.RequestInstall(Path.Combine(_root,"sunshine.exe"),installDriver:false);
+            await DriverSetup.RequestInstall(Path.Combine(_root,"sunshine.exe"),installDriver:false,cancellation);
     }
 
     bool IsDefaultInstallLocation()=>Path.GetFullPath(settings).Equals(Program.DefaultDataFolder(),StringComparison.OrdinalIgnoreCase);
@@ -215,19 +217,25 @@ sealed class SetupPayload(string settings)
 
     internal record DisplayOutput(string Source,string Monitor,Guid Id);
 
-    internal async Task<DisplayOutput[]> ReadDisplayOutputs()
+    internal async Task<DisplayOutput[]> ReadDisplayOutputs(CancellationToken cancellation = default)
     {
         var probe = Path.Combine(_root, "display-probe.exe");
         if (!Matches(probe, ProbeHash)) throw InvalidBinding();
-        return await DetectDisplays(probe);
+        return await DetectDisplays(probe,cancellation);
     }
 
-    static async Task<DisplayOutput[]> DetectDisplays(string probe)
+    static async Task<DisplayOutput[]> DetectDisplays(string probe, CancellationToken cancellation = default)
     {
+        cancellation.ThrowIfCancellationRequested();
         using var process=Process.Start(new ProcessStartInfo(probe){UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true})??throw InvalidBinding();
         var stdout=process.StandardOutput.ReadToEndAsync();
-        try{await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(6));}
-        catch(TimeoutException){try{if(!process.HasExited){process.Kill(entireProcessTree:true);process.WaitForExit(1000);}}catch{}throw InvalidBinding();}
+        try{await process.WaitForExitAsync(cancellation).WaitAsync(TimeSpan.FromSeconds(6),cancellation);}
+        catch(Exception error) when(error is TimeoutException or OperationCanceledException)
+        {
+            try{if(!process.HasExited)process.Kill(entireProcessTree:true);}catch(InvalidOperationException){}
+            if(error is OperationCanceledException)throw;
+            throw InvalidBinding();
+        }
         if(process.ExitCode!=0)throw InvalidBinding();
         return (await stdout).Split('\n',StringSplitOptions.TrimEntries|StringSplitOptions.RemoveEmptyEntries)
             .Select(line=>line.Split('\t'))
@@ -241,7 +249,8 @@ sealed class SetupPayload(string settings)
         var matches=outputs.Where(entry=>entry.Monitor.Equals(monitor,StringComparison.OrdinalIgnoreCase)&&entry.Source.Equals(source,StringComparison.OrdinalIgnoreCase)).ToArray();
         if(matches.Length!=1)return null;
         var match=matches[0];
-        if(match.Id==Guid.Empty||outputs.Count(entry=>entry.Id==match.Id)!=1||outputs.Count(entry=>entry.Source.Equals(source,StringComparison.OrdinalIgnoreCase))!=1)return null;
+        if(match.Id==Guid.Empty||outputs.Count(entry=>entry.Id==match.Id)!=1||outputs.Count(entry=>entry.Source.Equals(source,StringComparison.OrdinalIgnoreCase))!=1||
+            outputs.Count(entry=>entry.Monitor.Equals(monitor,StringComparison.OrdinalIgnoreCase))!=1)return null;
         return match.Id;
     }
 

@@ -42,3 +42,21 @@ func TestDebianFirstFrameOnlyUpdatesTheCurrentOutput(t *testing.T) {
 		t.Fatal("a stopped output accepted a first-frame receipt")
 	}
 }
+
+func TestFirstFramePresentationTimerArmedAndClearedOnConfirm(t *testing.T) {
+	_, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &outputSession{
+		outputStatus:     outputStatus{Connector: "DP-1", State: "starting"},
+		cancel:           cancel,
+		expectFirstFrame: true,
+	}
+	a := &Agent{outputs: map[string]*outputSession{"DP-1": s}}
+	a.finishOutputPlacementLocked(s)
+	if s.State != "rendering_unverified" || s.timer == nil {
+		t.Fatalf("expected rendering_unverified with armed presentation timer, got state=%q timer=%v", s.State, s.timer)
+	}
+	if !a.confirmOutputFrameLocked(s) || s.State != "streaming" || s.timer != nil {
+		t.Fatalf("confirmOutputFrameLocked must transition to streaming and stop timer: state=%q timer=%v", s.State, s.timer)
+	}
+}

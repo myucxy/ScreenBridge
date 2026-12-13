@@ -19,8 +19,11 @@ public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string S
     int SplitMaxWidth=0,int SplitMaxHeight=0,int SplitBudgetKbps=0,ReceiverConfig? Config=null,DisplayInfo[]? Published=null)
 {
     internal bool UsesPublishedLayout => Config?.Layouts is {Length:>0};
+    internal bool HasActivePublishedLayout(DisplayInfo display) =>
+        Published?.Any(region => region.Parent == display.Connector &&
+            StringComparer.OrdinalIgnoreCase.Equals(region.EdidSha256 ?? "", display.EdidSha256 ?? "")) == true;
     internal DisplayInfo[] SelectableDisplays => !UsesPublishedLayout ? Displays??[] : (Displays??[])
-        .Where(display=>!Config!.Layouts!.Any(layout=>layout.Plan.Connector==display.Connector))
+        .Where(display=>!HasActivePublishedLayout(display))
         .Concat(Published??[]).ToArray();
     internal int SplitWidthLimit=>SplitMaxWidth>0?SplitMaxWidth:1920;
     internal int SplitHeightLimit=>SplitMaxHeight>0?SplitMaxHeight:1920;
@@ -34,7 +37,7 @@ public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, 
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
     HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false, bool SplitDisplayPreview=false,
-    bool ConfigSync=false,bool SharedRegions=false,bool DisplayOrientation=false);
+    bool ConfigSync=false,bool SharedRegions=false,bool DisplayOrientation=false,bool? DisplayWake=null);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
     string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false, string? PowerState = null);
 public sealed record VideoPairing(string VideoPin);

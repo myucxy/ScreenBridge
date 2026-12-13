@@ -70,6 +70,8 @@ static partial class CaptureService
         finally { CloseServiceHandle(scm); }
     }
 
+    internal static bool HasCurrentRuntime() => IsInstalled() && SetupPayload.Matches(RuntimeSunshinePath, SetupPayload.CaptureHash);
+
     internal static bool InstallOrUpdate(string sourceExecutable)
     {
         using var identity = WindowsIdentity.GetCurrent();
@@ -221,7 +223,7 @@ static partial class CaptureService
                 stateJson = File.ReadAllText(userState, Encoding.UTF8);
         }
         catch { }
-        var resp = await SendAsync(new PipeRequest("start", videoPort, output.ToString("B"), name, stateJson, StreamingPerformanceStore.ToWireValue(mode)), timeoutMs: 5000, cancellation).ConfigureAwait(false);
+        var resp = await SendAsync(new PipeRequest("start-pinned", videoPort, output.ToString("B"), name, stateJson, StreamingPerformanceStore.ToWireValue(mode)), timeoutMs: 5000, cancellation).ConfigureAwait(false);
         return resp is { Ok: true };
     }
 
@@ -470,6 +472,7 @@ static partial class CaptureService
                     StopSlotLocked(req.VideoPort);
                     return new PipeResponse(true);
                 case "start":
+                case "start-pinned":
                     return HandleStartRequestLocked(req, clientPid);
                 case "revoke":
                     return HandleRevokeRequestLocked(req, clientPid);

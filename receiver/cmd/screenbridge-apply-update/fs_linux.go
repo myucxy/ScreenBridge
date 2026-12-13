@@ -149,13 +149,31 @@ func findReceiverSessionPIDs() []int {
 			continue
 		}
 		args := bytes.Split(bytes.TrimRight(cmdline, "\x00"), []byte{0})
-		for _, arg := range args {
-			s := string(arg)
-			if s == "/usr/bin/screenbridge-receiver-session" || s == "/usr/bin/wyse-receiver-session" {
-				pids = append(pids, pid)
-				break
-			}
+		if isReceiverSessionArgs(args) {
+			pids = append(pids, pid)
 		}
 	}
 	return pids
+}
+
+func isReceiverSessionArgs(args [][]byte) bool {
+	if len(args) == 0 {
+		return false
+	}
+	isSession := func(s string) bool {
+		return s == "/usr/bin/screenbridge-receiver-session" || s == "/usr/bin/wyse-receiver-session"
+	}
+	first := string(args[0])
+	if isSession(first) {
+		return true
+	}
+	if len(args) < 2 {
+		return false
+	}
+	switch filepath.Base(first) {
+	case "sh", "dash", "bash":
+		return isSession(string(args[1]))
+	default:
+		return false
+	}
 }

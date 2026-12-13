@@ -60,10 +60,11 @@ type outputSession struct {
 	done           <-chan struct{}
 	timer          *time.Timer
 	restorePairing func()
-	playerPID      int
-	fallbackCompat bool
-	covered        bool
-	startedAt      time.Time
+	playerPID        int
+	fallbackCompat   bool
+	covered          bool
+	expectFirstFrame bool
+	startedAt        time.Time
 }
 
 func validQualityMode(mode string) bool {
@@ -83,8 +84,9 @@ func (d Display) acceptsOutputProfile(p Profile) bool {
 		return false
 	}
 	rateMatches := math.Abs(d.Current.Rate-float64(p.FPS)) <= .51 || (p.FPS == 60 && math.Abs(d.Current.Rate-59) <= .2)
+	longSide, shortSide := max(p.Width, p.Height), min(p.Width, p.Height)
 	exact := p.Width == d.Current.Width && p.Height == d.Current.Height && rateMatches &&
-		p.Width >= 640 && p.Width <= 3840 && p.Height >= 480 && p.Height <= 2160 && p.Width%2 == 0 && p.Height%2 == 0 &&
+		p.Width >= 640 && p.Height >= 480 && longSide <= 3840 && shortSide <= 2160 && p.Width%2 == 0 && p.Height%2 == 0 &&
 		p.FPS >= 24 && p.FPS <= 75 && p.Bitrate >= 8000 && p.Bitrate <= 80000
 	if exact || d.Parent != "" {
 		return exact
@@ -508,8 +510,10 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER=x11", "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
 		cmd.Env = append(cmd.Env, a.effectiveHardwareProfile().EnvVars()...)
 		if !pairing {
-			receipt = newFirstFrameReceipt(effectiveProfile.Width, effectiveProfile.Height)
-			cmd.Env = append(cmd.Env, receipt.environment)
+			if a.desktopFirstFramePlayer != "" && a.desktopFirstFramePlayer == a.outputPlayer() {
+				receipt = newFirstFrameReceipt(effectiveProfile.Width, effectiveProfile.Height)
+				cmd.Env = append(cmd.Env, receipt.environment)
+			}
 			output := placement
 			if placement.Parent != "" {
 				cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_REGION_RECT=%d,%d,%d,%d", placement.X, placement.Y, placement.Current.Width, placement.Current.Height))
@@ -540,7 +544,8 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
 		owner:        owner, peer: peer, leaseID: leaseID,
 		request: in, display: display, parent: parent, placementID: placementID, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
-		startedAt: time.Now(),
+		expectFirstFrame: receipt.marker != "",
+		startedAt:        time.Now(),
 	}
 	if previous := a.outputs[in.Connector]; previous != nil && previous.owner == owner {
 		session.covered = previous.covered
@@ -728,6 +733,23 @@ func (a *Agent) finishOutputPlacementLocked(session *outputSession) {
 	if session.timer != nil {
 		session.timer.Stop()
 		session.timer = nil
+	}
+	if session.expectFirstFrame {
+		connector := session.Connector
+		session.timer = time.AfterFunc(15*time.Second, func() {
+			a.mu.Lock()
+			defer a.mu.Unlock()
+			if a.outputs[connector] == session && session.State == "rendering_unverified" && session.cancel != nil {
+				code := session.LastError
+				if code == "" {
+					code = "FIRST_FRAME_TIMEOUT"
+				}
+				a.stopOutputLocked(session, code)
+				a.updatePowerLocked()
+				a.publishLocked()
+				a.reconcileCastAsync()
+			}
+		})
 	}
 }
 

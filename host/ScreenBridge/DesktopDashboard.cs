@@ -102,6 +102,13 @@ sealed partial class MainWindow
         {
             case "refresh-all":
                 await RefreshAllReceiversAsync(cancellation);
+                if(_deferredUpdateResumeAddress is {} resumeAddr && _pairedReceivers.ContainsKey(resumeAddr))
+                {
+                    _deferredUpdateResumeAddress=null;
+                    SelectReceiver(resumeAddr);
+                    try { await DashboardConnect(); }
+                    catch(Exception error) when(error is InvalidOperationException or HttpRequestException or BoxRequestException) { }
+                }
                 break;
             case "focus":
                 _receiverFilter = command.Address is null ? null : RequireDesktopReceiver(command).Address.ToString();
@@ -143,7 +150,11 @@ sealed partial class MainWindow
                 var client=RequireDesktopReceiver(command);
                 var address=client.Address.ToString();
                 var controller=_outputControllers[address];
-                var info=_receiverInfo[address];
+                if(!_receiverInfo.TryGetValue(address,out var info))
+                {
+                    await ReadInventory(client,cancellation);
+                    if(!_receiverInfo.TryGetValue(address,out info))throw new BoxRequestException("DISPLAY_CHANGED");
+                }
                 if(command.Action=="retry-output")
                 {
                     if(!controller.Requested || info.ExclusiveSession && !client.HasLease)throw new BoxRequestException("SESSION_EXPIRED");
@@ -154,14 +165,20 @@ sealed partial class MainWindow
                 {
                     if(controller.Requested || SelectedLayout!="extend" || !info.OutputStreaming || _drafts.ContainsKey(client.Fingerprint))
                         throw new BoxRequestException("DISPLAY_CHANGED");
+                    var preStatus=await ReadInventory(client,cancellation);
+                    if(preStatus.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(preStatus));
+                    _releasedRegions.Remove(address);
                     var saved=SafeReadPreferences(client);
                     saved=saved with{Selected=SessionSelection(address,saved.Selected??[])};
+                    if(preStatus.DisplayGeneration!=command.Generation || saved.Selected is not {Length:>0} || saved.Eligible(preStatus).Length==0)
+                        throw new BoxRequestException("DISPLAY_CHANGED");
                     await WithReceiverLease(client,info,cancellation,async()=>{
                         var status=await ReadInventory(client,cancellation);
+                        if(status.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(status));
                         if(status.DisplayGeneration!=command.Generation || saved.Selected is not {Length:>0} || saved.Eligible(status).Length==0)
                             throw new BoxRequestException("DISPLAY_CHANGED");
                         await ConnectOutputs(client,status,saved,info.ExactOutputModes,true,cancellation);
-                    });
+                    },shared:UseSharedLease(info,preStatus));
                     _resumePending.Remove(address);
                     _unifiedConnectErrors.Remove(address);
                     if(TryReadPreferences(client,out var latest))_preferences.Save(client,latest with{ResumeRequested=true});

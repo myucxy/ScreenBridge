@@ -121,10 +121,13 @@ sealed partial class ControllerWindow
         compactAction.Content=connectPlan.Content;compactAction.IsEnabled=connectPlan.IsEnabled;
         disconnectPlan.IsVisible=dashboard?.Active==true;
         disconnectPlan.IsEnabled = enabled && dashboard?.Active == true;
+        if (trayDisconnectAll is not null) trayDisconnectAll.IsEnabled = dashboard?.Active == true;
         retryOnly.IsEnabled=enabled;
         refreshAll.IsEnabled = receiverOptions.IsEnabled = disconnectReceiver.IsEnabled = enabled;
         connectReceiver.IsEnabled=enabled && dashboard?.Dirty!=true;
-        ToolTip.SetTip(connectReceiver,T("仅连接此设备的已保存方案。请先保存或撤销勾选更改。","Use this device’s saved plan. Save or discard pending edits first."));
+        ToolTip.SetTip(connectReceiver, dashboard?.Dirty == true
+            ? T("仅连接此设备的已保存方案。请先保存或撤销勾选更改。", "Use this device’s saved plan. Save or discard pending edits first.")
+            : T("仅连接此设备的已保存方案。", "Connect this device’s saved plan."));
         resumeAtSignIn.IsEnabled=followPower.IsEnabled=enabled&&rows.Any(row=>row.Checked);
         openLayout.IsEnabled = openSettings.IsEnabled = enabled;
         if(!OperatingSystem.IsWindows())receiverOptions.IsEnabled=operation is null && selected is not null;
@@ -167,20 +170,25 @@ sealed partial class ControllerWindow
     {
         if(operation!=null || connectingPlan)return;
         connectingPlan=true;cancelRequested=false;
-        dashboardStatus.Text=T("正在连接，等待接收端确认画面…","Connecting, waiting for playback confirmation…");
+        var initialStatus=T("正在连接，等待接收端确认画面…","Connecting, waiting for playback confirmation…");
+        dashboardStatus.Text=initialStatus;
         try { await RunOperation(action); }
         finally
         {
             connectingPlan = cancelRequested = false;
-            var status = dashboardStatus.Text;
+            var status = dashboardStatus.Text == initialStatus ? null : dashboardStatus.Text;
+            var focusFailed = false;
             if(focusAfterConnection && !closing)
             {
                 focusAfterConnection=false;
                 var entry=devices.FirstOrDefault(item=>item.Address==receiverFilter && item.Paired);
+                dashboardStatus.Text=null;
                 await RunOperation(()=>SendDashboardAsync("focus",entry?.Address,entry?.Fingerprint));
+                if (!string.IsNullOrEmpty(dashboardStatus.Text)) focusFailed = true;
             }
+            var postFocusStatus = focusFailed ? dashboardStatus.Text : status;
             RenderDashboard();
-            if (!string.IsNullOrEmpty(status)) dashboardStatus.Text = status;
+            if (!string.IsNullOrEmpty(postFocusStatus)) dashboardStatus.Text = postFocusStatus;
         }
     }
 

@@ -43,7 +43,7 @@ def verify_output_columns(canvas):
         assert top < min(name_top, mode_top) < max(name_bottom, mode_bottom) < bottom
 
 
-def run(receiver, standby=False, dual=False):
+def run(receiver, standby=False, dual=False, split_stacking=False):
     loader = importlib.machinery.SourceFileLoader("wyse_language_test", receiver)
     spec = importlib.util.spec_from_loader(loader.name, loader)
     panel = importlib.util.module_from_spec(spec)
@@ -84,6 +84,33 @@ def run(receiver, standby=False, dual=False):
             return visible.values()
 
         apply_state()
+        for parent in displays:
+            mode = parent["current"]
+            x, y = parent["x"] + mode["width"] // 2 + 10, parent["y"] + 20
+            player = tk.Toplevel(root)
+            player.overrideredirect(True)
+            player.geometry(f"90x90+{x}+{y}")
+            root.update()
+            background = next(w for w in windows() if w is not player and w.winfo_rootx() == parent["x"])
+            background.lift()
+            root.update()
+            assert root.winfo_containing(x + 5, y + 5) is not player
+            name = parent["connector"]
+            state.update(layout="outputs", split_parents=[name], outputs=[dict(connector=name + "~2", state="streaming")])
+            apply_state()
+            assert root.winfo_containing(x + 5, y + 5) is player, "Standby covered the playing region"
+            assert background.winfo_viewable(), "Keep a black background behind unused regions"
+            state.update(sleeping_connectors=[name])
+            apply_state()
+            assert root.winfo_containing(x + 5, y + 5) is not player, "Sleep cover did not return"
+            state.update(sleeping_connectors=[], outputs=[])
+            apply_state()
+            player.destroy()
+            state.update(split_parents=[])
+            apply_state()
+        if split_stacking:
+            root.destroy()
+            return
         visible = verify_windows(*displays)
         for window in visible:
             canvas = next(child for child in window.winfo_children() if isinstance(child, tk.Canvas))
@@ -210,7 +237,9 @@ def run(receiver, standby=False, dual=False):
 
     tk.Tk = build
     panel.show_panel(fullscreen=dual, controller=standby or dual)
-    if dual:
+    if split_stacking:
+        print("Passed: visible split player on primary and secondary, with sleep cover restored.")
+    elif dual:
         print("Passed: independent fullscreen placement, primary stream hiding, standby restoration and primary role change.")
     else:
         print("Passed: ScreenBridge standby pairing and busy states, small-screen layout and Chinese/English persistence." if standby else
@@ -227,4 +256,5 @@ if __name__ == "__main__":
         if standby:
             preference.with_name("local.json").write_text(json.dumps({"paired": False, "state": "unpaired", "pin": "123456",
                                                                       "fingerprint": "0011223344556677" * 4}), encoding="utf-8")
-        run(sys.argv[1], standby, dual="--dual-standby" in sys.argv)
+        split_stacking = "--split-stacking" in sys.argv
+        run(sys.argv[1], standby, dual=split_stacking or "--dual-standby" in sys.argv, split_stacking=split_stacking)

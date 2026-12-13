@@ -43,7 +43,7 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
         }
         if (process.ExitCode != 0) throw PairingFailed();
         if (!File.Exists(state) || ReadState(state) is null) throw PairingFailed();
-        var temporary = _credential + ".pending";
+        var temporary = $"{_credential}.{Guid.NewGuid():N}.pending";
         try
         {
             File.WriteAllText(temporary, MainWindow.Protect(password));
@@ -64,7 +64,7 @@ sealed class ManagedVideoPairing(string config, int videoPort = ManagedCapture.V
         }
         if (identity["uniqueid"] is not null) return;
         identity["uniqueid"] = Guid.NewGuid().ToString("D");
-        var temporary = state + ".pending";
+        var temporary = $"{state}.{Guid.NewGuid():N}.pending";
         try
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))

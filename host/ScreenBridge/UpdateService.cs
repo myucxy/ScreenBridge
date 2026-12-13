@@ -691,7 +691,8 @@ static class SelfUpdateManager
             var expectedSha = args[4];
             var installDir = args[5];
             var relaunch = args[6] == "1";
-            return ExecuteSetupHelper(eventName, parentPid, setupPath, expectedSha, installDir, relaunch);
+            var frontendPid = args.Length >= 8 && int.TryParse(args[7], out var parsedFrontend) && parsedFrontend > 0 ? parsedFrontend : 0;
+            return ExecuteSetupHelper(eventName, parentPid, setupPath, expectedSha, installDir, relaunch, frontendPid);
         }
         if (args.Length < 6 || args[0] != ApplySwitch) return null;
         var legacyEventName = args[1];
@@ -703,7 +704,7 @@ static class SelfUpdateManager
         return ExecuteSwap(legacyEventName, targetExe, stagedExe, legacySha, legacyRelaunch, deelevate, requireSelfPath: true);
     }
 
-    internal static int ExecuteSetupHelper(string eventName, int parentPid, string setupPath, string expectedSha, string installDir, bool relaunch)
+    internal static int ExecuteSetupHelper(string eventName, int parentPid, string setupPath, string expectedSha, string installDir, bool relaunch, int frontendPid = 0)
     {
         try
         {
@@ -719,14 +720,18 @@ static class SelfUpdateManager
             }
             catch (WaitHandleCannotBeOpenedException) { }
 
-            // 2. Wait for the exact parent PID to exit so Inno Setup never kills ScreenBridge mid-cleanup.
-            try
+            // 2. Wait for both the host PID and Avalonia frontend PID (when launched via desktop session) to exit.
+            foreach (var pid in new[] { parentPid, frontendPid })
             {
-                using var parent = Process.GetProcessById(parentPid);
-                parent.WaitForExit(15_000);
+                if (pid <= 0) continue;
+                try
+                {
+                    using var proc = Process.GetProcessById(pid);
+                    if (!proc.WaitForExit(15_000)) return 5;
+                }
+                catch (ArgumentException) { }
+                catch (InvalidOperationException) { }
             }
-            catch (ArgumentException) { }
-            catch (InvalidOperationException) { }
 
             if (!File.Exists(setupPath)) return 2;
 
@@ -932,6 +937,8 @@ static class SelfUpdateManager
                 helperStart.ArgumentList.Add(pending.Sha256);
                 helperStart.ArgumentList.Add(targetDir);
                 helperStart.ArgumentList.Add(relaunch ? "1" : "0");
+                if (int.TryParse(Environment.GetEnvironmentVariable("SCREENBRIDGE_DESKTOP_PID"), out var frontendPid) && frontendPid > 0)
+                    helperStart.ArgumentList.Add(frontendPid.ToString());
                 if (Process.Start(helperStart) is null)
                     throw new InvalidOperationException(Text("无法启动安装更新程序。", "Could not start the setup updater."));
                 return gate;

@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"wyse-receiver/internal/controlcore"
 )
 
 // The proposal is volatile. A client receives only its own routing decision, never
@@ -306,7 +308,7 @@ func (a *Agent) handleLayoutChangeLocked(w http.ResponseWriter, r *http.Request,
 				}
 				a.finishLayoutLocked(c, "cancelled")
 			case "reject", "approve":
-				if !using || !a.allowControlLocked(w, r, false, false) {
+				if !using || !a.allowControlInternalLocked(w, r, false, false, e.Decision == "reject") {
 					if !using {
 						fail(w, 409, "OUTPUT_IN_USE")
 					}
@@ -385,7 +387,7 @@ func (a *Agent) layoutLimitErrorLocked(c *layoutChange) string {
 	regions := a.publishedDisplaysLocked()
 	for name, s := range a.outputs {
 		if !onLayout(c.edit.Connector, name) && s != nil && s.cancel != nil && s.Profile != nil {
-			add(s.display.Current, s.Profile.Bitrate)
+			add(Mode{s.Profile.Width, s.Profile.Height, float64(s.Profile.FPS)}, s.Profile.Bitrate)
 			delete(regions, name)
 		}
 	}
@@ -437,6 +439,69 @@ func (a *Agent) completeLayoutLocked(c *layoutChange) {
 		a.splitOwner = ""
 		a.splitPlan = nil
 	}
+	a.reconcileAndroidLeasesLocked(c.resume)
 	c.revision = a.saved.Config.Revision
 	a.finishLayoutLocked(c, "applied")
+}
+
+func (a *Agent) reconcileAndroidLeasesLocked(resume map[string][]string) {
+	if a.perOutputSharingEnabled() {
+		return
+	}
+	published := len(a.publishedDisplaysLocked()) > 0
+	if published && a.lease.Owner != "" {
+		if a.leases == nil {
+			a.leases = make(map[string]*controlcore.Lease)
+		}
+		prev := a.lease
+		a.leases[a.lease.Owner] = &prev
+		a.lease = controlcore.Lease{}
+		if !a.hostSleepUntil.IsZero() {
+			if a.hostSleeps == nil {
+				a.hostSleeps = make(map[string]time.Time)
+			}
+			a.hostSleeps[prev.Owner] = a.hostSleepUntil
+			a.hostSleepUntil = time.Time{}
+		}
+	} else if !published && len(a.leases) > 0 {
+		// Reclaim truly idle shared leases that hold no active playback, standby sleep, claim, or approved resume.
+		for owner := range a.leases {
+			if len(resume[owner]) > 0 || a.ownerHasProtectedResourceLocked(owner) {
+				continue
+			}
+			delete(a.leases, owner)
+			delete(a.hostSleeps, owner)
+		}
+		if len(a.leases) == 1 && a.lease.Owner == "" {
+			for owner, shared := range a.leases {
+				if len(resume[owner]) > 0 {
+					a.lease = *shared
+					delete(a.leases, owner)
+					if until, ok := a.hostSleeps[owner]; ok {
+						a.hostSleepUntil = until
+						delete(a.hostSleeps, owner)
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *Agent) ownerHasProtectedResourceLocked(owner string) bool {
+	for _, s := range a.outputs {
+		if s != nil && s.owner == owner && (s.cancel != nil || s.covered) {
+			return true
+		}
+	}
+	for _, sl := range a.sleepingOutputs {
+		if sl != nil && sl.Owner == owner {
+			return true
+		}
+	}
+	for _, cl := range a.claims {
+		if cl.Owner == owner {
+			return true
+		}
+	}
+	return false
 }

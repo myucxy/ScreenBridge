@@ -4,7 +4,8 @@ namespace ScreenBridge;
 internal sealed record DesktopCommand(string Action, string? Address = null, string? Fingerprint = null,
     string? DeviceId = null, string? Code = null, string? Connector = null, string? Edid = null, DisplaySplitPlan? Plan = null,
     string? RowKey = null, bool? Value = null, DesktopDisplayPosition[]? Positions = null, string? Name = null, string? ProfileId = null,
-    int? Number = null, string? Epoch=null, long? Revision=null, long? Generation=null, string? TrialId=null, string[]? RowKeys=null);
+    int? Number = null, string? Epoch=null, long? Revision=null, long? Generation=null, string? TrialId=null, string[]? RowKeys=null,
+    long? RequestId = null);
 
 internal sealed record DesktopReceiver(string Address, string Fingerprint, string? DeviceId, string? Platform,
     bool Requested, bool SplitPlayback, DisplayInfo[] Displays, DesktopOutput[] Outputs, string? Issue,
@@ -41,13 +42,16 @@ internal sealed record DesktopSettings(string Language, bool LaunchAtSignIn, boo
     string InstallPath, string? Address, string? Fingerprint, bool Mirror, string Performance, bool Experimental, int? IdleSeconds,
     bool PowerSupported, bool TouchActive, bool TouchSupported, string Readiness, string Dpi, bool AutoCheck, bool Prerelease,
     string ClientVersion, string ClientStatus, bool ClientUpdateAvailable, string? PendingVersion, bool ApplyOnExit, string? ReleaseNotes,
-    DesktopDeviceUpdate[] Receivers, string? Message);
+    DesktopDeviceUpdate[] Receivers, string? Message, bool WakeSupported = false, bool ReleaseChecked = false);
 
 internal sealed record DesktopReply(DesktopReceiver[]? Receivers = null, DesktopReceiver? Receiver = null, string? Error = null,
-    DesktopDashboard? Dashboard = null, DesktopLayout? Layout = null, DesktopSettings? Settings = null, bool Restarting = false, RotationTrial? Trial=null);
+    DesktopDashboard? Dashboard = null, DesktopLayout? Layout = null, DesktopSettings? Settings = null, bool Restarting = false, RotationTrial? Trial=null,
+    long? RequestId = null);
 
 internal static class DesktopCommandTimeout
 {
+    internal const int MaxLineBytes = 256 * 1024;
+
     internal static int Seconds(string action) => action switch
     {
         "connect" or "connect-device" or "retry-output" or "connect-plan" or "connect-default" or "region-connect" or "config-confirm" or "config-revert" or "config-resume" or "settings-pair-video" or "settings-prepare" or "settings-network" => 95,

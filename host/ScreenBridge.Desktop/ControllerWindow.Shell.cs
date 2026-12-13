@@ -104,8 +104,9 @@ sealed partial class ControllerWindow
             button.Classes.Add("quiet");button.Click+=(_,_)=>handler();ToolTip.SetTip(button,name);AutomationProperties.SetName(button,name);return button;
         }
         var zoom=Caption("max",T("最大化","Maximize"),Maximize);
+        var closeTip=OperatingSystem.IsWindows() && !LayoutLab && !DashboardLab ? T("关闭到托盘","Hide to tray") : T("关闭","Close");
         var controls=Line(Caption("min",T("最小化","Minimize"),()=>WindowState=WindowState.Minimized),zoom,
-            Caption("close",T("关闭到托盘","Hide to tray"),Close));
+            Caption("close",closeTip,Close));
         controls.Spacing=0;
         Place(root,Pair(drag,controls,0),0,0);
         Place(root,new ScrollViewer{Content=changeBar,MaxHeight=144,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},0,1);
@@ -133,7 +134,12 @@ sealed partial class ControllerWindow
         Open(openLayout,"",()=>RunOperation(OpenDisplayLayoutAsync));
         openLayout.Content=Line(Symbol("layout"),new TextBlock{Text=T("显示布局","Display layout")});
         Place(sidebar,Nav(allDisplays),0,1);Place(sidebar,Nav(openLayout),0,2);
-        receiverCount.Margin=new Thickness(9,16,0,5);Place(sidebar,receiverCount,0,3);
+        var sidebarAdd=Action("＋",()=>ShowAddReceiverAsync());
+        Quiet(sidebarAdd);sidebarAdd.Padding=new Thickness(6,1);sidebarAdd.MinHeight=24;sidebarAdd.FontSize=14;
+        ToolTip.SetTip(sidebarAdd,T("添加接收端","Add receiver"));
+        AutomationProperties.SetName(sidebarAdd,T("添加接收端","Add receiver"));
+        var receiverHeader=Pair(receiverCount,sidebarAdd,4);receiverHeader.Margin=new Thickness(9,16,4,5);
+        Place(sidebar,receiverHeader,0,3);
         Place(sidebar,new ScrollViewer{Content=receiverRows,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled},0,4);
         Open(openSettings,"",ShowSettingsAsync);openSettings.Content=Line(Symbol("settings"),settingsLabel);settingsLabel.MaxWidth=117;
         Place(sidebar,Nav(openSettings),0,5);
@@ -147,11 +153,13 @@ sealed partial class ControllerWindow
         AutomationProperties.SetName(openLayout,T("显示布局","Display layout"));
         AutomationProperties.SetName(openSettings,T("设置与偏好","Settings"));
         resizeReceiverNavigation=()=>{
-            compactNavigation=editingReceiver && root.Bounds.Width>0 && root.Bounds.Width<(chinese?934:1010);
+            var onLayout=topologyPage is not null && workspace.Content==topologyPage;
+            compactNavigation=(editingReceiver || onLayout) && root.Bounds.Width>0 && root.Bounds.Width<(chinese?934:1010);
             var navWidth=compactNavigation?66:192;
             if(root.ColumnDefinitions[0].Width.Value!=navWidth)root.ColumnDefinitions[0].Width=new GridLength(navWidth);
             sidebar.Margin=compactNavigation?new Thickness(6,12):new Thickness(11,13,11,14);
             brand.Children[1].IsVisible=footer.IsVisible=receiverCount.IsVisible=!compactNavigation;
+            receiverHeader.Margin=compactNavigation?new Thickness(0,8,4,3):new Thickness(9,16,4,5);
             foreach(var b in new[]{allDisplays,openLayout,openSettings})
             {
                 if(b.Content is StackPanel line)line.Children[1].IsVisible=!compactNavigation;
@@ -161,6 +169,7 @@ sealed partial class ControllerWindow
             foreach(var view in receiverNavigation.Values)SizeReceiverButton(view.Button);
         };
         root.SizeChanged+=(_,_)=>resizeReceiverNavigation();
+        workspace.PropertyChanged+=(_,e)=>{if(e.Property==ContentControl.ContentProperty)resizeReceiverNavigation();};
         displayPage=BuildDashboardPage();
         settingsWorkspace=BuildReceiverWorkspace();
         settingsWorkspace.IsVisible=false;

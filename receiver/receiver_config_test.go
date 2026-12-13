@@ -391,3 +391,73 @@ func TestDirectionTransformAndConflict(t *testing.T) {
 		t.Fatal("confirmation lost a concurrent edit")
 	}
 }
+
+func TestStaleLayoutDoesNotBlockWholeScreenAndInvalidClaimReturns422(t *testing.T) {
+	agent, plan := sharedFixture(t)
+	_ = publishFixture(t, agent, plan)
+	// Replace the physical monitor behind "primary" with a different EDID so the saved layout is stale.
+	agent.mu.Lock()
+	agent.status.Displays[0].EDIDHash = "edid-replaced"
+	staleLayout := agent.activeLayoutForLocked(agent.status.Displays, "primary")
+	resolved, ok := agent.resolveOutput(agent.status.Displays, "a", "primary", "edid-replaced")
+	agent.mu.Unlock()
+	if staleLayout != nil {
+		t.Fatal("stale layout with mismatched EDID should not be treated as active")
+	}
+	if !ok || resolved.Connector != "primary" {
+		t.Fatalf("stale layout must not block whole-screen resolution: ok=%v resolved=%+v", ok, resolved)
+	}
+	// Invalid empty region list in /v5/regions/claim must return 422 INVALID_REQUEST, not 409.
+	if r := configCall(agent, "a", "POST", "/v3/lease/acquire", map[string]string{"id": strings.Repeat("a", 48)}); r.Code != 200 {
+		t.Fatalf("acquire failed: %d %s", r.Code, r.Body.String())
+	}
+	s := configRead(t, agent, "a")
+	if r := configCall(agent, "a", "POST", "/v5/regions/claim", configEdit{Epoch: s.Config.Epoch, Generation: s.Generation, Regions: nil}); r.Code != 422 {
+		t.Fatalf("expected 422 INVALID_REQUEST for empty regions claim, got %d %s", r.Code, r.Body.String())
+	}
+}
+
+func TestExternalRotationPreservesIncompatibleLayoutWithoutBlockingWholeScreen(t *testing.T) {
+	agent, _ := sharedFixture(t)
+	wide := Display{Active: true, Primary: true, Connector: "primary", EDIDHash: "edid-rot", Current: Mode{Width: 1920, Height: 1080, Rate: 60}}
+	agent.mu.Lock()
+	agent.status.Displays = []Display{wide}
+	agent.saved.Config.Layouts = []publishedLayout{{
+		Plan: splitPlan{
+			Connector: "primary", EDID: "edid-rot",
+			ColumnWeights: []int{1}, RowWeights: []int{1, 1, 1},
+			Slots: []splitSlot{{1, 0, 0, 1, 1, true}, {2, 0, 1, 1, 1, true}},
+		},
+		IDs: map[int]string{1: "s1", 2: "s2"},
+	}}
+	// External rotation switches to 800x1920 (rotated 3 columns -> 266px < 320px min region width).
+	// Layout must be preserved for explicit user inspection/clearing, yet MUST NOT block whole-screen connection.
+	tall := Display{Active: true, Primary: true, Connector: "primary", EDIDHash: "edid-rot", Rotation: 90, Current: Mode{Width: 800, Height: 1920, Rate: 60}}
+	agent.updateDisplaysLocked([]Display{tall})
+	remaining := len(agent.saved.Config.Layouts)
+	active := agent.activeLayoutForLocked(agent.status.Displays, "primary")
+	resolved, ok := agent.resolveOutput(agent.status.Displays, "a", "primary", "edid-rot")
+	agent.mu.Unlock()
+	if remaining != 1 {
+		t.Fatalf("incompatible layout after external rotation should be retained for user inspection, got %d", remaining)
+	}
+	if active != nil || !ok || resolved.Connector != "primary" {
+		t.Fatalf("incompatible layout must not block whole-screen use: active=%v ok=%v resolved=%+v", active, ok, resolved)
+	}
+}
+
+func TestConfigIdleAndTrialRejectForeignExclusiveLease(t *testing.T) {
+	agent, plan := sharedFixture(t)
+	if r := configCall(agent, "a", "POST", "/v3/lease/acquire", map[string]string{"id": strings.Repeat("a", 48)}); r.Code != 200 {
+		t.Fatalf("acquire failed: %d", r.Code)
+	}
+	s := configRead(t, agent, "b")
+	idle := 600
+	if r := configCall(agent, "b", "PATCH", "/v5/config", configEdit{Epoch: s.Config.Epoch, Revision: s.Config.Revision, IdleSeconds: &idle}); r.Code != 409 {
+		t.Fatalf("foreign host changed idle seconds under exclusive lease: %d %s", r.Code, r.Body.String())
+	}
+	angle := 90
+	if r := configCall(agent, "b", "POST", "/v5/screens/trial", configEdit{Epoch: s.Config.Epoch, Revision: s.Config.Revision, Generation: s.Generation, Connector: plan.Connector, Angle: &angle}); r.Code != 409 {
+		t.Fatalf("foreign host started rotation trial under exclusive lease: %d %s", r.Code, r.Body.String())
+	}
+}

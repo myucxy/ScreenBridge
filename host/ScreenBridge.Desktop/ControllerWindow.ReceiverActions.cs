@@ -9,7 +9,7 @@ namespace ScreenBridge.Desktop;
 
 sealed partial class ControllerWindow
 {
-    enum ChangeKind { Device, Layout, Direction, Reload }
+    enum ChangeKind { Device, Layout, Direction, Reload, ClearStale }
     sealed record Review(ChangeKind Kind,DesktopCommand? Command,int LocalRoutes,bool Occupied,string Routes);
     Review? pendingChange;
     TaskCompletionSource<bool>? trialDecision;
@@ -29,11 +29,15 @@ sealed partial class ControllerWindow
     bool ChangeRequested=>EditorReceiver?.Config?.Changes?.Any(c=>c.Connector==activeDisplay?.Connector&&c.State=="pending")==true;
     bool NeedApproval=>Occupied||LocalRoutes>0;
     bool DirectionBlocked=>Occupied || EditorReceiver?.Sleeping==true || (LocalRoutes>0 && ActiveRoutes.Any(o=>!o.Occupied && !OnPanel(o,activeDisplay!)));
+    bool HasStaleLayout=>activeDisplay is {} screen && EditorReceiver is {} dev &&
+        dev.Config?.Layouts?.Any(l=>l.Plan.Connector==screen.Connector &&
+            (!l.Plan.Matches(screen) || !(dev.Published??[]).Any(p=>p.Parent==screen.Connector)))==true;
     bool CanSubmit(ChangeKind kind)
     {
         if(kind==ChangeKind.Reload)return EditorReceiver!=null;
         if(!DeviceReady || EditorReceiver is not {} device)return false;
         if(kind==ChangeKind.Device)return device.Config!=null && DeviceDirty && (device.IdleSeconds==null || standby.SelectedIndex>=0);
+        if(kind==ChangeKind.ClearStale)return HasStaleLayout && activeDisplay is {Active:true,LinkBad:false} && !device.Sleeping && !NeedApproval;
         if(activeDisplay is not {Active:true,LinkBad:false} || plan==null || !ValidAxes || device.Sleeping)return false;
         if(kind==ChangeKind.Direction)return device.Config?.CanRotate==true && TurnPending && !DirectionBlocked;
         return ScreenDirty && !TurnPending && validForPlayback && (Whole||device.SplitPlayback) && !ChangeRequested &&
@@ -53,10 +57,16 @@ sealed partial class ControllerWindow
         editorHeader.IsEnabled=idle;baseFields.IsEnabled=idle;splitFields.IsEnabled=idle;portRow.IsEnabled=idle;
         editorControls.IsEnabled=idle;editorConflict.IsEnabled=idle;
         saveDevice.IsEnabled=idle && CanSubmit(ChangeKind.Device);
+        SelectedButton(saveDevice, saveDevice.IsEnabled);
         var stale=staleEditor||MissingScreen;
-        sharedNotice.Text=!stale?"":MissingScreen?T("原屏已拔出或更换。草稿保留在原接口。","Display removed or replaced. Draft kept for the original screen."):
-            T("接收端已更新。请核对最新设置后再提交。","Receiver changed. Review the latest settings before applying.");
-        editorConflict.IsVisible=sharedNotice.IsVisible=stale;
+        var hasStaleLayout=!stale && HasStaleLayout;
+        sharedNotice.Text=stale?(MissingScreen?T("原屏已拔出或更换。草稿保留在原接口。","Display removed or replaced. Draft kept for the original screen."):
+            T("接收端已更新。请核对最新设置后再提交。","Receiver changed. Review the latest settings before applying.")):
+            hasStaleLayout?T("此接口保留了另一块旧显示器的分区布局，可点击清除以整理记录。","This port has a stale split layout from a different display. You can clear it."):"";
+        editorConflict.IsVisible=sharedNotice.IsVisible=stale||hasStaleLayout;
+        clearStaleLayout.IsVisible=hasStaleLayout;
+        clearStaleLayout.IsEnabled=idle && CanSubmit(ChangeKind.ClearStale);
+        rebaseConfig.IsVisible=reloadConfig.IsVisible=stale;
         rebaseConfig.IsEnabled=device!=null && !MissingScreen && (activeDisplay==null || device.Displays.Any(d=>SameScreen(d,activeDisplay) && d.Current==activeDisplay.Current && d.Rotation==activeDisplay.Rotation));
         reloadConfig.IsEnabled=device!=null;
         RenderPorts(device);
@@ -76,10 +86,12 @@ sealed partial class ControllerWindow
         var screen=activeDisplay!;
         save.IsEnabled=idle && ValidAxes && !TurnPending;
         loadSplitDraft.IsVisible=!ScreenDirty && SavedEditorDraft() is {} local && originalPlan?.SameLayout(local)!=true;loadSplitDraft.IsEnabled=idle && !TurnPending;
+        resetPreview.Content=!ScreenDirty && fileDraft!=null ? T("清除草稿","Discard draft") : T("还原修改","Reset edits");
         resetPreview.IsEnabled=idle && (ScreenDirty||fileDraft!=null) && !MissingScreen;
         undoGrid.IsVisible=undoPlan!=null;undoGrid.IsEnabled=idle && ValidAxes;
-        scopeSelector.IsVisible=CanShare && !Whole;SelectedButton(privateScope,!sharedLayout);SelectedButton(sharedScope,sharedLayout);
-        if(scopeSelector is Expander advanced)advanced.Header=sharedLayout?T("高级设置","Advanced"):T("高级设置 · 仅本机","Advanced · Exclusive");
+        scopeSelector.IsVisible=CanShare && !Whole;
+        privateScope.IsEnabled=sharedScope.IsEnabled=idle && !MissingScreen && !ChangeRequested;
+        SyncScopeChoice();
         QueueScreenDraft();
         applySplitPlan.IsEnabled=idle && CanSubmit(ChangeKind.Layout);
         applySplitPlan.Content=ChangeRequested?T("等待确认","Pending"):Occupied&&device?.Config?.LayoutApproval==true?T("请求更改","Request change"):T("应用","Apply");
@@ -103,16 +115,18 @@ sealed partial class ControllerWindow
         }
         if(ValidAxes && validForPlayback)
         {
-            if(TurnPending)Message(T("方向仍在预览，尚未应用布局。","Orientation preview. No layout changes applied."));
+            var pendingSelf=ChangeRequested && device?.Config?.Changes?.Any(c=>c.Connector==activeDisplay?.Connector && c.State=="pending" && c.Requester && c.Participant && !c.Voted)==true;
+            if(TurnPending)Message(T("请先在上方点击「试用 15 秒」并保留方向，再应用分屏。","Click Try for 15s above and keep the orientation before applying regions."));
             else if(stale)Message(T("请先核对新的接收端设置。","Review the latest settings first."),true);
-            else if(device?.Online!=true)Message(T("离线预览，修改会保留在本机。","Offline preview. Edits stay on this PC."));
+            else if(device?.Online!=true)Message(T("离线预览，修改会自动保留在本机。","Offline preview. Edits are auto-saved on this PC."));
+            else if(pendingSelf)Message(T("请在顶部横幅中选择重连区域并点击「应用并重连」。","Choose regions in the top banner above and click Apply & reconnect."));
             else if(ChangeRequested)Message(T("等待使用方确认，原画面保持连接。","Waiting for approval. Streams stay connected."));
             else if(Occupied && device.Config?.LayoutApproval==true)Message(!Whole&&!sharedLayout?T("其他电脑使用中，不能改为独占。","Cannot reserve a display used by another PC."):T("需要当前使用方同意后才能更改。","Current users must approve this change."),true);
             else if(Occupied)Message(T("其他电脑使用中，空闲后再应用。","In use by another PC. Apply when free."),true);
             else if(device.Sleeping)Message(T("接收端待机中，唤醒后可应用。","Wake the receiver to apply changes."),true);
             else if(LocalRoutes>0 && device.Config?.LayoutApproval==true)Message(T($"本机正在使用 {LocalRoutes} 路，确认前不会中断。",$"{LocalRoutes} local streams stay active until confirmed."));
             else if(LocalRoutes>0)Message(T("旧接收端需要先释放此屏。","Release this display first on older receivers."));
-            else if(!Whole&&!device.SplitPlayback)Message(T("接收端不支持分屏播放，可保存预览。","Receiver supports full display only. Drafts are available."),true);
+            else if(!Whole&&!device.SplitPlayback)Message(T("接收端不支持分屏播放，修改已自动暂存到本机。","Receiver supports full display only. Edits are auto-saved locally."),true);
             else if(!ScreenDirty)Message(T("当前布局已生效。","Current layout is active."));
             else if(Whole)Message(T("恢复整屏会移除原分区。","Restoring the display removes its regions."));
             else if(CanShare)Message(sharedLayout?T("已配对电脑可连接空闲区。","Paired PCs can connect to free regions."):
@@ -177,7 +191,17 @@ sealed partial class ControllerWindow
     }
     DesktopCommand? MakeRequest(ChangeKind kind,DesktopReceiver receiver)
     {
-        if(kind==ChangeKind.Device)return ConfigCommand("config-save",receiver,number:receiver.IdleSeconds!=null&&standby.SelectedIndex>=0?IdleIntervals[standby.SelectedIndex]:null,name:receiverName.Text?.Trim()??"");
+        if(kind==ChangeKind.Device)
+        {
+            var chosenIdle = receiver.IdleSeconds != null && standby.SelectedIndex >= 0 ? IdleIntervals[standby.SelectedIndex] : (int?)null;
+            var idleChanged = chosenIdle != receiver.IdleSeconds;
+            var newName = receiverName.Text?.Trim() ?? "";
+            var nameChanged = newName != (receiver.Config?.Name ?? "");
+            return ConfigCommand("config-save", receiver,
+                number: idleChanged ? chosenIdle : null,
+                name: nameChanged || !idleChanged ? newName : null);
+        }
+        if(kind==ChangeKind.ClearStale && activeDisplay!=null)return ConfigCommand("config-clear",receiver,activeDisplay);
         if(kind==ChangeKind.Direction)return ConfigCommand("config-trial",receiver,activeDisplay,previewAngle) with{Value=LocalRoutes>0};
         if(kind!=ChangeKind.Layout || activeDisplay==null || plan==null)return null;
         if(NeedApproval && receiver.Config?.LayoutApproval==true)
@@ -195,6 +219,7 @@ sealed partial class ControllerWindow
         var host=kind switch{ChangeKind.Device=>deviceNotice,ChangeKind.Layout=>layoutNotice,_=>turnNotice};
         string description=kind switch{
             ChangeKind.Device=>T("只同步名称和熄屏时间，分屏预览保持不变。","Sync name and standby only. The preview stays local."),
+            ChangeKind.ClearStale=>T($"清除 {PortName(activeDisplay!)} 上遗留的旧显示器分区布局？",$"Clear the stale split layout left on {PortName(activeDisplay!)}?"),
             ChangeKind.Reload=>T("放弃本页编辑并读取最新设置？已保存的草稿会保留。","Discard current edits and reload? Saved drafts are kept."),
             ChangeKind.Direction when review.LocalRoutes>0=>T($"暂停本机 {review.LocalRoutes} 路试转，结束后恢复。",$"Pause {review.LocalRoutes} local streams for the trial, then reconnect."),
             ChangeKind.Direction=>T("试用 15 秒，未确认自动恢复原方向。","Try for 15 seconds. Reverts unless confirmed."),
@@ -205,11 +230,12 @@ sealed partial class ControllerWindow
                 "config-clear"=>T("所有已配对电脑都将失去原分区。","Remove these regions for every paired PC."),
                 _=>T("修改本机默认方案，连接时生效。","Change this PC’s plan for the next connection.")})};
         var cancel=Action(T("取消","Cancel"),()=>{CancelReview();UpdateEditorActions();return Task.CompletedTask;});
-        var confirm=Action(kind switch{ChangeKind.Device=>T("确认保存","Save"),ChangeKind.Direction=>T("开始试转","Start trial"),ChangeKind.Reload=>T("读取最新","Reload"),
+        var confirm=Action(kind switch{ChangeKind.Device=>T("确认保存","Save"),ChangeKind.ClearStale=>T("确认清除","Clear"),ChangeKind.Direction=>T("开始试转","Start trial"),ChangeKind.Reload=>T("读取最新","Reload"),
             _ when review.Command?.Action=="config-request"=>T("发送请求","Send request"),_=>T("确认应用","Apply")},()=>SubmitChangeAsync(review));
         host.Content=InlineConfirmation(Hint(description),cancel,confirm);host.IsVisible=true;
         if(kind==ChangeKind.Layout)layoutBar.IsVisible=false;
-        Dispatcher.UIThread.Post(()=>{if(pendingChange==review)cancel.Focus();},DispatcherPriority.Loaded);
+        var initialFocus=kind==ChangeKind.Device?confirm:cancel;
+        Dispatcher.UIThread.Post(()=>{if(pendingChange==review)initialFocus.Focus();},DispatcherPriority.Loaded);
         return Task.CompletedTask;
     }
 
@@ -237,7 +263,16 @@ sealed partial class ControllerWindow
                 {
                     if(reply.Trial is not {} trial)throw new InvalidOperationException(T("未收到试转确认。","Missing orientation trial response."));
                     kept=await WaitForDirectionAsync(trial.Seconds);
-                    if(closing)return;
+                    if(closing)
+                    {
+                        try
+                        {
+                            using var revertDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(4));
+                            await session.SendAsync(ConfigCommand("config-revert",receiver,trial:trial.TrialId),revertDeadline.Token);
+                        }
+                        catch(Exception error) when(error is IOException or OperationCanceledException or InvalidOperationException or ObjectDisposedException) { }
+                        return;
+                    }
                     reply=await session.SendAsync(ConfigCommand(kept?"config-confirm":"config-revert",receiver,trial:trial.TrialId));
                 }
                 AcceptEditorReply(reply,review.Kind,kept);
@@ -290,6 +325,7 @@ sealed partial class ControllerWindow
         ApplyDashboardReply(reply);basis=next;LoadDeviceFields(true);LoadEditorScreen(fresh??screen);
         SetEditorResult(kind switch{
             ChangeKind.Device=>T("设备信息已同步，分屏编辑已保留。","Device settings synced. Display edits retained."),
+            ChangeKind.ClearStale=>T("已清除旧显示器遗留的分区布局。","Cleared the stale split layout."),
             ChangeKind.Direction when kept=>T("方向已保留。","Orientation saved."),
             ChangeKind.Direction=>T("已恢复原方向。","Original orientation restored."),
             _ when sharedLayout=>T("布局已同步。请在「显示器」中选择要使用的分区。","Layout synced. Choose regions in Displays."),
@@ -301,9 +337,10 @@ sealed partial class ControllerWindow
         var trialText=Label(13,AccentBrush,true);
         var decision=new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         trialDecision=decision;
+        var targetContext=activeDisplay is {} d?$"{PortName(d)} · {AngleLabel(d,previewAngle)} · ":"";
         var deadline=Environment.TickCount64+Math.Max(1,seconds)*1000L;
         var timer=new DispatcherTimer{Interval=TimeSpan.FromMilliseconds(200)};
-        void Tick(){var left=Math.Max(0,(deadline-Environment.TickCount64+999)/1000);trialText.Text=T($"{left} 秒后恢复原方向。",$"Reverting in {left}s.");if(left<=0)decision.TrySetResult(false);}
+        void Tick(){var left=Math.Max(0,(deadline-Environment.TickCount64+999)/1000);trialText.Text=targetContext+T($"{left} 秒后恢复原方向。",$"Reverting in {left}s.");if(left<=0)decision.TrySetResult(false);}
         var keep=Action(T("保留方向","Keep orientation"),()=>{decision.TrySetResult(Environment.TickCount64<deadline);return Task.CompletedTask;});
         var revert=Action(T("恢复原方向","Revert"),()=>{decision.TrySetResult(false);return Task.CompletedTask;});
         SetEditorResult(null);turnNotice.Content=InlineConfirmation(trialText,revert,keep);turnNotice.IsVisible=true;

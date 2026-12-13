@@ -492,6 +492,10 @@ func requestPeer(r *http.Request) string {
 // Call only inside the mutation's mutex scope. Legacy tokens can acquire via
 // the original start operations, but cannot take over a live lease.
 func (a *Agent) allowControlLocked(w http.ResponseWriter, r *http.Request, legacyMayAcquire, legacyWhileIdle bool) bool {
+	return a.allowControlInternalLocked(w, r, legacyMayAcquire, legacyWhileIdle, false)
+}
+
+func (a *Agent) allowControlInternalLocked(w http.ResponseWriter, r *http.Request, legacyMayAcquire, legacyWhileIdle, allowDuringResume bool) bool {
 	owner, legacy := a.authenticateLocked(r)
 	legacy = legacy && r.Header.Get(clientProtocolHeader) == ""
 	if owner == "" {
@@ -504,9 +508,11 @@ func (a *Agent) allowControlLocked(w http.ResponseWriter, r *http.Request, legac
 		fail(w, 503, "UPDATE_IN_PROGRESS")
 		return false
 	}
-	if resOwner := a.activeResumeOwnerLocked(now); resOwner != "" && resOwner != owner {
-		fail(w, 409, "RECEIVER_IN_USE")
-		return false
+	if !allowDuringResume {
+		if resOwner := a.activeResumeOwnerLocked(now); resOwner != "" && resOwner != owner {
+			fail(w, 409, "RECEIVER_IN_USE")
+			return false
+		}
 	}
 	// Check shared per-output lease first when this owner holds one in a.leases.
 	if l := a.leases[owner]; l != nil {
@@ -640,7 +646,7 @@ func (a *Agent) handleLeaseLocked(w http.ResponseWriter, r *http.Request, route,
 		return
 	}
 	// Legacy / exclusive lease acquire: cannot preempt another owner's shared lease.
-	if len(a.saved.Config.Layouts) > 0 || a.trial != nil {
+	if len(a.publishedDisplaysLocked()) > 0 || a.trial != nil {
 		fail(w, 409, "RECEIVER_IN_USE")
 		return
 	}

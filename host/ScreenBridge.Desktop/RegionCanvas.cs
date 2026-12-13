@@ -22,6 +22,7 @@ sealed class RegionCanvas : Control
     static readonly Cursor RowCursor = new(StandardCursorType.SizeNorthSouth);
     readonly Dictionary<int, (string Text, FormattedText Layout)> labels = [];
     Mode? mode;
+    int maxRegionWidth = 3840, maxRegionHeight = 2160;
     int[] columns = [], rows = [];
     SplitRegion[] regions = [];
     IReadOnlySet<int> highlighted = new HashSet<int>();
@@ -35,13 +36,17 @@ sealed class RegionCanvas : Control
 
     internal event Action<bool, int[]>? RatioDragged;
     internal event Action<int, bool>? RegionClicked;
+    internal event Action? SelectionCleared;
     internal event Action? FrameDrawn;
 
     internal RegionCanvas(string accessibleName) => AutomationProperties.SetName(this, accessibleName);
 
-    internal void Update(Mode panel, DisplaySplitPlan plan, SplitRegion[] regions, IReadOnlySet<int> highlighted,IReadOnlyDictionary<int,string>? names=null)
+    internal void Update(Mode panel, DisplaySplitPlan plan, SplitRegion[] regions, IReadOnlySet<int> highlighted,
+        IReadOnlyDictionary<int,string>? names=null, int maxWidth = 3840, int maxHeight = 2160)
     {
         this.names=names;
+        maxRegionWidth = maxWidth > 0 ? maxWidth : 3840;
+        maxRegionHeight = maxHeight > 0 ? maxHeight : 2160;
         if (mode != panel || columns.Length != plan.ColumnWeights.Length + 1 || rows.Length != plan.RowWeights.Length + 1)
         {
             StopDrag();
@@ -74,7 +79,10 @@ sealed class RegionCanvas : Control
         {
             var region=regions[index];
             var box = new Rect(view.X + region.X * scale, view.Y + region.Y * scale, region.Width * scale, region.Height * scale);
-            var fill = region.Selected ? region.ModeSupported||regions.Length==1 ? names!=null && index%2==1?SelectedAlt:SelectedBrush : WarningBrush : IdleBrush;
+            var fitsReceiver = Math.Max(region.Width, region.Height) <= Math.Max(maxRegionWidth, maxRegionHeight) &&
+                Math.Min(region.Width, region.Height) <= Math.Min(maxRegionWidth, maxRegionHeight);
+            var supported = region.ModeSupported && fitsReceiver;
+            var fill = region.Selected ? supported || regions.Length == 1 ? names!=null && index%2==1?SelectedAlt:SelectedBrush : WarningBrush : IdleBrush;
             context.DrawRectangle(fill, EdgePen, box);
             if (highlighted.Contains(region.Id) && box.Width > 5 && box.Height > 5)
                 context.DrawRectangle(null, ActivePen, box.Deflate(2));
@@ -84,7 +92,8 @@ sealed class RegionCanvas : Control
             if (!labels.TryGetValue(region.Id, out var label) || label.Text != value)
                 labels[region.Id] = label = (value, new FormattedText(value, CultureInfo.InvariantCulture,
                     FlowDirection.LeftToRight, Typeface.Default, 13, Ink) { TextAlignment = TextAlignment.Center });
-            context.DrawText(label.Layout, new Point(box.Center.X - label.Layout.Width / 2, box.Center.Y - label.Layout.Height / 2));
+            using (context.PushClip(box.Deflate(2)))
+                context.DrawText(label.Layout, new Point(box.Center.X - label.Layout.Width / 2, box.Center.Y - label.Layout.Height / 2));
         }
         if(names!=null && regions.Length<=9)
         {
@@ -146,7 +155,11 @@ sealed class RegionCanvas : Control
         if (!e.GetCurrentPoint(this).Properties.IsLeftButtonPressed) return;
         var view = Viewport();
         var position = e.GetPosition(this);
-        if (view.Width <= 0 || !view.Contains(position)) return;
+        if (view.Width <= 0 || !view.Contains(position))
+        {
+            if (highlighted.Count > 0) SelectionCleared?.Invoke();
+            return;
+        }
         var point = ToPanel(position, view);
         if (Hit(position, view) is { } divider)
         {
@@ -193,7 +206,7 @@ sealed class RegionCanvas : Control
     protected override void OnPointerReleased(PointerReleasedEventArgs e)
     {
         base.OnPointerReleased(e);
-        if (drag is null) return;
+        if (drag is null || e.Pointer != drag.Pointer) return;
         FlushRatio();
         StopDrag();
         UpdateHover(Hit(e.GetPosition(this), Viewport()));

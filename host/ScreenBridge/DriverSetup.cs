@@ -17,11 +17,11 @@ static class DriverSetup
     const string HardwareId = @"Root\MttVDD";
     static readonly Guid DisplayClass = new("4d36e968-e325-11ce-bfc1-08002be10318");
 
-    public static async Task RequestInstall(string capture, bool installDriver)
-        => await Request(installDriver?InstallSwitch:NetworkSwitch, capture);
+    public static async Task RequestInstall(string capture, bool installDriver, CancellationToken cancellation = default)
+        => await Request(installDriver?InstallSwitch:NetworkSwitch, cancellation, capture);
 
-    internal static async Task RequestVirtualDisplays(int count, IEnumerable<Mode>? modes=null, bool enable=false)
-        => await Request(enable?VirtualDisplaySetup.EnableSwitch:VirtualDisplaySetup.Switch,[count.ToString(System.Globalization.CultureInfo.InvariantCulture),
+    internal static async Task RequestVirtualDisplays(int count, IEnumerable<Mode>? modes=null, bool enable=false, CancellationToken cancellation = default)
+        => await Request(enable?VirtualDisplaySetup.EnableSwitch:VirtualDisplaySetup.Switch, cancellation, [count.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ..(modes??[]).Select(mode=>FormattableString.Invariant($"{mode.Width}x{mode.Height}@{mode.Rate:0}"))]);
 
     internal static string? DriverNotice(WindowsDisplay.DriverState state) => state switch
@@ -39,12 +39,13 @@ static class DriverSetup
         return false;
     }
 
-    internal static async Task RequestOutputNetwork(string[] captures)
-        => await Request(OutputNetworkSwitch, captures);
+    internal static async Task RequestOutputNetwork(string[] captures, CancellationToken cancellation = default)
+        => await Request(OutputNetworkSwitch, cancellation, captures);
 
-    static async Task Request(string command, params string[] values)
+    static async Task Request(string command, CancellationToken cancellation, params string[] values)
     {
         if(!SetupPayload.Bundled)throw new InvalidOperationException(Text("请使用 Windows 一体安装包。", "Use the all-in-one Windows setup package."));
+        cancellation.ThrowIfCancellationRequested();
         var changingDisplays=command is InstallSwitch or VirtualDisplaySetup.Switch or VirtualDisplaySetup.EnableSwitch;
         var prior=changingDisplays ? WindowsDisplay.FindPhysicalDisplays(false).FirstOrDefault(p=>p.Primary)?.MonitorId : null;
         var executable=Environment.ProcessPath??throw new InvalidOperationException();
@@ -53,8 +54,8 @@ static class DriverSetup
         foreach(var value in values)start.ArgumentList.Add(value);
         try
         {
-            using var child=Process.Start(start)??throw new InvalidOperationException();
-            await child.WaitForExitAsync();
+            using var child=await Task.Run(()=>Process.Start(start),cancellation)??throw new InvalidOperationException();
+            await child.WaitForExitAsync(cancellation);
             if(child.ExitCode==VirtualDisplaySetup.RestoreFailed)throw new InvalidOperationException(Text("无法恢复虚拟适配器的停用状态。请检查 Windows 设备管理器。", "Could not return the virtual adapter to its disabled state. Check Windows Device Manager."));
             if(child.ExitCode==VirtualDisplaySetup.ActivationFailed)throw new InvalidOperationException(Text("未能安全启用虚拟副屏，已保持适配器停用。请检查实体主屏与显卡驱动。", "Could not safely activate a virtual secondary display. The adapter remains disabled. Check the physical primary and graphics driver."));
             if(child.ExitCode==VirtualDisplaySetup.DeviceChanged)throw new InvalidOperationException(Text("虚拟显示适配器状态已变化。请刷新后重试。", "The virtual adapter state changed. Refresh and retry."));

@@ -175,8 +175,9 @@ sealed partial class ControllerWindow
             activeDisplay=cached?.Screen??current??requested;
             highlighted.Clear();undoPlan=cached?.Undo;columnsValid=rowsValid=true;fileDraft=null;
             staleEditor=work.Version!=null && work.Version!=EditVersion.Of(device) || cached!=null && cached.Version!=EditVersion.Of(device);
-            if(activeDisplay is not {} screen)
+            if(activeDisplay is not {} screen || screen.Current.Width<2 || screen.Current.Height<2)
             {
+                activeDisplay=null;
                 originalPlan=plan=null;previewAngle=0;sharedLayout=originalShared=false;
             }
             else
@@ -186,23 +187,30 @@ sealed partial class ControllerWindow
                 sharedLayout=cached?.Shared??originalShared;
                 previewAngle=cached?.Angle??screen.Rotation;
                 mode=PreviewMode(screen,previewAngle);
-                plan=cached?.Layout??originalPlan;
-                try{plan.Calculate(mode);}
-                catch(ArgumentException){plan=DisplaySplitPlan.Create(screen,1,1);staleEditor=true;}
-                orientation.ItemsSource=Enumerable.Range(0,4).Select(i=>AngleLabel(screen,i*90)).ToArray();
-                orientation.SelectedIndex=previewAngle/90;
-                fileDraft=ReadScreenDraft(screen);
-                if(cached!=null)highlighted.UnionWith(cached.Highlighted);
-                if(!OperatingSystem.IsWindows())
+                if(mode.Width<2 || mode.Height<2)
                 {
-                    updating=true;width.Value=mode.Width;height.Value=mode.Height;
-                    width.IsEnabled=height.IsEnabled=selected?.Paired!=true;updating=false;
+                    activeDisplay=null;originalPlan=plan=null;previewAngle=0;sharedLayout=originalShared=false;
                 }
-                RefreshLayout(writeInputs:true);
-                if(cached!=null)
+                else
                 {
-                    updating=true;columnRatio.Text=cached.Columns;rowRatio.Text=cached.Rows;updating=false;
-                    columnsValid=cached.ColumnsValid;rowsValid=cached.RowsValid;customGrid=cached.Custom;
+                    plan=cached?.Layout??originalPlan;
+                    try{plan.Calculate(mode);}
+                    catch(ArgumentException){plan=DisplaySplitPlan.Create(screen,1,1);staleEditor=true;}
+                    orientation.ItemsSource=Enumerable.Range(0,4).Select(i=>AngleLabel(screen,i*90)).ToArray();
+                    orientation.SelectedIndex=previewAngle/90;
+                    fileDraft=ReadScreenDraft(screen);
+                    if(cached!=null)highlighted.UnionWith(cached.Highlighted);
+                    if(!OperatingSystem.IsWindows())
+                    {
+                        updating=true;width.Value=mode.Width;height.Value=mode.Height;
+                        width.IsEnabled=height.IsEnabled=selected?.Paired!=true;updating=false;
+                    }
+                    RefreshLayout(writeInputs:true);
+                    if(cached!=null)
+                    {
+                        updating=true;columnRatio.Text=cached.Columns;rowRatio.Text=cached.Rows;updating=false;
+                        columnsValid=cached.ColumnsValid;rowsValid=cached.RowsValid;customGrid=cached.Custom;
+                    }
                 }
             }
             staleEditor|=selected?.Paired==true && !MatchesBasis(device);
@@ -278,10 +286,20 @@ sealed partial class ControllerWindow
         highlighted.Clear();SetEditorResult(null);RefreshLayout(writeInputs:true);
     }
     void SetAngleControl(){loadingEditor=true;orientation.SelectedIndex=previewAngle/90;loadingEditor=false;}
-    Task SetShare(bool shared)
+    void SyncScopeChoice()
     {
-        if(operation==null && shared!=sharedLayout){CancelReview();sharedLayout=shared;SetEditorResult(null);UpdateEditorActions();}
-        return Task.CompletedTask;
+        privateScope.IsChecked=!sharedLayout;
+        sharedScope.IsChecked=sharedLayout;
+    }
+
+    void SetShare(bool shared)
+    {
+        if (!scopeSelector.IsEffectivelyVisible || !privateScope.IsEffectivelyEnabled || operation!=null || shared==sharedLayout)
+        {
+            SyncScopeChoice();
+            return;
+        }
+        CancelReview(); sharedLayout=shared; SetEditorResult(null); UpdateEditorActions();
     }
     void RestorePreviousGrid()
     {
@@ -312,9 +330,39 @@ sealed partial class ControllerWindow
     readonly Dictionary<string,Draft?> recentDrafts=new();
     readonly Dictionary<string,CancellationTokenSource> pendingDrafts=new();
     readonly SemaphoreSlim draftWriter=new(1,1);
+    async Task FlushPendingDraftsAsync()
+    {
+        if(!UseDiskDrafts || pendingDrafts.Count==0)return;
+        var entries=pendingDrafts.Keys.ToArray();
+        foreach(var path in entries)
+        {
+            if(pendingDrafts.Remove(path,out var stop))
+            {
+                try { stop.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            var draft=recentDrafts.GetValueOrDefault(path);
+            await draftWriter.WaitAsync();
+            try
+            {
+                await Task.Run(()=>{
+                    if(draft==null){if(File.Exists(path))File.Delete(path);return;}
+                    var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
+                    try{Directory.CreateDirectory(draftRoot);File.WriteAllText(temp,JsonSerializer.Serialize(draft));File.Move(temp,path,true);}
+                    finally{if(File.Exists(temp))File.Delete(temp);}
+                });
+            }
+            catch(Exception error) when(error is IOException or UnauthorizedAccessException)
+            {
+                var msg = T($"本地草稿保存失败：{error.Message}", $"Could not save local draft: {error.Message}");
+                SetEditorResult(msg);
+                dashboardStatus.Text = msg;
+            }
+            finally{draftWriter.Release();}
+        }
+    }
     void QueueScreenDraft()
     {
-        if(!UseDiskDrafts||!ScreenDirty||!ValidAxes||TurnPending||loadingEditor||writingEditor||plan==null||activeDisplay==null)return;
+        if(!UseDiskDrafts||!ScreenDirty||!ValidAxes||TurnPending||loadingEditor||writingEditor||plan==null||activeDisplay==null||selected==null)return;
         if(fileDraft is {} prior && ReferenceEquals(prior.Plan,plan)&&prior.Shared==sharedLayout && prior.Rotation==previewAngle)return;
         fileDraft=new Draft(mode.Width,mode.Height,plan,previewAngle,sharedLayout);
         ScheduleDraft(ScreenDraftPath(activeDisplay),fileDraft);
@@ -322,7 +370,7 @@ sealed partial class ControllerWindow
     void DiscardScreenDraft()
     {
         fileDraft=null;
-        if(UseDiskDrafts && activeDisplay!=null)ScheduleDraft(ScreenDraftPath(activeDisplay),null);
+        if(UseDiskDrafts && activeDisplay!=null && selected!=null)ScheduleDraft(ScreenDraftPath(activeDisplay),null);
     }
     void ScheduleDraft(string path,Draft? draft)
     {
@@ -340,10 +388,10 @@ sealed partial class ControllerWindow
             try
             {
                 await Task.Run(()=>{
-                    if(draft==null){File.Delete(path);return;}
+                    if(draft==null){if(File.Exists(path))File.Delete(path);return;}
                     var temp=path+"."+Guid.NewGuid().ToString("N")+".tmp";
                     try{Directory.CreateDirectory(draftRoot);File.WriteAllText(temp,JsonSerializer.Serialize(draft));File.Move(temp,path,true);}
-                    finally{File.Delete(temp);}
+                    finally{if(File.Exists(temp))File.Delete(temp);}
                 },stop.Token);
             }
             finally{draftWriter.Release();}
@@ -351,7 +399,7 @@ sealed partial class ControllerWindow
         catch(OperationCanceledException)when(stop.IsCancellationRequested){}
         catch(Exception error)when(error is IOException or UnauthorizedAccessException)
         {
-            if(editingReceiver && activeDisplay!=null && ScreenDraftPath(activeDisplay)==path)
+            if(draft!=null && editingReceiver && selected!=null && activeDisplay!=null && ScreenDraftPath(activeDisplay)==path)
                 SetEditorResult(T("草稿未能写入磁盘，本次编辑仍保留。","Could not save the draft. Edits are kept in this session."),true);
         }
         finally{if(pendingDrafts.GetValueOrDefault(path)==stop)pendingDrafts.Remove(path);stop.Dispose();}

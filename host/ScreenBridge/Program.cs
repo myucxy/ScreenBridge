@@ -298,6 +298,7 @@ sealed partial class MainWindow : Form
             _actionStatus.ForeColor=ScreenBridgeTheme.Warning;
             _status.ForeColor=ScreenBridgeTheme.Muted;
         }
+        _timer.Tick+=(_,_)=>{if(!_busy && !_windowsPower.Locked)_reservations.RetryCleanupIfDue();};
         LoadState();ApplyLanguage();_timer.Start();
     }
 
@@ -350,6 +351,7 @@ sealed partial class MainWindow : Form
         _cleanedUp=true;
         _configurationLifetime.Cancel();
         _connectCancellation?.Cancel();
+        try { _touchRun?.Cancel(); } catch (ObjectDisposedException) { }
         _activateRegistration?.Unregister(null);_activateRegistration=null;
         _timer.Stop();_timer.Dispose();
         Task.WhenAll(_pairedReceivers.Values.Select(client=>ReleaseReceiverLease(client,TimeSpan.FromSeconds(1))))
@@ -643,11 +645,11 @@ sealed partial class MainWindow : Form
         _hostStatus.Text=_readiness?.Describe()??Text("正在检查 Windows…", "Checking Windows…");
     }
 
-    async Task PrepareWindows(string layout,bool installDriver=false)
+    async Task PrepareWindows(string layout,bool installDriver=false,CancellationToken cancellation=default)
     {
         SetStatus(()=>UiLanguage.Text("正在检查 Windows 串流环境…", "Checking the Windows streaming setup…"));
         var extend=layout=="extend"&&!installDriver;
-        if(SetupPayload.Bundled)await _setup.Prepare(extend,installDriver);
+        if(SetupPayload.Bundled)await _setup.Prepare(extend,installDriver,cancellation);
         if(VideoPort==0)
             _readiness=await HostComponents.StartAndCheckAsync(ReceiverAddress(),extend);
         else
@@ -672,34 +674,34 @@ sealed partial class MainWindow : Form
             UiLanguage.Text("发起连接时，窗口会自动启动串流组件。", "The streaming component starts automatically when you connect."));
     }
 
-    async Task PairVideo()
+    async Task PairVideo(CancellationToken cancellation=default)
     {
         var client=Client;
-        var info=await client.Info();
+        var info=await client.Info(cancellation);
         if(info.ExclusiveSession&&client.HasLease)
             throw new InvalidOperationException(Text("请先断开，再发起视频配对。","Disconnect before starting video pairing."));
-        await WithReceiverLease(client,info,CancellationToken.None,PairVideoCore,retain:false,shared:false);
+        await WithReceiverLease(client,info,cancellation,()=>PairVideoCore(cancellation),retain:false,shared:false);
     }
 
-    async Task PairVideoCore()
+    async Task PairVideoCore(CancellationToken cancellation=default)
     {
-        await PrepareWindows(SelectedLayout);
+        await PrepareWindows(SelectedLayout,cancellation:cancellation);
         var port=VideoPort;
         if(port==0&&_readiness?.Sunshine!=true)return;
         if(port!=0)
         {
             var info=await RequireManagedReceiver();
-            if((await Client.Status()).StreamProfile is not null)
+            if((await Client.Status(cancellation)).StreamProfile is not null)
                 throw new InvalidOperationException(UiLanguage.Text("请先暂停串流，再发起视频配对。", "Pause the stream before starting video pairing."));
             await _capture.EnsureStarted(SelectedLayout,ReceiverAddress());
-            await Client.Presence("online");
-            await _capture.Pairing.Ensure(Client,Client.Address,info.DeviceId);
-            await Client.Stop();
+            await Client.Presence("online",cancellation);
+            await _capture.Pairing.Ensure(Client,Client.Address,info.DeviceId,cancellation);
+            await Client.Stop(cancellation);
             SetStatus(()=>UiLanguage.Text("视频配对完成，可以发起连接。", "Video pairing is complete. You can connect now."));
             return;
         }
-        await Client.Presence("online");
-        var pairing=await Client.VideoPair(port);
+        await Client.Presence("online",cancellation);
+        var pairing=await Client.VideoPair(port,cancellation);
         await OpenPage("https://localhost:47990/");
         MessageBox.Show(this,UiLanguage.Text($"在 Windows 的 Sunshine 网页打开 PIN 页面并输入 {pairing.VideoPin}。",$"Open the PIN page in Sunshine on Windows and enter {pairing.VideoPin}."),UiLanguage.Text("视频配对","Video pairing"),MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
@@ -822,8 +824,7 @@ sealed partial class MainWindow : Form
             await CaptureService.TryRevokeDeviceAsync(knownDeviceId);
         }
 
-        // Reclaim virtual displays owned by this receiver (unconditionally trimming released slots,
-        // and detaching any remaining idle MttVDD virtual displays if no other receiver is extending).
+        // Reclaim this receiver's bindings, including those saved before a restart.
         if (knownDeviceId is { Length: 32 })
         {
             _reservations.TrackPreviousBindings(MultiDisplay.ReadSavedBindings(_settingsFolder, knownDeviceId));
@@ -833,7 +834,6 @@ sealed partial class MainWindow : Form
         if (!anyOtherActive)
         {
             ReleaseLegacyDisplay();
-            _reservations.TrackActiveDisplays();
         }
         _reservations.Trim();
 
@@ -1088,9 +1088,15 @@ sealed partial class MainWindow : Form
                     if(_windowsPower.ReceiverState(SafeReadPreferences(probe.Client).FollowWindows)!=HostDisplayState.On)continue;
                     status=await RepairReceiverPower(probe.Client,status);
                     if(_windowsPower.ReceiverState(SafeReadPreferences(probe.Client).FollowWindows)!=HostDisplayState.On)continue;
-                    await probe.Controller.Poll(probe.Client,status,()=>_windowsPower.ReceiverState(SafeReadPreferences(probe.Client).FollowWindows)==HostDisplayState.On);
+                    await probe.Controller.Poll(probe.Client,status,()=>_windowsPower.ReceiverState(SafeReadPreferences(probe.Client).FollowWindows)==HostDisplayState.On,handledChanges:_handledLayoutChanges);
                 }
                 catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { }
+                catch(InvalidOperationException)
+                {
+                    await ReleaseReceiverLease(probe.Client);
+                    UpdateOutputList();
+                    throw;
+                }
                 catch(Exception error) when(error is HttpRequestException or OperationCanceledException or BoxRequestException) { await HandleUnavailable(probe.Client,probe.Controller); }
             }
         }
@@ -1131,8 +1137,14 @@ sealed partial class MainWindow : Form
             if(_windowsPower.ReceiverState(SafeReadPreferences(Client).FollowWindows)!=HostDisplayState.On)return;
             var client=Client;
             try { await _multi.Poll(client,_box,()=>_windowsPower.ReceiverState(SafeReadPreferences(client).FollowWindows)==HostDisplayState.On,
-                Visible?ConfigureVirtualDisplays:null); }
+                Visible?ConfigureVirtualDisplays:null,_handledLayoutChanges); }
             catch(InvalidOperationException) when(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil) { return; }
+            catch(InvalidOperationException)
+            {
+                await ReleaseReceiverLease(client);
+                UpdateOutputList();
+                throw;
+            }
             UpdateOutputList();UpdateDpi();RefreshDisplayLayoutPageIfClean();
             return;
         }
@@ -1225,28 +1237,47 @@ sealed partial class MainWindow : Form
                 using var probeDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(5));
                 var status=await ReadInventory(client,probeDeadline.Token);
                 _unverifiedPlans.Remove(address);
-                var preferences=_preferences.Read(client);
-                if(!_resumePending.Contains(address)||!preferences.ResumeRequested){_resumePending.Remove(address);continue;}
+                if(_pendingRotations.TryGetValue(client,out var pendingRot))
+                {
+                    if(status.Config?.Rotating is not null)continue;
+                    if(VerifiedRotationConfirmed(pendingRot.Before,pendingRot.Display,pendingRot.TargetAngle,status) &&
+                       SplitParents(status).SingleOrDefault(d=>d.Connector==pendingRot.Display.Connector &&
+                           StringComparer.OrdinalIgnoreCase.Equals(d.EdidSha256??"",pendingRot.Display.EdidSha256??"")) is {} rotPanel)
+                    {
+                        var delta=rotPanel.Rotation-pendingRot.Display.Rotation;
+                        var diskPrefs=_preferences.Read(client);
+                        var rotatedDisk=RotateActiveLayout(diskPrefs,rotPanel,delta);
+                        if(rotatedDisk!=diskPrefs)_preferences.Save(client,rotatedDisk);
+                        if(pendingRot.Resume is {} prevRun)_pendingRotationResumes[address]=RotateActiveLayout(prevRun,rotPanel,delta);
+                    }
+                    _pendingRotations.Remove(client);
+                }
+                var hasRotationResume=_pendingRotationResumes.TryGetValue(address,out var rotationResume);
+                var preferences=hasRotationResume?rotationResume!:_preferences.Read(client);
+                if(!_resumePending.Contains(address)||(!hasRotationResume && !preferences.ResumeRequested)){_resumePending.Remove(address);_pendingRotationResumes.Remove(address);continue;}
                 if(_releasedRegions.TryGetValue(address,out var released) && preferences.Selected is {} selection)
                     preferences=preferences with {Selected=selection.Where(item=>item.RegionId is null||!released.Contains(item.RegionId)).ToArray()};
                 var eligible=preferences.Eligible(status);
-                if(eligible.Length==0){if(status.UsesPublishedLayout)_resumePending.Remove(address);continue;}
+                if(eligible.Length==0){if(status.UsesPublishedLayout){_resumePending.Remove(address);_pendingRotationResumes.Remove(address);}continue;}
                 if(status.UsesPublishedLayout)preferences=preferences with {Selected=eligible.Select(OutputSelection.From).ToArray(),UseSplit=false,ActiveSplitPlan=null};
                 var capability=_receiverInfo[address];
-                if(status.PlaybackSupported==false||!capability.OutputStreaming){_resumePending.Remove(address);continue;}
+                if(status.PlaybackSupported==false||!capability.OutputStreaming){_resumePending.Remove(address);_pendingRotationResumes.Remove(address);continue;}
                 using var connectDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(18));
                 await WithReceiverLease(client,capability,connectDeadline.Token,
-                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false,connectDeadline.Token));
+                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false,connectDeadline.Token),shared:UseSharedLease(capability,status));
                 _resumePending.Remove(address);
+                _pendingRotationResumes.Remove(address);
             }
             catch(BoxRequestException error) when(error.Code=="RECEIVER_IN_USE")
             {
                 _resumePending.Remove(address);
+                _pendingRotationResumes.Remove(address);
                 if(client==_client)SetStatus(()=>Error("RECEIVER_IN_USE"));
             }
             catch(Exception error) when(BoxClient.IsIdentityMismatch(error)||error is BoxRequestException { Code: "AUTH_EXPIRED" })
             {
                 _resumePending.Remove(address);
+                _pendingRotationResumes.Remove(address);
                 _unverifiedPlans.Remove(address);
                 UpdateDashboard();
             }
@@ -1411,7 +1442,7 @@ sealed partial class MainWindow : Form
             _desiredConnection=false;
             await client.Stop(cancellation);
         }
-        await PrepareWindows(layout);
+        await PrepareWindows(layout, cancellation: cancellation);
         cancellation.ThrowIfCancellationRequested();
         var port=VideoPort;
         if(port==0&&_readiness?.Sunshine!=true)return;
@@ -1475,7 +1506,8 @@ sealed partial class MainWindow : Form
         var controller=_outputControllers[client.Address.ToString()];
         var needed=_reservations.Required(initial.DeviceId,local);
         var preferredPaths=PreferredMonitorPathsFor(initial.DeviceId);
-        var existing=WindowsDisplay.FindVirtualDisplays().Select(display=>display.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var existing=WindowsDisplay.FindVirtualDisplays(false).Select(display=>display.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        using var allocation = _reservations.DeferCleanup();
         try
         {
             cancellation.ThrowIfCancellationRequested();
@@ -1535,7 +1567,7 @@ sealed partial class MainWindow : Form
                     if(missing.Length>0&&allowElevation)
                     {
                         SetStatus(()=>Text("正在为所选显示器添加分辨率。虚拟屏会短暂重连。", "Preparing resolutions for the selected displays. Virtual displays will reconnect briefly."));
-                        await DriverSetup.RequestVirtualDisplays(needed,missing);
+                        await DriverSetup.RequestVirtualDisplays(needed,missing,cancellation:cancellation);
                         cancellation.ThrowIfCancellationRequested();
                         var deadline=Stopwatch.StartNew();
                         do
@@ -1579,7 +1611,7 @@ sealed partial class MainWindow : Form
             var receiverInfo=_receiverInfo.GetValueOrDefault(client.Address.ToString());
             await controller.Connect(client,ready,preferences,exact,cancellation,receiverInfo?.Platform,receiverInfo?.QualityModes==true,deferTrim:skipTrim,hardwareMaxBitrateKbps:receiverInfo?.Hardware?.MaxBitrateKbps);
         }
-        finally { _reservations.TrackEnabled(existing); if(!skipTrim)_reservations.Trim(); }
+        finally { _reservations.TrackEnabled(existing); }
     }
 
     static void VerifySelectedRegions(BoxStatus initial,BoxStatus ready,ReceiverPreferences preferences)
@@ -1606,7 +1638,7 @@ sealed partial class MainWindow : Form
         if(DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),interactive:connectionModes is not null))
         {
             SetStatus(()=>Text("正在启用虚拟显示适配器并准备所选分辨率…", "Enabling the virtual display adapter and preparing the selected modes…"));
-            await DriverSetup.RequestVirtualDisplays(needed,connectionModes,enable:true);
+            await DriverSetup.RequestVirtualDisplays(needed,connectionModes,enable:true,cancellation:cancellation);
             cancellation.ThrowIfCancellationRequested();
             UpdateHostStatus();
         }
@@ -1620,7 +1652,7 @@ sealed partial class MainWindow : Form
         if(VirtualDisplaySetup.ConfiguredCapacity()>=needed)
             throw new InvalidOperationException(Text("Windows 未启用全部所选扩展屏。重新点击连接可重试。", "Windows did not activate all selected displays. Select Connect to retry."));
         cancellation.ThrowIfCancellationRequested();
-        await DriverSetup.RequestVirtualDisplays(needed);
+        await DriverSetup.RequestVirtualDisplays(needed,cancellation:cancellation);
         cancellation.ThrowIfCancellationRequested();
         var timer=Stopwatch.StartNew();
         WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths);
@@ -1918,7 +1950,8 @@ sealed partial class MainWindow : Form
     void ReleaseLegacyDisplay()
     {
         if(_legacyDisplay is not { } monitor)return;
-        var target=WindowsDisplay.FindVirtualDisplays().FirstOrDefault(display=>display.MonitorId==monitor);
+        if(_reservations.IsAssigned(monitor)){_legacyDisplay=null;return;}
+        var target=WindowsDisplay.FindVirtualDisplays(false).FirstOrDefault(display=>StringComparer.OrdinalIgnoreCase.Equals(display.MonitorId,monitor));
         if(target is null){_legacyDisplay=null;return;}
         WindowsDisplay.Recall(target);
         if(WindowsDisplay.DetachVirtualDisplay(target))_legacyDisplay=null;

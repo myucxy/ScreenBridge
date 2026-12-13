@@ -84,6 +84,13 @@ func supportsX11Regions(player string) bool {
 	return err == nil && strings.TrimSpace(string(result)) == "screenbridge-x11-region 1"
 }
 
+func supportsX11FirstFrame(player string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	result, err := exec.CommandContext(ctx, player, "--screenbridge-first-frame-version").Output()
+	return err == nil && strings.TrimSpace(string(result)) == "screenbridge-x11-first-frame 1"
+}
+
 // Use the active display topology as the upper bound for independent regions.
 // Decoder throughput on legacy and software-only X11 is still constrained by
 // the hardware profile, independently of the size of the attached monitor.
@@ -141,7 +148,7 @@ func (a *Agent) playbackSplitPreview(plan splitPlan, mode Mode) (splitPreview, e
 	selected := 0
 	for i := range result.Regions {
 		r := &result.Regions[i]
-		r.ModeSupported = r.ModeSupported && r.Width <= width && r.Height <= height
+		r.ModeSupported = r.ModeSupported && max(r.Width, r.Height) <= max(width, height) && min(r.Width, r.Height) <= min(width, height)
 		if a.androidPlayback != nil {
 			r.ModeSupported = r.ModeSupported && androidVideoSize(r.Width, r.Height)
 		}
@@ -197,7 +204,7 @@ func splitDesktopPlacement(displays []Display, region Display) (Display, Display
 }
 
 func (a *Agent) resolveOutput(displays []Display, owner, connector, edid string) (Display, bool) {
-	if a.layoutForLocked(connector) != nil || a.trial != nil && a.trial.Original.Connector == connector {
+	if a.activeLayoutForLocked(displays, connector) != nil || a.trial != nil && a.trial.Original.Connector == connector {
 		return Display{}, false
 	}
 	for _, layout := range a.saved.Config.Layouts {
@@ -413,7 +420,8 @@ func splitFrameCount(rate float64) int {
 
 func splitModeSupported(width, height int, rate float64) bool {
 	fps := splitFrameCount(rate)
-	return width >= 640 && width <= 3840 && height >= 480 && height <= 2160 &&
+	longSide, shortSide := max(width, height), min(width, height)
+	return width >= 640 && height >= 480 && longSide <= 3840 && shortSide <= 2160 &&
 		width%2 == 0 && height%2 == 0 && fps >= 24 && fps <= 75
 }
 

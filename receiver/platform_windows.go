@@ -54,7 +54,7 @@ func rotateWindowsScreen(display Display, angle int) error {
 		mode.Width, mode.Height = mode.Height, mode.Width
 	}
 	mode.Orientation = uint32((360 - angle) % 360 / 90)
-	mode.Fields = 0x80 | 0x80000 | 0x100000
+	mode.Fields = (mode.Fields & (0x40000 | 0x400000)) | 0x80 | 0x80000 | 0x100000
 	change := user32.NewProc("ChangeDisplaySettingsExW")
 	for _, flags := range []uintptr{2, 0} {
 		if result, _, _ := change.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(&mode)), 0, flags, 0); result != 0 {

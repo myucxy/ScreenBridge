@@ -7,10 +7,14 @@ sealed partial class MainWindow
 {
     readonly CancellationTokenSource _configurationLifetime=new();
     readonly HashSet<BoxClient> _configurationWatchers=[];
-    sealed record PendingRotation(string TrialId, BoxStatus Before, DisplayInfo Display, ReceiverPreferences? Resume);
+    sealed record PendingRotation(string TrialId, BoxStatus Before, DisplayInfo Display, int TargetAngle, ReceiverPreferences? Resume);
     readonly Dictionary<BoxClient,PendingRotation> _pendingRotations=[];
+    readonly Dictionary<string,ReceiverPreferences> _pendingRotationResumes=new(StringComparer.Ordinal);
     readonly Dictionary<string,HashSet<string>> _releasedRegions=new(StringComparer.Ordinal);
     readonly Dictionary<string,HashSet<OutputSelection>> _temporaryRegions=new(StringComparer.Ordinal);
+
+    static bool UseSharedLease(BoxInfo info, BoxStatus? status) =>
+        info.PerOutputSharing || status?.UsesPublishedLayout == true;
 
     // Immediate actions override only the running session. Never write them into a saved plan.
     internal static OutputSelection[] SessionSelection(OutputSelection[] selected,HashSet<string>? released,
@@ -50,19 +54,36 @@ sealed partial class MainWindow
     async Task WatchReceiverConfiguration(BoxClient client,string cursor,CancellationToken stop)
     {
         var address=client.Address.ToString();
+        var fastNullStreak=0;
         try
         {
             while(!stop.IsCancellationRequested && _pairedReceivers.GetValueOrDefault(address)==client)
             {
                 var previous=_inventories.GetValueOrDefault(address);
+                var started=Environment.TickCount64;
                 var snapshot=await client.WatchConfiguration(cursor,stop);
                 if(stop.IsCancellationRequested || IsDisposed || _pairedReceivers.GetValueOrDefault(address)!=client)return;
-                if(snapshot is null)continue;
+                if(snapshot is null)
+                {
+                    fastNullStreak=Environment.TickCount64-started<1_000?Math.Min(fastNullStreak+1,6):0;
+                    if(fastNullStreak>0)await Task.Delay(Math.Min(250*fastNullStreak,2_000),stop);
+                    continue;
+                }
+                fastNullStreak=0;
                 if(!snapshot.Paired || snapshot.Config is null || snapshot.DeviceId!=previous?.DeviceId)return;
                 var current=_inventories.GetValueOrDefault(address);
                 if(current!=previous && current?.Config is {} refreshed && (refreshed.Epoch!=snapshot.Config.Epoch || refreshed.Cursor==snapshot.Config.Cursor || OlderConfiguration(snapshot,current))){cursor=refreshed.Cursor;continue;}
                 cursor=snapshot.Config.Cursor;
-                if(OlderConfiguration(snapshot,current))return;
+                while(_busy && !stop.IsCancellationRequested)await Task.Delay(50,stop);
+                if(stop.IsCancellationRequested || IsDisposed || _pairedReceivers.GetValueOrDefault(address)!=client)return;
+                current=_inventories.GetValueOrDefault(address);
+                if(current?.Config is {} afterBusy && (afterBusy.Epoch!=snapshot.Config.Epoch || afterBusy.Cursor==snapshot.Config.Cursor || OlderConfiguration(snapshot,current)))
+                {
+                    if(afterBusy.Epoch!=snapshot.Config.Epoch)cursor=afterBusy.Cursor;
+                    continue;
+                }
+                if(_outputControllers.TryGetValue(address,out var ctrl))
+                    ctrl.PruneUnapprovedLayoutRegions(client,snapshot,_handledLayoutChanges);
                 _inventories[address]=snapshot;
                 if(_client==client)_box=snapshot;
                 _offlineReceivers.Remove(address);
@@ -104,6 +125,7 @@ sealed partial class MainWindow
             try
             {
                 next=await client.FinishDirection(pending.TrialId,command.Action=="config-confirm",cancellation);
+                _pendingRotations.Remove(client);
             }
             catch(BoxRequestException error) when(error.Code=="TRIAL_EXPIRED")
             {
@@ -117,9 +139,40 @@ sealed partial class MainWindow
                     if(next.Config?.Rotating is null)break;
                     await Task.Delay(200,cancellation);
                 }while(Environment.TickCount64<deadline);
-                if(!VerifiedRotationRollback(pending.Before,pending.Display,next))throw;
+                var confirmed=command.Action=="config-confirm" && VerifiedRotationConfirmed(pending.Before,pending.Display,pending.TargetAngle,next);
+                var rolledBack=VerifiedRotationRollback(pending.Before,pending.Display,next);
+                if(confirmed)
+                {
+                    expired=false;
+                    _pendingRotations.Remove(client);
+                }
+                else if(rolledBack)
+                {
+                    _pendingRotations.Remove(client);
+                }
+                else
+                {
+                    if(next.Config?.Rotating is null)
+                    {
+                        _pendingRotations.Remove(client);
+                        if(pending.Resume is not null)
+                        {
+                            _pendingRotationResumes[address]=pending.Resume;
+                            _resumePending.Add(address);
+                        }
+                    }
+                    throw;
+                }
             }
-            finally { _pendingRotations.Remove(client); }
+            catch(Exception error) when(error is HttpRequestException or IOException or OperationCanceledException)
+            {
+                if(pending.Resume is not null)
+                {
+                    _pendingRotationResumes[address]=pending.Resume;
+                    _resumePending.Add(address);
+                }
+                throw;
+            }
         }
         else if(command.Action is "config-save" or "config-publish" or "config-private" or "config-clear")
         {
@@ -139,23 +192,44 @@ sealed partial class MainWindow
             if(command.Action=="config-private" && next.Config.RegionCapacity==0)other.AddRange((next.Published??[]).Where(item=>item.Parent==command.Connector).Select(OutputSelection.From));
             else if(command.Action is "config-publish" or "config-private")other.AddRange((prefs.Selected??[]).Where(item=>item.RegionId!=null && item.Resolve(next.Published??[])?.Parent==command.Connector));
             if(command.Action=="config-clear")other.AddRange(SplitParents(next).Where(item=>item.Connector==command.Connector).Select(OutputSelection.From));
-            _preferences.Save(client,prefs with {Selected=other.ToArray(),UseSplit=false,ActiveSplitPlan=null});
+            var savedSelection=other.ToArray();
+            _preferences.Save(client,prefs with {Selected=savedSelection,UseSplit=false,ActiveSplitPlan=null});
             if(_drafts.TryGetValue(client.Fingerprint,out var draft))
-                _drafts[client.Fingerprint]=draft.Where(item=>item.Connector!=command.Connector&&!item.Connector.StartsWith(command.Connector+"~",StringComparison.Ordinal))
+            {
+                var updatedDraft=draft.Where(item=>item.Connector!=command.Connector&&!item.Connector.StartsWith(command.Connector+"~",StringComparison.Ordinal))
                     .Concat(other.Where(item=>item.Connector==command.Connector||item.Connector.StartsWith(command.Connector+"~",StringComparison.Ordinal))).ToArray();
+                if(updatedDraft.ToHashSet().SetEquals(savedSelection))_drafts.Remove(client.Fingerprint);
+                else _drafts[client.Fingerprint]=updatedDraft;
+            }
         }
-        if(pending!=null && !expired && command.Action=="config-confirm")
+        try
         {
-            var panel=SplitParents(next).SingleOrDefault(d=>d.Connector==pending.Display.Connector &&
-                StringComparer.OrdinalIgnoreCase.Equals(d.EdidSha256,pending.Display.EdidSha256))??throw new BoxRequestException("DISPLAY_CHANGED");
-            var delta=panel.Rotation-pending.Display.Rotation;
-            var saved=_preferences.Read(client);
-            var rotated=RotateActiveLayout(saved,panel,delta);
-            if(rotated!=saved)_preferences.Save(client,rotated);
-            if(pending.Resume is {} running)pending=pending with{Resume=RotateActiveLayout(running,panel,delta)};
+            if(pending!=null && !expired && command.Action=="config-confirm")
+            {
+                var panel=SplitParents(next).SingleOrDefault(d=>d.Connector==pending.Display.Connector &&
+                    StringComparer.OrdinalIgnoreCase.Equals(d.EdidSha256,pending.Display.EdidSha256))??throw new BoxRequestException("DISPLAY_CHANGED");
+                var delta=panel.Rotation-pending.Display.Rotation;
+                var saved=_preferences.Read(client);
+                var rotated=RotateActiveLayout(saved,panel,delta);
+                if(rotated!=saved)_preferences.Save(client,rotated);
+                if(pending.Resume is {} running)pending=pending with{Resume=RotateActiveLayout(running,panel,delta)};
+            }
+            if(pending?.Resume is {} resume)
+            {
+                try
+                {
+                    await ResumeReceiverStreams(client,resume,cancellation);
+                    _pendingRotationResumes.Remove(address);
+                }
+                catch
+                {
+                    _pendingRotationResumes[address]=resume;
+                    _resumePending.Add(address);
+                    throw;
+                }
+            }
         }
-        if(pending?.Resume is {} resume)await ResumeReceiverStreams(client,resume,cancellation);
-        UpdateOutputList();
+        finally { UpdateOutputList(); }
         if(expired && command.Action=="config-confirm")throw new BoxRequestException("TRIAL_EXPIRED");
         SetStatus(()=>Text("接收端已确认，其他已配对电脑将自动同步。","Receiver confirmed. Paired computers will sync automatically."));
         return ReadDesktopDashboard();
@@ -167,11 +241,24 @@ sealed partial class MainWindow
         return prefs with {ActiveSplitPlan=layout.Rotate(delta)};
     }
 
+    internal static bool VerifiedRotationConfirmed(BoxStatus before,DisplayInfo original,int targetAngle,BoxStatus current)
+    {
+        var delta=(targetAngle-original.Rotation+360)%360;
+        var expectW=delta%180==0?original.Current.Width:original.Current.Height;
+        var expectH=delta%180==0?original.Current.Height:original.Current.Width;
+        return current.Paired && current.DeviceId==before.DeviceId && before.Config is {} prior &&
+            current.Config is {Rotating:null} config && config.Epoch==prior.Epoch && config.Revision>prior.Revision &&
+            SplitParents(current).Any(d=>d.Connector==original.Connector &&
+                StringComparer.OrdinalIgnoreCase.Equals(d.EdidSha256??"",original.EdidSha256??"") &&
+                d.Rotation==targetAngle && d.Current.Width==expectW && d.Current.Height==expectH);
+    }
+
     internal static bool VerifiedRotationRollback(BoxStatus before,DisplayInfo original,BoxStatus current) =>
         current.Paired && current.DeviceId==before.DeviceId && before.Config is {} prior &&
         current.Config is {Rotating:null} config && config.Epoch==prior.Epoch && config.Revision==prior.Revision &&
         current.LastError!="ORIENTATION_RESTORE_FAILED" &&
-        SplitParents(current).Any(d=>d.Connector==original.Connector && d.EdidSha256==original.EdidSha256 &&
+        SplitParents(current).Any(d=>d.Connector==original.Connector &&
+            StringComparer.OrdinalIgnoreCase.Equals(d.EdidSha256??"",original.EdidSha256??"") &&
             d.Rotation==original.Rotation && d.Current.Width==original.Current.Width && d.Current.Height==original.Current.Height);
 
     async Task<DesktopReply> BeginDirectionTrial(BoxClient client,DesktopCommand command,CancellationToken cancellation)
@@ -180,7 +267,8 @@ sealed partial class MainWindow
         var status=await ReadInventory(client,cancellation);
         if(status.Config?.Epoch!=command.Epoch || status.Config?.Revision!=command.Revision || status.DisplayGeneration!=command.Generation)
             throw new BoxRequestException("CONFIG_CHANGED");
-        var display=SplitParents(status).SingleOrDefault(item=>item.Connector==command.Connector && item.EdidSha256==command.Edid)??throw new BoxRequestException("DISPLAY_CHANGED");
+        var display=SplitParents(status).SingleOrDefault(item=>item.Connector==command.Connector &&
+            StringComparer.OrdinalIgnoreCase.Equals(item.EdidSha256??"",command.Edid??""))??throw new BoxRequestException("DISPLAY_CHANGED");
         bool Target(string connector)=>connector==display.Connector || connector.StartsWith(display.Connector+"~",StringComparison.Ordinal);
         if(status.HostDisplay=="off" || status.Outputs?.Any(item=>(item.Occupied||item.State=="in_use")&&Target(item.Connector))==true)
             throw new BoxRequestException("LAYOUT_IN_USE");
@@ -196,7 +284,8 @@ sealed partial class MainWindow
                 var delta=angle-display.Rotation;
                 var rotatedMode=delta%180==0?display.Current:new Mode(display.Current.Height,display.Current.Width,display.Current.Rate);
                 if(split.Rotate(delta).Calculate(rotatedMode).Any(item=>item.Selected &&
-                    (!item.ModeSupported || item.Width>status.SplitWidthLimit || item.Height>status.SplitHeightLimit)))
+                    (!item.ModeSupported || Math.Max(item.Width,item.Height)>Math.Max(status.SplitWidthLimit,status.SplitHeightLimit) ||
+                     Math.Min(item.Width,item.Height)>Math.Min(status.SplitWidthLimit,status.SplitHeightLimit))))
                     throw new BoxRequestException("MODE_UNSUPPORTED");
             }
             await client.Stop(cancellation);
@@ -207,12 +296,16 @@ sealed partial class MainWindow
         {
             var latest=await ReadInventory(client,cancellation);
             var trial=await client.TryDirection(command with {Generation=latest.DisplayGeneration},cancellation);
-            _pendingRotations[client]=new(trial.TrialId,status,display,reconnect?active:null);
+            _pendingRotations[client]=new(trial.TrialId,status,display,command.Number??display.Rotation,reconnect?active:null);
             return new DesktopReply(Trial:trial);
         }
         catch
         {
-            if(reconnect)_resumePending.Add(address);
+            if(reconnect)
+            {
+                if(active is not null)_pendingRotationResumes[address]=active;
+                _resumePending.Add(address);
+            }
             throw;
         }
     }
@@ -234,16 +327,30 @@ sealed partial class MainWindow
         var latest=await ReadInventory(client,cancellation);
         var change=latest.Config?.Changes?.SingleOrDefault(item=>item.Id==command.RowKey && item.Connector==command.Connector &&
             item.State=="applied" && item.Participant && item.Voted);
-        if(change==null||latest.DeviceId!=command.DeviceId||latest.Config!.Epoch!=command.Epoch||latest.Config.Revision!=change.Revision)
+        var panelLayout=latest.Config?.Layouts?.FirstOrDefault(l=>l.Plan.Connector==command.Connector);
+        var panelMatches=change is not null && (change.Plan is null ? panelLayout is null : panelLayout is not null && panelLayout.Revision==change.Revision);
+        if(change==null||latest.DeviceId!=command.DeviceId||latest.Config!.Epoch!=command.Epoch||!panelMatches)
             throw new BoxRequestException("CONFIG_CHANGED");
-        if(!client.HasLease || controller.LivePreferences is not {} live || !_handledLayoutChanges.Add(change.Id))return ReadDesktopDashboard();
+        if(_handledLayoutChanges.Contains(change.Id))return ReadDesktopDashboard();
+        var live=controller.LivePreferences;
+        if(live is null)
+        {
+            if((change.Resume?.Length??0)==0)
+            {
+                _handledLayoutChanges.Add(change.Id);
+                return ReadDesktopDashboard();
+            }
+            live=SafeReadPreferences(client);
+        }
         bool Affected(string connector)=>connector==change.Connector||connector.StartsWith(change.Connector+"~",StringComparison.Ordinal);
-        var targets=latest.SelectableDisplays.Where(item=>Affected(item.Connector)&&(change.Resume??[]).Contains(item.Connector)).ToArray();
+        var released=_releasedRegions.GetValueOrDefault(address);
+        var allTargets=latest.SelectableDisplays.Where(item=>Affected(item.Connector)&&(change.Resume??[]).Contains(item.Connector)).ToArray();
+        var targets=allTargets.Where(item=>string.IsNullOrEmpty(item.RegionId)||released?.Contains(item.RegionId)!=true).ToArray();
         var prefs=_preferences.Read(client);
         // A temporarily released but still valid region remains in the default
         // plan. It must not be reconnected as a side effect of a ratio edit.
         var savedTargets=latest.SelectableDisplays.Where(d=>Affected(d.Connector) &&
-            (targets.Contains(d) || d.RegionId!=null && (prefs.Selected??[]).Any(s=>s.RegionId==d.RegionId))).ToArray();
+            (allTargets.Contains(d) || d.RegionId!=null && (prefs.Selected??[]).Any(s=>s.RegionId==d.RegionId))).ToArray();
         var saved=MapLayoutSelection(prefs.Selected??[],change,savedTargets);
         var remaining=(live.Selected??[]).Where(s=>!Affected(s.Connector)).ToArray();
         var active=live with {Selected=remaining,UseSplit=false,ActiveSplitPlan=null};
@@ -252,32 +359,39 @@ sealed partial class MainWindow
         try
         {
             _preferences.Save(client,prefs with {Selected=saved,UseSplit=false,ActiveSplitPlan=null});
-            if(_drafts.TryGetValue(client.Fingerprint,out var draft))_drafts[client.Fingerprint]=MapLayoutSelection(draft,change,savedTargets);
+            if(_drafts.TryGetValue(client.Fingerprint,out var draft))
+            {
+                var updatedDraft=MapLayoutSelection(draft,change,savedTargets);
+                if(updatedDraft.ToHashSet().SetEquals(saved))_drafts.Remove(client.Fingerprint);
+                else _drafts[client.Fingerprint]=updatedDraft;
+            }
             _temporaryRegions.GetValueOrDefault(address)?.RemoveWhere(s=>Affected(s.Connector));
             foreach(var item in targets.Select(OutputSelection.From).Where(s=>s.RegionId!=null&&!saved.Contains(s)))
             {
                 if(!_temporaryRegions.TryGetValue(address,out var temporary))_temporaryRegions[address]=temporary=[];
                 temporary.Add(item);
             }
-            if(targets.Length!=(change.Resume?.Length??0))throw new BoxRequestException("DISPLAY_CHANGED");
+            if(allTargets.Length!=(change.Resume?.Length??0))throw new BoxRequestException("DISPLAY_CHANGED");
             if(targets.Length>0)
             {
                 var desired=active with {Selected=remaining.Concat(targets.Select(OutputSelection.From)).ToArray()};
-                if(_receiverInfo.TryGetValue(address,out var info) && info.ExclusiveSession)
+                if(_receiverInfo.TryGetValue(address,out var info) && info.ExclusiveSession && client.HasLease)
                     await client.SwitchLayoutLease(SelectedLayout=="extend" && VideoPort!=0 && info.OutputStreaming &&
-                        (info.PerOutputSharing || latest.UsesPublishedLayout),cancellation);
+                        UseSharedLease(info,latest),cancellation);
                 await ResumeReceiverStreams(client,desired,cancellation);
             }
+            _handledLayoutChanges.Add(change.Id);
         }
         finally
         {
-            if(controller.ActiveOutputs().Count==0 && remaining.Length==0)
+            if(controller.ActiveOutputs().Count==0 && remaining.Length==0 && _handledLayoutChanges.Contains(change.Id))
             {
                 await controller.StopAsync();await ReleaseReceiverLease(client);
             }
             else _reservations.Trim();
+            UpdateOutputList();
         }
-        UpdateOutputList();return ReadDesktopDashboard();
+        return ReadDesktopDashboard();
     }
 
     async Task ResumeReceiverStreams(BoxClient client,ReceiverPreferences preferences,CancellationToken cancellation)
@@ -286,7 +400,7 @@ sealed partial class MainWindow
         var latest=await ReadInventory(client,cancellation);
         var info=_receiverInfo[address];
         if(preferences.Eligible(latest).Length==0)throw new BoxRequestException("DISPLAY_CHANGED");
-        await WithReceiverLease(client,info,cancellation,()=>ConnectOutputs(client,latest,preferences,true,true,cancellation));
+        await WithReceiverLease(client,info,cancellation,()=>ConnectOutputs(client,latest,preferences,info.ExactOutputModes,true,cancellation),shared:UseSharedLease(info,latest));
         await ReadInventory(client,cancellation);
     }
 

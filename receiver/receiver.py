@@ -513,7 +513,7 @@ def show_standby(fullscreen):
 
     def sync_floating_power_osd(pm, primary):
         nonlocal power_osd_window
-        if not pm or not hidden:
+        if not pm or not (hidden or getattr(root, "split_background", False)):
             if power_osd_window is not None:
                 try:
                     power_osd_window[0].destroy()
@@ -561,7 +561,17 @@ def show_standby(fullscreen):
         window.placement = placement
         return True
 
-    def secondary_panels(outputs, primary, countdown, playing):
+    def stack_split_background(window, behind_players):
+        # An override-redirect window is outside Openbox's stacking policy. A black
+        # parent canvas must stay below its regional players, including on first map.
+        if getattr(window, "split_background", False) != behind_players:
+            window.split_background = behind_players
+            if behind_players:
+                window.lower()
+            else:
+                window.lift()
+
+    def secondary_panels(outputs, primary, countdown, playing, split_playing):
         secondaries = {output["connector"]: output for output in outputs if output is not primary}
         display_numbers = {name: number for number, name in enumerate(secondaries, start=2)}
         targets = {name: output for name, output in secondaries.items() if name not in playing}
@@ -583,6 +593,7 @@ def show_standby(fullscreen):
             resized = place_window(popup, output)
             draw_panel(panel, mode["width"], mode["height"], resized, countdown,
                        secondary=output, number=output.get("number") or display_numbers[name])
+            stack_split_background(popup, name in split_playing)
 
     def repaint(_event=None):
         nonlocal last_frame
@@ -611,14 +622,21 @@ def show_standby(fullscreen):
             draw_panel(canvas, width, height, rebuild_background, countdown, primary=primary,
                        summary=summary[first:first + outputs_per_page], page=(page + 1, pages))
             draw_power_osd_on(canvas, width, height, pm)
-        sync_floating_power_osd(pm, primary)
         playing = {output["connector"] for output in snapshot.get("outputs", [])
                    if output["state"] in ("rendering_unverified", "streaming")}
+        split_parents = set(snapshot.get("split_parents") or [])
+        if snapshot.get("split_parent"):
+            split_parents.add(snapshot["split_parent"])
+        split_playing = {name.rsplit("~", 1)[0] for name in playing if "~" in name} & split_parents
+        split_playing.difference_update(snapshot.get("sleeping_connectors") or [])
+        if fullscreen and not hidden:
+            stack_split_background(root, (primary or {}).get("connector") in split_playing)
+        sync_floating_power_osd(pm, primary)
         ext_cast = snapshot.get("external_cast") if isinstance(snapshot.get("external_cast"), dict) else None
         if ext_cast and ext_cast.get("state") == "active" and ext_cast.get("connector"):
             playing.add(ext_cast["connector"])
         if snapshot.get("layout") in ("outputs", "extend", "mirror") or ext_cast or not hidden:
-            secondary_panels(outputs, primary, countdown, playing)
+            secondary_panels(outputs, primary, countdown, playing, split_playing)
 
     def draw_panel(panel, width, height, rebuild_background, countdown, secondary=None, number=1, primary=None,
                    summary=(), page=(1, 1)):
@@ -846,6 +864,7 @@ def show_standby(fullscreen):
             root.placement = None
             root.deiconify()
             root.lift()
+            root.split_background = False
             hidden = False
             last_frame = None
         if snapshot.get("power_state") != "standby":
