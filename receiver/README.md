@@ -10,7 +10,7 @@
 
 ```bash
 sudo apt update
-sudo apt install ./screenbridge-receiver_0.5.4-1_amd64.deb
+sudo apt install ./screenbridge-receiver_0.5.5-1_amd64.deb
 ```
 
 - **现代 Intel / AMD Debian 主机**：`Recommends` 会自动安装 `intel-media-va-driver` / `mesa-va-drivers`，接收端自动启用 `iHD` 或 `radeonsi` 硬解与 H.264 / HEVC 自适应协商。
@@ -26,7 +26,7 @@ startx /usr/bin/screenbridge-receiver-session -- :0
 ## 触控回传自动适配（Linux）
 
 - 接收端启动时自动探测 `/dev/input/event*` 多点触控设备（`ABS_MT_*`）。
-- 检测到触控屏时，在 Windows 控制端开启该接收端触控权限后，支持通过 `evdev` + `xinput --map-to-output` 自动将多点触控（120 Hz MOVE 合并）回传至对应 Windows 扩展屏；无触屏设备零后台开销。
+- 单个整屏扩展且检测到唯一的直接触摸设备时，在 Windows 控制端选择相应接收端，打开「连接与维护 → 允许触控」。接收端按 XRandR 的方向转换 `evdev` 坐标并回传。触控面板与显示器的安装方向应一致。
 
 ## 会话电源与 AirPlay / DLNA 投屏
 

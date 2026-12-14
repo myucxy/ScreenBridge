@@ -142,6 +142,25 @@ func TestResolveReceiverDirsBackwardCompatibility(t *testing.T) {
 	}
 }
 
+func TestEvdevTouchMapsPhysicalPanelToRotatedDesktop(t *testing.T) {
+	for _, tc := range []struct {
+		angle int
+		want  []touchContact
+	}{
+		{0, []touchContact{{2, 0, 0}, {7, 65535, 65535}, {1, 1200, 2345}}},
+		{90, []touchContact{{2, 0, 65535}, {7, 65535, 0}, {1, 2345, 64335}}},
+		{180, []touchContact{{2, 65535, 65535}, {7, 0, 0}, {1, 64335, 63190}}},
+		{270, []touchContact{{2, 65535, 0}, {7, 0, 65535}, {1, 63190, 1200}}},
+	} {
+		contacts := []touchContact{{2, 0, 0}, {7, 65535, 65535}, {1, 1200, 2345}}
+		orientEvdevContacts(contacts, tc.angle)
+		if !slices.Equal(contacts, tc.want) {
+			t.Fatalf("rotation %d: got %v want %v", tc.angle, contacts, tc.want)
+		}
+		orientEvdevContacts(nil, tc.angle)
+	}
+}
+
 func TestEvdevMultiTouchAndCoalescing(t *testing.T) {
 	// INPUT_PROP_DIRECT (bit 1 = 0x2) required; touchpad (INPUT_PROP_POINTER = 0x1) rejected
 	if !hasDirectTouchProp("2", 64) {

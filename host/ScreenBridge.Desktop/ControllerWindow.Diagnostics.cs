@@ -190,6 +190,7 @@ sealed partial class ControllerWindow
                 image.Render(this);var path=arguments[capture+1];image.Save(Path.Combine(Path.GetDirectoryName(path)??"",Path.GetFileNameWithoutExtension(path)+suffix+".png"));
             }
             await Snapshot("-device");
+            await VerifyConnectionToolsAsync(receiver,model,Snapshot);
             if(narrow!=arguments.Contains("--narrow"))throw new InvalidOperationException("Unexpected responsive layout");
             await VerifyDisplayLayoutAsync(Snapshot);
             var freeRow=rows[1] with{Checkable=true,Available=true,Status="Ready",Action="region-connect"};
@@ -265,8 +266,11 @@ sealed partial class ControllerWindow
                 await ChooseSettingsTab(index);
                 if(settingsPage?.Content is not Avalonia.Controls.StackPanel {Children.Count:>0}||settingsTabs.Count(tab=>Equals(tab.Background,SelectedBrush))!=1 || !Equals(settingsTabs[index].Background,SelectedBrush))
                     throw new InvalidOperationException("Settings navigation lost selected section");
+                if(index==1 && settingsPage.GetLogicalDescendants().OfType<ComboBox>().Any())
+                    throw new InvalidOperationException("PC diagnostics must not ask for a receiver");
                 await Snapshot("-settings-"+index);
             }
+            await VerifyUpdateButtonsAsync(Snapshot);
             workspace.Content=dashboardPage;
             await VerifyReceiverWorkspaceAsync(Snapshot);
             ApplyDashboardReply(new DesktopReply([receiver],Dashboard:model));await FocusReceiverAsync(devices.Single());
@@ -301,10 +305,123 @@ sealed partial class ControllerWindow
             if(visibleRows.Count!=3||receiver.Config?.Layouts?[0].Plan.Slots.Length!=2)throw new InvalidOperationException("Local draft modified the published layout");
             ApplyDashboardReply(new DesktopReply([receiver with {Config=config with {Revision=2,Name="Remote edit"}}],Dashboard:model));
             if(string.IsNullOrEmpty(sharedNotice.Text)||applySplitPlan.IsEnabled)throw new InvalidOperationException("Stale editor did not block publishing");
-            File.WriteAllText(report,"PASS: dashboard, pairing, retry isolation, filters, display layout canvas and dropdown keyboard controls, receiver editor, region access radios and help, approval, rotation, same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
+            File.WriteAllText(report,"PASS: dashboard, pairing, retry isolation, filters, update button sizing and spacing, receiver tools, scoped touch, draft preservation, display layout canvas and dropdown keyboard controls, receiver editor, region access radios and help, approval, rotation, same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
         }
         catch(Exception error){File.WriteAllText(report,error.ToString());Environment.ExitCode=1;}
         finally {Close();}
+    }
+
+    async Task VerifyConnectionToolsAsync(DesktopReceiver original, DesktopDashboard model, Func<string,Task> snapshot)
+    {
+        if(Title?.Contains("  v")!=true)throw new InvalidOperationException("Missing controller version in title");
+        var tools=new ReceiverTools(Version:"0.5.4",PerOutput:true,TouchSupported:true);
+        var video=new Mode(1080,960,60);
+        var d=original with{Tools=tools,Outputs=[original.Outputs[0] with{StreamMode=video,WindowsMode=video,Decoder="H.264 · MediaCodec"},original.Outputs[1]]};
+        void Apply(DesktopReceiver item)=>ApplyDashboardReply(new DesktopReply([item],Dashboard:model));
+        Apply(d);
+        if(!touchShortcut.IsVisible || wakeShortcut.IsVisible)throw new InvalidOperationException("Incorrect shortcut availability");
+        await snapshot("-tools-shortcut");
+        await OpenReceiverToolsAsync(devices.Single());
+        if(!managingReceiver || !toolsWorkspace.IsVisible || settingsWorkspace.IsVisible || displayPage.IsVisible || renderedRoutes.Length!=2)
+            throw new InvalidOperationException("Unexpected receiver tools navigation");
+        await snapshot("-tools");
+        var foreign=d with { Address="192.0.2.20", Fingerprint="other-touch", DeviceId="second", Tools=tools with{TouchActive=true},
+            Config=d.Config! with{Name="Touch source"} };
+        ApplyDashboardReply(new DesktopReply([d with{Tools=tools with{TouchBlocked=true}},foreign],Dashboard:model));
+        if(renderedTools?.TouchOwner!="Touch source" || touchShortcut.IsVisible || CanTouch(EditorReceiver!))
+            throw new InvalidOperationException("Another receiver's touch session can be stopped here");
+        Apply(d);
+        var first=toolsBody.Children[0];Apply(d);
+        if(first!=toolsBody.Children[0])throw new InvalidOperationException("Unchanged snapshot rebuilt maintenance buttons");
+        await RequestTouchAsync();
+        if(!toolsReview.IsVisible || TouchTargets(d).Length!=1)throw new InvalidOperationException("Wrong touch confirmation scope");
+        Apply(d with{Outputs=[d.Outputs[0] with{StreamMode=video with{Rate=45}},d.Outputs[1]]});
+        if(!toolsReview.IsVisible)throw new InvalidOperationException("A rate change cancelled a valid touch confirmation");
+        await snapshot("-tools-touch");
+        Apply(d with{Tools=tools with{TouchBlocked=true}});
+        if(toolsReview.IsVisible || CanTouch(EditorReceiver!) || touchShortcut.IsVisible)throw new InvalidOperationException("Touch ownership leaked to another receiver");
+        var sleeping=d with{Platform="linux",Tools=new ReceiverTools(Version:"0.5.3",UpdateAvailable:true,WakeSupported:true,Standby:true,CompatibilityModes:true),Requested=false,Outputs=[]};
+        Apply(sleeping);
+        await OpenReceiverToolsAsync(devices.Single());
+        if(!wakeShortcut.IsVisible || touchShortcut.IsVisible || CanWake(sleeping with{Sleeping=true}))throw new InvalidOperationException("Incorrect standby behavior");
+        await snapshot("-tools-standby");
+        Apply(sleeping with{Online=false,Issue=T("接收端离线","Receiver offline")});
+        await ReviewTool("remove");
+        if(!toolsReview.IsVisible || wakeShortcut.IsVisible || VideoRepairAllowed(EditorReceiver!))throw new InvalidOperationException("Offline controls are unsafe");
+        await snapshot("-tools-offline");
+        Apply(d);
+        if(toolsReview.IsVisible)throw new InvalidOperationException("Going online must invalidate local-only removal");
+        await ReviewTool("remove");
+        Apply(d with{Fingerprint="different-device"});
+        if(managingReceiver || toolsReview.IsVisible || receiverFilter!=null)throw new InvalidOperationException("A replacement receiver inherited a confirmation");
+        Apply(d);await FocusReceiverAsync(devices.Single());
+        var legacy=d with{Config=null,IdleSeconds=120,Tools=new ReceiverTools(LegacyPower:true)};
+        Apply(legacy);await OpenReceiverSettingsAsync(devices.Single());standby.SelectedIndex=2;
+        if(!baseFields.IsVisible || deviceNameField.IsVisible || !saveDevice.IsEnabled || MakeRequest(ChangeKind.Device,legacy) is not {Action:"settings-idle",Number:300})
+            throw new InvalidOperationException("Legacy receiver lost its standby controls");
+        standby.SelectedIndex=1;await ReturnFromSettingsAsync();Apply(d);
+        await OpenReceiverSettingsAsync(devices.Single(),original.Displays[0]);
+        receiverName.Text="draft-name";
+        await OpenReceiverToolsAsync(devices.Single());
+        await OpenReceiverSettingsAsync(devices.Single());
+        if(!editingReceiver || managingReceiver || receiverName.Text!="draft-name" || activeDisplay?.Connector!=original.Displays[0].Connector)
+            throw new InvalidOperationException("Switching tabs lost the device draft");
+        receiverName.Text=original.Config!.Name;
+        await ReturnFromSettingsAsync();
+        Apply(original);
+    }
+
+    async Task VerifyUpdateButtonsAsync(Func<string,Task> snapshot)
+    {
+        var initial = desktopSettings!;
+        var receiver = new DesktopDeviceUpdate("192.0.2.19", "test-192.0.2.19", "linux", "0.5.3", "0.5.4", null, true, true, false);
+        foreach (var pending in new[] { false, true })
+        {
+            desktopSettings = initial with
+            {
+                ClientVersion = T("当前版本 v0.5.3", "Current version v0.5.3"),
+                ClientStatus = pending ? T("已下载 v0.5.4", "Downloaded v0.5.4") : T("发现新版本 v0.5.4", "Version v0.5.4 is available"),
+                ClientUpdateAvailable = true, PendingVersion = pending ? "0.5.4" : null, ApplyOnExit = pending,
+                ReleaseNotes = "v0.5.4", Receivers = [receiver with { StagedVersion = pending ? "0.5.4" : null }]
+            };
+            RenderSettings();
+            await snapshot(pending ? "-update-pending" : "-update-available");
+            var rows = settingsPage!.GetVisualDescendants().OfType<WrapPanel>().Where(p => p.Children.FirstOrDefault() is Button).ToArray();
+            if (rows.Length != 2 || rows[0].Children.Count != (pending ? 4 : 3) || rows[1].Children.Count != 3)
+                throw new InvalidOperationException("Unexpected update actions");
+            var first = rows[0].Children[0].Bounds;
+            var second = rows[0].Children[1].Bounds;
+            var tolerance = 1 / RenderScaling + 0.01;
+            if (!pending && (Math.Abs(first.Width - second.Width) > tolerance || Math.Abs(first.Height - second.Height) > tolerance))
+                throw new InvalidOperationException($"Check and download sizes differ: {first}, {second}");
+            foreach (var row in rows)
+            {
+                Rect? previous = null;
+                foreach (var button in row.Children.Cast<Button>())
+                {
+                    var bounds = button.Bounds;
+                    if (bounds.Height < 36 - tolerance || bounds.Right > row.Bounds.Width + tolerance)
+                        throw new InvalidOperationException($"Clipped update action: {bounds} in {row.Bounds}");
+                    if (previous is { } last)
+                    {
+                        var gap = bounds.Y == last.Y ? bounds.X - last.Right : bounds.Y - last.Bottom;
+                        if (Math.Abs(gap - 8) > tolerance)
+                            throw new InvalidOperationException($"Unexpected update button gap: {last}, {bounds}");
+                    }
+                    previous = bounds;
+                }
+            }
+        }
+        updateTarget=receiver.Fingerprint;
+        desktopSettings=initial with{Receivers=[receiver with{Address="192.0.2.10",Fingerprint="other"},receiver]};
+        RenderSettings();
+        await snapshot("-update-target");
+        var highlightedCard=settingsPage!.GetVisualDescendants().OfType<Border>().Single(b=>Equals(b.BorderBrush,AccentBrush) && b.Child is StackPanel);
+        if(!highlightedCard.GetLogicalDescendants().OfType<TextBlock>().Any(b=>b.Text?.Contains(receiver.Address)==true))
+            throw new InvalidOperationException("Update link selected the wrong receiver");
+        updateTarget=null;
+        desktopSettings = initial;
+        RenderSettings();
     }
 
     async Task VerifyDisplayLayoutAsync(Func<string,Task> snapshot)

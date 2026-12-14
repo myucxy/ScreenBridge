@@ -6,10 +6,10 @@
 
 ### 本版变更
 
-- 修复 Debian 接收端换屏后旧分区占用新屏、从分屏恢复整屏时误报解码像素超限的问题。播放、分区申请和重连预留按画面去重。
-- Wyse 3040 检测到 i965 支持 H.264 硬件解码后，可按显示器当前模式尝试 2560 × 1440、60 FPS，或两个 1280 × 1440 分区。保留最多两路、合计 32 Mbps 的限制。
-- 旧款 Intel 硬解设备持续过载，或解码后迟迟未显示首帧时，接收端会降低该路串流帧率并重连，保留原生分辨率。相同条件下可在 30 分钟内复用稳定档位。
-- 软件解码时，2K 整屏可自动尝试 30 FPS。Windows 控制端会提示软件解码限制及 VA-API 检查建议。Android 和 Windows 接收端预览版保留原有配对和选屏方式。
+- 修复 Windows 重新编号后两个触控分区可能指向同一块扩展屏的问题。开启触控时核对显示器标识和视频采集通道，映射发生变化时停止旧授权。
+- Android 右侧退出手势区恢复普通点按。Debian 按屏幕旋转方向转换触点，Windows 控制端和接收端改进坐标取整。
+- 选中接收端后，打开「连接与维护」查看各路画面、授权触控、唤醒屏幕和管理配对。「查看更新」定位到对应设备。「设置与偏好 → 本机诊断」集中管理这台电脑的显示和串流环境。
+- 控制端版本号移至标题栏。软件更新按钮统一尺寸与间距，窄窗口可自动换行。
 
 ### 下载与升级
 
@@ -24,16 +24,16 @@
 
 ### 验证范围和已知限制
 
-本地测试覆盖 2K 整屏与分区连接检查、换屏、重连、并发访问和模拟过载降帧。降帧重连时该路画面可能短暂中断。Wyse 3040 尚未完成 2K 60 FPS 持续播放实测。4K 需显示输出和解码器同时支持，超出 Wyse 3040 的官方显示规格。
+已通过中英文宽窄窗口、Windows 后台轮询、跨端配置联调和触控模拟测试，覆盖显示器编号互换、负坐标、分区归属、边缘点击和退出手势。未在实体触摸屏上做端到端点击验收。本机同时只授权一台接收端。Android 支持同一屏上本机使用的分区，Windows 和 Debian 仅支持符合条件的单个整屏。Android 退出手势区的按下事件可能短暂延后。
 
 ## English
 
 ### Changes
 
-- Fixes stale regions marking replacement displays as busy and false pixel limit errors when restoring a full display on Debian. Each stream, region claim or reconnect reservation counts only once per output.
-- When i965 reports H.264 hardware decoding, the Wyse 3040 can try the current display mode at 2560 × 1440 and 60 fps or two 1280 × 1440 regions. The two-stream and combined 32 Mbps limits remain in place.
-- On older Intel hardware decoders, sustained overload or a missing first frame after decoding triggers a lower frame rate and a reconnect for the affected stream. Resolution stays unchanged. The receiver can reuse a stable rate for 30 minutes under matching conditions.
-- Software decoding can try 30 fps for a full 1440p display. The Windows controller explains the software limit and suggests checking VA-API. Android and the Windows receiver preview retain existing pairing and display selection behavior.
+- Fixes two touch regions targeting the same virtual screen after Windows renumbers displays. The controller verifies monitor and video capture identities before enabling touch and stops the previous grant when the mapping changes.
+- Restores taps in the Android exit gesture area. Debian now maps touch to the rotated display. Windows controllers and receivers round touch coordinates more accurately.
+- Select a receiver and open Connection tools to see stream details, allow touch, wake the display or manage pairing. View updates locates that device. Settings → PC diagnostics groups local display and streaming tools.
+- The title bar now shows the controller version. Update buttons use consistent sizing and spacing and wrap in narrow windows.
 
 ### Downloads and upgrades
 
@@ -48,7 +48,7 @@ Upgrade the controller and receivers together. Disconnect streams and exit the o
 
 ### Verification and limitations
 
-Local tests covered full and split 1440p admission, monitor replacement, reconnection, concurrency and simulated overload. The affected stream may briefly pause during a rate change. Sustained 1440p60 playback on a physical Wyse 3040 remains unverified. 4K requires compatible display output and decoding hardware and exceeds the official Wyse 3040 display specifications.
+Local checks passed for wide and narrow Chinese and English layouts, Windows background polling, configuration interop and simulated touch. Tests covered swapped display names, negative coordinates, region ownership, edge taps and exit gestures. End-to-end taps on physical touchscreens remain unverified. Each PC can authorize one receiver at a time. Android supports regions used by this PC on one panel. Windows and Debian support a single eligible full display. Presses inside the Android exit gesture area may be briefly delayed.
 
 ## 校验与上游源码 · Verification and upstream source
 

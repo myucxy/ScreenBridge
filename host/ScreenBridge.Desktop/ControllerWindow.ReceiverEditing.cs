@@ -41,6 +41,7 @@ sealed partial class ControllerWindow
     {
         internal readonly Dictionary<ScreenKey,ScreenWork> Screens=[];
         internal DisplayInfo? Last;
+        internal Vector Offset;
         internal string? Name;
         internal int? Idle;
         internal EditVersion? Version;
@@ -54,8 +55,8 @@ sealed partial class ControllerWindow
     int previewAngle;
     Draft? fileDraft;
     DesktopReceiver? EditorReceiver=>selected is {} entry ? inventory.GetValueOrDefault(entry.Id) : null;
-    bool DeviceDirty=>basis?.Config is {} config && (receiverName.Text!=config.Name ||
-        basis.IdleSeconds is not null && standby.SelectedIndex>=0 && IdleIntervals[standby.SelectedIndex]!=basis.IdleSeconds);
+    bool DeviceDirty=>basis?.Config is {} config && receiverName.Text!=config.Name ||
+        basis?.IdleSeconds is not null && standby.SelectedIndex>=0 && IdleIntervals[standby.SelectedIndex]!=basis.IdleSeconds;
     bool TurnPending=>activeDisplay is {} d && previewAngle!=d.Rotation;
     bool ScreenDirty=>plan!=null && (TurnPending || !columnsValid || !rowsValid || originalPlan==null ||
         !plan.SameLayout(originalPlan) || plan.Slots.Length>1 && sharedLayout!=originalShared);
@@ -66,6 +67,7 @@ sealed partial class ControllerWindow
     Task OpenReceiverSettingsAsync(ReceiverEntry entry,DisplayInfo? target=null,Control? focus=null)
     {
         if(operation!=null || closing || !devices.Any(item=>item.Id==entry.Id))return Task.CompletedTask;
+        LeaveReceiverTools();
         if(!editingReceiver)
         {
             editorOrigin=CaptureListState();editorOriginFocus=focus??receiverNavigation.GetValueOrDefault(entry.Id)?.Button;
@@ -88,13 +90,15 @@ sealed partial class ControllerWindow
         if(screen==null && basis?.Displays.Length==1)screen=basis.Displays[0];
         LoadEditorScreen(screen);
         editorScroll.Offset=default;RenderReceiverNavigation();
+        var offset=work.Offset;
+        Dispatcher.UIThread.Post(()=>{if(editingReceiver && selected?.Id==entry.Id && target==null)editorScroll.Offset=offset;},DispatcherPriority.Loaded);
         return Task.CompletedTask;
     }
 
     void LeaveReceiverEditor()
     {
         if(!editingReceiver)return;
-        CacheEditor();CancelReview();editingReceiver=false;resizeReceiverNavigation?.Invoke();
+        work.Offset=editorScroll.Offset;CacheEditor();CancelReview();editingReceiver=false;resizeReceiverNavigation?.Invoke();
         settingsWorkspace.IsVisible=false;displayPage.IsVisible=true;
         selected=previousSelection==null?null:devices.FirstOrDefault(item=>item.Id==previousSelection.Id);
         activeDisplay=selected==null?null:inventory.GetValueOrDefault(selected.Id)?.Displays.FirstOrDefault();
@@ -136,7 +140,8 @@ sealed partial class ControllerWindow
         try
         {
             var config=basis?.Config;
-            baseFields.IsVisible=config!=null;
+            baseFields.IsVisible=config!=null || basis?.Tools?.LegacyPower==true && basis.IdleSeconds!=null;
+            deviceNameField.IsVisible=config!=null;
             standbyField.IsVisible=basis?.IdleSeconds!=null;
             receiverName.Watermark=selected==null?"":PlatformName(selected.Platform);
             receiverName.Text=(preserve?work.Name:null)??config?.Name??"";

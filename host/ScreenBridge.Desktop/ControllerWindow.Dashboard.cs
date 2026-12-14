@@ -70,13 +70,9 @@ sealed partial class ControllerWindow
             settings = Item(T("接收端设置", "Receiver settings"), () => OpenReceiverSettingsAsync(entry));
             menu.Items.Add(disconnect);
             menu.Items.Add(settings);
-            AddItem(T("重新配对", "Re-pair"), () => ShowAddReceiverAsync(entry.Address));
-            AddItem(T("移除接收端", "Remove receiver"), async () =>
-            {
-                if (operation is not null) return;
-                await RunOperation(() => FocusReceiverAsync(entry));
-                await ConfirmRemoveAsync();
-            });
+            AddItem(T("连接与维护", "Connection tools"), () => OpenReceiverToolsAsync(entry));
+            AddItem(T("重新配对", "Re-pair"), () => OpenReceiverToolsAsync(entry, "pair"));
+            AddItem(T("移除接收端", "Remove receiver"), () => OpenReceiverToolsAsync(entry, "remove"));
             button.ContextMenu = menu;
         }
         var name=Label(14,TextBrush,true);var status=Small("");
@@ -132,6 +128,9 @@ sealed partial class ControllerWindow
         openLayout.IsEnabled = openSettings.IsEnabled = enabled;
         if(!OperatingSystem.IsWindows())receiverOptions.IsEnabled=operation is null && selected is not null;
         if(editingReceiver)UpdateEditorActions();
+        displayTabs.IsEnabled=enabled || !OperatingSystem.IsWindows() && operation==null;
+        toolsWorkspace.IsEnabled=enabled;
+        refreshDevice.IsEnabled=wakeShortcut.IsEnabled=touchShortcut.IsEnabled=enabled;
         streamProfiles.IsEnabled = enabled && dashboard?.Active != true;
     }
 
@@ -202,6 +201,11 @@ sealed partial class ControllerWindow
             foreach (var record in records) StoreReceiver(record);
             foreach(var id in inventory.Keys.Where(id=>devices.All(device=>device.Id!=id)).ToArray())inventory.Remove(id);
             devices.Sort((first,second)=>string.CompareOrdinal(first.Address,second.Address));
+            if (managingReceiver && !devices.Any(d => d.Id == toolsDevice && d.Address == receiverFilter))
+            {
+                LeaveReceiverTools();
+                receiverFilter=null;selected=null;resizeReceiverNavigation?.Invoke();
+            }
             var focus = receiverFilter is null ? null : devices.FirstOrDefault(item => item.Address == receiverFilter);
             if (focus is not null && !editingReceiver)
             {
@@ -229,9 +233,11 @@ sealed partial class ControllerWindow
 
     void ShowLocalScope(ReceiverEntry? entry)
     {
+        LeaveReceiverTools();
         LeaveReceiverEditor();
         if(entry!=null && receiverFilter==null)allListState=CaptureListState();
         receiverFilter = entry?.Address;
+        resizeReceiverNavigation?.Invoke();
         displayFilter = DisplayFilter.All;
         detailKey = null;
         if(entry!=null){selected=entry;activeDisplay=inventory.GetValueOrDefault(entry.Id)?.Displays.FirstOrDefault();}
@@ -253,6 +259,7 @@ sealed partial class ControllerWindow
 
     void ShowDashboardPage()
     {
+        LeaveReceiverTools();
         LeaveReceiverEditor();
         if(narrow){planExpanded=false;UpdateCompactPanel();}
         listScroll.Offset=default;
@@ -262,18 +269,4 @@ sealed partial class ControllerWindow
 
     Task RefreshDashboardAsync() => selected is { Paired: true } entry && entry.Address == receiverFilter
         ? SendDashboardAsync("refresh", entry.Address, entry.Fingerprint) : SendDashboardAsync("refresh-all");
-
-
-    async Task ConfirmRemoveAsync()
-    {
-        if (selected is not { Paired: true } entry || entry.Address != receiverFilter) return;
-        if (!await ConfirmAsync(T("移除接收端", "Remove receiver"),
-            T($"移除 {entry.Address} 并清理对应的本机配置？", $"Remove {entry.Address} and clear its local settings?"))) return;
-        await RunOperation(async () =>
-        {
-            await SendDashboardAsync("remove", entry.Address, entry.Fingerprint);
-            selected = null;
-            await ShowAllDisplaysAsync();
-        });
-    }
 }

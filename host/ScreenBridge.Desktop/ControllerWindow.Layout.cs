@@ -31,6 +31,7 @@ sealed partial class ControllerWindow
         else if (await ConfirmAsync(T("重新读取 Windows 排列？", "Reload Windows layout?"),
             T("当前有未应用的排列修改。点击「确定」读取最新屏幕排列，点击「取消」保留当前草稿。", "You have unapplied arrangement changes. Confirm to reload from Windows, or Cancel to keep your draft.")))
             await SendLayoutAsync("layout-read");
+        LeaveReceiverTools();
         LeaveReceiverEditor();
         workspace.Content = topologyPage;
         RenderReceiverNavigation();

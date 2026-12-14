@@ -128,7 +128,7 @@ func (m *linuxTouchManager) HasDevice() bool {
 	return len(m.devices) == 1
 }
 
-func (m *linuxTouchManager) StartForGrant(agent *Agent, epoch, connector string) {
+func (m *linuxTouchManager) StartForGrant(agent *Agent, epoch string, rotation int) {
 	if m == nil {
 		return
 	}
@@ -157,7 +157,7 @@ func (m *linuxTouchManager) StartForGrant(agent *Agent, epoch, connector string)
 		if prevDone != nil {
 			<-prevDone
 		}
-		m.readLoop(ctx, done, agent, dev, epoch)
+		m.readLoop(ctx, done, agent, dev, epoch, rotation)
 	}()
 }
 
@@ -191,7 +191,7 @@ func (m *linuxTouchManager) clearIfOwner(epoch string, done chan struct{}) {
 	m.mu.Unlock()
 }
 
-func (m *linuxTouchManager) readLoop(ctx context.Context, done chan struct{}, agent *Agent, dev linuxTouchDevice, epoch string) {
+func (m *linuxTouchManager) readLoop(ctx context.Context, done chan struct{}, agent *Agent, dev linuxTouchDevice, epoch string, rotation int) {
 	defer close(done)
 	defer m.clearIfOwner(epoch, done)
 
@@ -254,6 +254,7 @@ func (m *linuxTouchManager) readLoop(ctx context.Context, done chan struct{}, ag
 				continue
 			}
 			if snap, emit := state.Feed(ev, now); emit {
+				orientEvdevContacts(snap.Contacts, rotation)
 				agent.acceptTouchFrame(touchFrame{Epoch: epoch, touchSnapshot: snap}, now)
 			}
 		}

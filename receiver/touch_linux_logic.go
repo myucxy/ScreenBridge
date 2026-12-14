@@ -118,6 +118,23 @@ func normalizeAxis(val int32, r absAxisRange) int {
 	return res
 }
 
+// Raw evdev coordinates bypass XInput's transform. Invert scanout rotation
+// using the XRandR convention in platform_other.go (90 = right, 270 = left).
+// Android and Windows already supply coordinates in the oriented viewport.
+func orientEvdevContacts(contacts []touchContact, rotation int) {
+	for i := range contacts {
+		p := &contacts[i]
+		switch rotation {
+		case 90:
+			p.X, p.Y = p.Y, 65535-p.X
+		case 180:
+			p.X, p.Y = 65535-p.X, 65535-p.Y
+		case 270:
+			p.X, p.Y = 65535-p.Y, p.X
+		}
+	}
+}
+
 type mtSlotState struct {
 	trackingID int32
 	contactID  int // stable distinct wire contact ID in [0..31] allocated per trackingID lifetime

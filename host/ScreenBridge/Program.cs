@@ -758,10 +758,12 @@ sealed partial class MainWindow : Form
         await Act(() => RemoveReceiver(address, skipConfirmation: true), userAction: true);
     }
 
-    async Task RemoveReceiver(string address, bool skipConfirmation = false)
+    async Task RemoveReceiver(string address, bool skipConfirmation = false, bool localOnly = false)
     {
         if (_connectCancellation is not null || !_pairedReceivers.TryGetValue(address, out var client)) return;
         if (!skipConfirmation && !ConfirmRemoveReceiver(address)) return;
+        if (_touchOwner == client) StopDesktopTouch();
+        if (_touchErrorOwner == client) { _touchErrorOwner=null; _touchError=null; }
 
         var isSelected = _client == client;
         var controller = _outputControllers.GetValueOrDefault(address);
@@ -785,7 +787,12 @@ sealed partial class MainWindow : Form
         _resumePending.Remove(address);
         _powerDelivery.Forget(address);
 
-        try
+        if (localOnly)
+        {
+            client.ClearLocalLease();
+            controller?.Stop();
+        }
+        else try
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
             if (hadLegacy || controller?.Requested == true || client.HasLease || _receiverInfo.GetValueOrDefault(address)?.ExclusiveSession != true)
@@ -855,7 +862,7 @@ sealed partial class MainWindow : Form
         RefreshDisplayLayoutPageIfClean();
         SyncStartup();
         SetStatus(() => !remoteUnpaired
-            ? Text($"已删除接收端 {address}，并清理本机配置与空闲虚拟屏（接收端当时离线）。", $"Removed receiver {address} and cleaned up local settings and unused virtual displays (receiver was offline).")
+            ? Text($"已清理 {address} 的本机配置与空闲虚拟屏，未确认接收端解除配对。", $"Cleared local settings and unused virtual displays for {address}. Remote unpairing is unconfirmed.")
             : _capture.Available
                 ? Text($"已删除接收端 {address}，配对授权、本机配置与空闲虚拟屏均已清理。", $"Removed receiver {address} and cleaned up pairing, local settings, and unused virtual displays.")
                 : Text($"已删除接收端 {address} 并清理本机配置。旧版 Sunshine 的视频授权可在其管理页中撤销。", $"Removed receiver {address} and cleaned up local settings. Revoke its video access in legacy Sunshine settings if needed."));
@@ -1716,7 +1723,7 @@ sealed partial class MainWindow : Form
 
         var anchors=physicals.Select(p=>new PhysicalAnchor(p.MonitorId??p.Name,DisplayRect.FromRectangle(p.Bounds),p.Primary)).ToArray();
         var contextKey=DisplayTopologyEngine.ComputePhysicalContextKey(anchors);
-        var liveVirtuals=WindowsDisplay.FindVirtualDisplays();
+        var liveVirtuals=WindowsDisplay.FindVirtualDisplays(useCache:pendingForTrigger is not {Count:>0});
         var extended=new List<UnifiedExtendedDisplay>();
         var usedDeviceNames=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
@@ -1736,9 +1743,7 @@ sealed partial class MainWindow : Form
             foreach(var output in ctrl.ActiveOutputs().OrderBy(o=>o.Connector,StringComparer.Ordinal))
             {
                 if(address==triggerAddress&&pendingConnectors.Contains(output.Connector))continue;
-                var liveTarget=liveVirtuals.FirstOrDefault(v=>
-                    (!string.IsNullOrWhiteSpace(output.MonitorPath)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,output.MonitorPath))||
-                    StringComparer.OrdinalIgnoreCase.Equals(v.Name,output.DeviceName));
+                var liveTarget=WindowsDisplay.FindLayoutTarget(output.MonitorPath,null,liveVirtuals);
                 if(liveTarget is null||!usedDeviceNames.Add(liveTarget.Name))continue;
                 var displayInfo=inv?.SelectableDisplays.FirstOrDefault(d=>d.Connector==output.Connector)??inv?.SplitDisplays?.FirstOrDefault(d=>d.Connector==output.Connector);
                 var displayNumber=displayInfo?.Number??0;
@@ -1765,9 +1770,8 @@ sealed partial class MainWindow : Form
             var inv=_inventories.GetValueOrDefault(triggerAddress);
             foreach(var item in pendingForTrigger.OrderBy(p=>p.Connector,StringComparer.Ordinal))
             {
-                var liveTarget=liveVirtuals.FirstOrDefault(v=>
-                    (!string.IsNullOrWhiteSpace(item.Target.MonitorId)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,item.Target.MonitorId))||
-                    StringComparer.OrdinalIgnoreCase.Equals(v.Name,item.Target.Name))??item.Target;
+                var liveTarget=WindowsDisplay.FindLayoutTarget(item.Target.MonitorId,null,liveVirtuals)
+                    ?? throw new BoxRequestException("DISPLAY_CHANGED");
                 if(!usedDeviceNames.Add(liveTarget.Name))continue;
                 var displayInfo=inv?.SelectableDisplays.FirstOrDefault(d=>d.Connector==item.Connector)??inv?.SplitDisplays?.FirstOrDefault(d=>d.Connector==item.Connector);
                 var displayNumber=displayInfo?.Number??0;
@@ -1791,9 +1795,7 @@ sealed partial class MainWindow : Form
         // 3. Legacy single-display extend session (if active).
         if(_desiredConnection&&_desiredLayout=="extend"&&_client is { } legacyClient)
         {
-            var legacyTarget=liveVirtuals.FirstOrDefault(v=>
-                (!string.IsNullOrWhiteSpace(_legacyDisplay)&&StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId,_legacyDisplay))||
-                (_screen is not null&&StringComparer.OrdinalIgnoreCase.Equals(v.Name,_screen.Name)));
+            var legacyTarget=WindowsDisplay.FindLayoutTarget(_legacyDisplay??_screen?.MonitorId,_screen?.Name,liveVirtuals);
             if(legacyTarget is not null&&usedDeviceNames.Add(legacyTarget.Name))
             {
                 var addr=legacyClient.Address.ToString();
@@ -1859,7 +1861,18 @@ sealed partial class MainWindow : Form
                 return false;
             }
             MultiDisplay.InvalidateTopologyCache();
-            var snapshot=CollectUnifiedDisplaySnapshot(triggerAddress,pendingForTrigger);
+            UnifiedDisplaySnapshot? snapshot;
+            for (var attempt=0;;attempt++)
+            {
+                try { snapshot=CollectUnifiedDisplaySnapshot(triggerAddress,pendingForTrigger); break; }
+                catch (BoxRequestException changed) when (changed.Code=="DISPLAY_CHANGED" && pendingForTrigger.Count>0 && attempt<2)
+                {
+                    // Allow a fresh monitor path to appear, without using a recycled DISPLAY name.
+                    await Task.Delay(150,cancellation);
+                    if (_cleanedUp || IsDisposed) return false;
+                    if (_windowsPower.Locked) { _pendingLayoutApply=true; return false; }
+                }
+            }
             if(snapshot is null||snapshot.Extended.Count==0)
             {
                 _pendingLayoutApply=false;

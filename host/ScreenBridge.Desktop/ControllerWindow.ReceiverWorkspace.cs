@@ -37,20 +37,28 @@ sealed partial class ControllerWindow
         b.BorderBrush=active?Brush.Parse("#438780"):OutlineBrush;
     }
 
-    Control ReceiverTabs(bool editing)
+    enum ReceiverTab { Displays, Settings, Tools }
+    Control ReceiverTabs(ReceiverTab current)
     {
-        var displays=editing?backToDisplays:new Button();
-        if(editing)Open(displays,T("显示器","Displays"),ReturnFromSettingsAsync);
+        var displays = current == ReceiverTab.Settings ? backToDisplays : new Button();
+        var settings = current == ReceiverTab.Displays ? receiverOptions : new Button();
+        var tools = new Button();
+        if (current == ReceiverTab.Settings) Open(displays,T("显示器","Displays"),ReturnFromSettingsAsync);
+        else if (current == ReceiverTab.Tools) Open(displays,T("显示器","Displays"),ReturnFromToolsAsync);
         else displays.Content=T("显示器","Displays");
-        var settings=editing?new Button{Content=T("接收端设置","Receiver settings")}:receiverOptions;
-        foreach(var button in new[]{displays,settings})
+        if (current == ReceiverTab.Tools) Open(settings,T("接收端设置","Receiver settings"),()=>selected is {} entry ? OpenReceiverSettingsAsync(entry) : Task.CompletedTask);
+        else if(current == ReceiverTab.Settings) settings.Content=T("接收端设置","Receiver settings");
+        if (current == ReceiverTab.Tools) tools.Content=T("连接与维护","Connection tools");
+        else Open(tools,T("连接与维护","Connection tools"),()=>selected is {} entry ? OpenReceiverToolsAsync(entry) : Task.CompletedTask);
+        var buttons=new[]{displays,settings,tools};
+        foreach(var button in buttons)
         {
             button.FontSize=13;button.Padding=new Thickness(10,5);button.MinHeight=30;
             button.CornerRadius=new CornerRadius(7);
+            SelectedButton(button,button==buttons[(int)current]);
         }
-        SelectedButton(displays,!editing);SelectedButton(settings,editing);
-        (editing?settings:displays).IsTabStop=false;
-        var tabs=Line(displays,settings);tabs.Spacing=3;
+        buttons[(int)current].IsTabStop=false;
+        var tabs=Line(buttons);tabs.Spacing=3;
         return new Border{Child=tabs,Background=CardBrush,Padding=new Thickness(3),CornerRadius=new CornerRadius(10),
             BorderBrush=OutlineBrush,BorderThickness=new Thickness(1),VerticalAlignment=VerticalAlignment.Center};
     }
@@ -61,13 +69,14 @@ sealed partial class ControllerWindow
         root.SizeChanged+=(_,e)=>root.RowSpacing=e.NewSize.Height<600?5:8;
         var title=Line(deviceTitle,deviceOnline);
         var heading=new StackPanel{Spacing=3,Children={title,deviceMeta}};
-        editorHeader=Pair(heading,ReceiverTabs(true),16);Place(root,editorHeader,0,0);
+        editorHeader=ReceiverHeader(heading,ReceiverTabs(ReceiverTab.Settings));Place(root,editorHeader,0,0);
         heading.SizeChanged+=(_,e)=>deviceTitle.MaxWidth=Math.Max(110,e.NewSize.Width-105);
         standby.ItemsSource=new[]{T("1 分钟","1 minute"),T("2 分钟","2 minutes"),T("5 分钟","5 minutes"),T("10 分钟","10 minutes"),T("保持亮屏","Always on")};
         var info=new Grid{ColumnDefinitions=new ColumnDefinitions("*,Auto,Auto"),ColumnSpacing=13};
         AutomationProperties.SetName(receiverName,T("设备名称","Receiver name"));
         AutomationProperties.SetName(standby,T("闲置熄屏","Standby timeout"));
         var nameField=new Grid{ColumnDefinitions=new ColumnDefinitions("Auto,*"),ColumnSpacing=9};
+        deviceNameField=nameField;
         Place(nameField,Small(T("设备名称","Name")),0,0);Place(nameField,receiverName,1,0);
         standby.MinWidth=chinese?100:116;
         standbyField=Line(Small(T("闲置熄屏","Standby")),standby);

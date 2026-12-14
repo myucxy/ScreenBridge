@@ -71,7 +71,9 @@ sealed partial class ControllerWindow : Window
         if (args.Contains("--measure")) PrepareMeasurement();
         var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         draftRoot = Path.Combine(local, "ScreenBridge.Desktop", "split-drafts");
-        Title = T("屏桥 · ScreenBridge", "ScreenBridge");
+        var version = typeof(ControllerWindow).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion.Split('+')[0];
+        Title = T("屏桥 · ScreenBridge", "ScreenBridge") + (string.IsNullOrWhiteSpace(version) ? "" : $"  v{version.TrimStart('v','V')}");
         Width = 1120;
         Height = 720;
         MinWidth = 680;

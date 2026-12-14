@@ -36,7 +36,7 @@ sealed partial class ControllerWindow
     {
         if(kind==ChangeKind.Reload)return EditorReceiver!=null;
         if(!DeviceReady || EditorReceiver is not {} device)return false;
-        if(kind==ChangeKind.Device)return device.Config!=null && DeviceDirty && (device.IdleSeconds==null || standby.SelectedIndex>=0);
+        if(kind==ChangeKind.Device)return (device.Config!=null || device.Tools?.LegacyPower==true) && DeviceDirty && (device.IdleSeconds==null || standby.SelectedIndex>=0);
         if(kind==ChangeKind.ClearStale)return HasStaleLayout && activeDisplay is {Active:true,LinkBad:false} && !device.Sleeping && !NeedApproval;
         if(activeDisplay is not {Active:true,LinkBad:false} || plan==null || !ValidAxes || device.Sleeping)return false;
         if(kind==ChangeKind.Direction)return device.Config?.CanRotate==true && TurnPending && !DirectionBlocked;
@@ -54,7 +54,7 @@ sealed partial class ControllerWindow
         deviceMeta.Text=$"{PlatformName(entry.Platform)} · {entry.Address} · "+T($"{count} 块实体屏",$"{count} {(count==1?"display":"displays")}");
         deviceOnline.Text=device?.Online==true?T("在线","Online"):T("离线预览","Offline preview");
         deviceOnline.Foreground=device?.Online==true?AccentBrush:WarningBrush;
-        editorHeader.IsEnabled=idle;baseFields.IsEnabled=idle;splitFields.IsEnabled=idle;portRow.IsEnabled=idle;
+        editorHeader.IsEnabled=idle && pendingChange==null;baseFields.IsEnabled=idle;splitFields.IsEnabled=idle;portRow.IsEnabled=idle;
         editorControls.IsEnabled=idle;editorConflict.IsEnabled=idle;
         saveDevice.IsEnabled=idle && CanSubmit(ChangeKind.Device);
         SelectedButton(saveDevice, saveDevice.IsEnabled);
@@ -194,6 +194,8 @@ sealed partial class ControllerWindow
         if(kind==ChangeKind.Device)
         {
             var chosenIdle = receiver.IdleSeconds != null && standby.SelectedIndex >= 0 ? IdleIntervals[standby.SelectedIndex] : (int?)null;
+            if(receiver.Config==null && receiver.Tools?.LegacyPower==true)
+                return new DesktopCommand("settings-idle",receiver.Address,receiver.Fingerprint,Number:chosenIdle);
             var idleChanged = chosenIdle != receiver.IdleSeconds;
             var newName = receiverName.Text?.Trim() ?? "";
             var nameChanged = newName != (receiver.Config?.Name ?? "");
@@ -218,6 +220,7 @@ sealed partial class ControllerWindow
         if(kind==ChangeKind.Layout && review.Command?.Action=="config-request" && !Occupied)return SubmitChangeAsync(review);
         var host=kind switch{ChangeKind.Device=>deviceNotice,ChangeKind.Layout=>layoutNotice,_=>turnNotice};
         string description=kind switch{
+            ChangeKind.Device when receiver.Config==null=>T("更新这台设备的闲置熄屏时间？","Update standby on this receiver?"),
             ChangeKind.Device=>T("只同步名称和熄屏时间，分屏预览保持不变。","Sync name and standby only. The preview stays local."),
             ChangeKind.ClearStale=>T($"清除 {PortName(activeDisplay!)} 上遗留的旧显示器分区布局？",$"Clear the stale split layout left on {PortName(activeDisplay!)}?"),
             ChangeKind.Reload=>T("放弃本页编辑并读取最新设置？已保存的草稿会保留。","Discard current edits and reload? Saved drafts are kept."),

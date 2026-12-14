@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Layout;
 using Avalonia.Platform.Storage;
 
 namespace ScreenBridge.Desktop;
@@ -16,7 +17,9 @@ sealed partial class ControllerWindow
     Button[] settingsTabs=[];
     ScrollViewer? settingsScroll;
 
-    async Task ShowSettingsAsync()
+    Task ShowSettingsAsync()=>ShowSettingsAsync(null);
+    string? updateTarget;
+    async Task ShowSettingsAsync(string? targetFingerprint)
     {
         if (operation is not null || windowsSession is null) return;
         if (settingsDialog is not null) { settingsDialog.Activate(); return; }
@@ -32,12 +35,15 @@ sealed partial class ControllerWindow
         dialog.Height = Math.Clamp(Bounds.Height - 40, Math.Min(470, maxH), Math.Min(680, maxH));
         dialog.CanResize = true;
         dialog.MinHeight = Math.Min(470, maxH);
+        updateTarget=targetFingerprint;
+        if (updateTarget!=null) settingsTab=2;
         settingsDialog = dialog;
         dialog.Content = BuildSettingsPage(dialog.Close);
         dialog.KeyDown += (_, e) => { if (e.Key == Avalonia.Input.Key.Escape && operation is null) { e.Handled = true; dialog.Close(); } };
         dialog.Closing += (_, e) => { if (operation is not null && !closing) e.Cancel = true; };
         await ChooseSettingsTab(settingsTab);
         await dialog.ShowDialog(this);
+        updateTarget=null;
         if(settingsStatus.Parent is Panel parent)parent.Children.Remove(settingsStatus);
         settingsDialog = null;
         settingsPage = null;settingsScroll=null;settingsTabs=[];settingsDone=null;
@@ -48,7 +54,7 @@ sealed partial class ControllerWindow
         settingsPage=new ContentControl();
         var root=new Grid{ColumnDefinitions=new ColumnDefinitions(chinese?"156,*":"180,*"),ColumnSpacing=14,RowDefinitions=new RowDefinitions("*,Auto"),RowSpacing=12,Margin=new Thickness(15)};
         var menu=new StackPanel{Spacing=6};
-        var names=new[]{T("常规","General"),T("设备与诊断","Devices & checks"),T("软件更新","Updates"),T("本机串流","PC streaming")};
+        var names=new[]{T("常规","General"),T("本机诊断","PC diagnostics"),T("软件更新","Updates"),T("本机串流","PC streaming")};
         var icons=new[]{"settings","desktop","update","stream"};
         settingsTabs=names.Select((name,index)=>{
             var button=Nav(Action("",()=>ChooseSettingsTab(index)));
@@ -84,9 +90,9 @@ sealed partial class ControllerWindow
             switch (settingsTab)
             {
                 case 0: BuildGeneralSettings(panel, settings); break;
-                case 1: BuildDeviceSettings(panel, settings); break;
+                case 1: BuildDiagnostics(panel, settings); break;
                 case 2: BuildUpdateSettings(panel, settings); break;
-                case 3: BuildDeviceSettings(panel, settings,streaming:true); break;
+                case 3: BuildStreamingSettings(panel, settings); break;
             }
             settingsStatus.Text = settings.Message;
             settingsPage.Content = panel;
@@ -108,39 +114,15 @@ sealed partial class ControllerWindow
             Hint(T($"当前程序位置：{settings.InstallPath}", $"Current location: {settings.InstallPath}"))));
     }
 
-    void BuildDeviceSettings(StackPanel panel, DesktopSettings settings,bool streaming=false)
+    void BuildStreamingSettings(StackPanel panel,DesktopSettings settings)
     {
-        var address = settings.Address;
-        var fingerprint = settings.Fingerprint;
-        var entries=devices.Where(item=>item.Paired).ToArray();
-        var chooser=new ComboBox{HorizontalAlignment=Avalonia.Layout.HorizontalAlignment.Stretch,
-            ItemsSource=entries.Select(item=>$"{DisplayName(item)} · {item.Address}").ToArray(),SelectedIndex=Array.FindIndex(entries,item=>item.Address==address)};
-        chooser.SelectionChanged+=async (_,_)=>{
-            if(renderingSettings||chooser.SelectedIndex<0)return;
-            if(operation!=null){RenderSettings();return;}
-            var entry=entries[chooser.SelectedIndex];
-            await RunOperation(()=>SettingsAsync("settings-read",entry.Address,entry.Fingerprint));
-            if(desktopSettings?.Fingerprint!=entry.Fingerprint)RenderSettings();
-        };
-        if(streaming)
-        {
-            BuildStreamingSettings(panel,settings,chooser,entries.Length>0);
-            return;
-        }
-        panel.Children.Add(entries.Length > 0 ? Field(T("目标接收端","Target receiver"),chooser) : Hint(T("未添加接收端","No receivers added")));
-        BuildDiagnostics(panel,settings,entries,address,fingerprint);
-    }
-
-    void BuildStreamingSettings(StackPanel panel,DesktopSettings settings,ComboBox chooser,bool hasReceivers)
-    {
-        var address=settings.Address;var fingerprint=settings.Fingerprint;
         var modes = new[] { T("扩展桌面", "Extend desktop"), T("复制主屏", "Mirror primary") };
         string[] perf = ["balanced", "low_latency", "sharp_text"];
         var displayMode = new ComboBox { HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch, ItemsSource = modes, SelectedIndex = settings.Mirror ? 1 : 0 };
         displayMode.SelectionChanged += async (_, _) =>
         {
             if (!renderingSettings && displayMode.SelectedIndex >= 0)
-                await RunOperation(() => SettingsAsync("settings-mirror", address, fingerprint, value: displayMode.SelectedIndex == 1));
+                await RunOperation(() => SettingsAsync("settings-mirror", value: displayMode.SelectedIndex == 1));
         };
         var performance = new ComboBox { HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch, ItemsSource = new[] { T("均衡（推荐 · 静止降帧）", "Balanced (recommended · idle drop)"),
             T("极速低延迟（去垂直同步 · 有线推荐）", "Ultra-low latency (no VSync · wired)"), T("文字锐利（Win64 4:4:4 · 自动回退）", "Sharp text (Win64 4:4:4 · auto fallback)") },
@@ -150,95 +132,58 @@ sealed partial class ControllerWindow
             if (!renderingSettings && performance.SelectedIndex >= 0)
                 await RunOperation(() => SettingsAsync("settings-performance", name: perf[performance.SelectedIndex]));
         };
-        var experimental = Preference(T("启用 75 Hz 高刷新率模式（2K / 4K 60 Hz 已默认支持）", "Enable 75 Hz modes (2K / 4K 60 Hz enabled by default)"),
-            settings.Experimental, "settings-experimental", address, fingerprint);
-        experimental.IsEnabled = address is not null;
         panel.Children.Add(SettingsCard(T("本机串流", "PC streaming"),Field(T("显示方式 · 全局","Display mode · Global"),displayMode),
             Hint(T("复制主屏仅连接当前设备。扩展桌面按勾选的方案连接。","Mirroring targets one receiver. Extend uses the selected plan.")),
             Field(T("性能与画质档位 · 所有设备 · 下次连接生效", "Performance & quality · All devices · Next connection"),performance)));
-        panel.Children.Add(SettingsCard(T("设备刷新率", "Receiver refresh rate"),
-            hasReceivers ? Field(T("目标接收端","Target receiver"),chooser) : Hint(T("添加接收端后可为每台设备配置刷新率。","Add a receiver to configure per-device refresh rates.")),
-            experimental, Hint(settings.Dpi)));
     }
 
-    void BuildDiagnostics(StackPanel panel,DesktopSettings settings,ReceiverEntry[] entries,string? address,string? fingerprint)
+    void BuildDiagnostics(StackPanel panel,DesktopSettings settings)
     {
-        var current=entries.FirstOrDefault(item=>item.Address==address);
-        var currentReceiver=current is null?null:inventory.GetValueOrDefault(current.Id);
-        if(current!=null && currentReceiver?.Config!=null)
-        {
-            var items = new List<Control>
-            {
-                Hint(T("在左侧选择设备，打开「接收端设置」即可修改名称、熄屏时间、方向和分屏。",
-                    "Select the device in the sidebar and open Receiver settings to edit its name, standby time, orientation and regions."))
-            };
-            if (settings.WakeSupported)
-                items.Add(SettingButton(T("唤醒屏幕", "Wake screen"), "settings-wake", address, fingerprint));
-            panel.Children.Add(SettingsCard(T("接收端设置","Receiver settings"), items.ToArray()));
-        }
-        else if (settings.PowerSupported)
-        {
-            int[] options = [60, 120, 300, 600, 0];
-            var idle = new ComboBox { ItemsSource = options.Select(seconds => seconds == 0 ? T("保持亮屏", "Never") :
-                T($"{seconds / 60} 分钟", $"{seconds / 60} min")).ToArray(), SelectedIndex = Array.IndexOf(options, settings.IdleSeconds ?? 120) };
-            idle.SelectionChanged += async (_, _) =>
-            {
-                if (!renderingSettings && idle.SelectedIndex >= 0)
-                    await RunOperation(() => SettingsAsync("settings-idle", address, fingerprint, number: options[idle.SelectedIndex]));
-            };
-            var powerControls = new List<Control> { Field(T("自动熄屏", "Standby timeout"), idle) };
-            if (settings.WakeSupported)
-                powerControls.Add(SettingButton(T("唤醒屏幕", "Wake screen"), "settings-wake", address, fingerprint));
-            panel.Children.Add(SettingsCard(T("接收端电源", "Receiver display power"), Buttons(powerControls.ToArray())));
-        }
-
-        var pair = SettingButton(T("视频配对", "Pair video"), "settings-pair-video", address, fingerprint);
-        pair.IsEnabled = address is not null;
-        var targetStreaming = currentReceiver is { Requested: true, Online: true } && currentReceiver.Outputs.Any(o => o.Local && !o.Occupied && o.State is "streaming" or "rendering_unverified");
-        var touch = Action(settings.TouchActive ? T("关闭接收端触控", "Stop receiver touch") : T("允许当前接收端触控", "Allow receiver touch"), async () =>
-        {
-            if (settings.TouchActive || await ConfirmSettingsAsync(T("触控回传", "Touch return"),
-                T($"允许 {address} 在本次连接中操作对应的扩展屏？", $"Allow {address} to control its extended displays for this connection?")))
-                await RunOperation(() => SettingsAsync("settings-touch", address, fingerprint));
-        });
-        touch.IsEnabled = settings.TouchActive || (settings.TouchSupported && targetStreaming);
-        if (!touch.IsEnabled && settings.TouchSupported)
-            ToolTip.SetTip(touch, T("需先以扩展模式连接此接收端。", "Connect this receiver in extend mode first."));
-        var remove = Action(T("移除接收端", "Remove receiver"), async () =>
-        {
-            if (address is null || !await ConfirmSettingsAsync(T("移除接收端", "Remove receiver"), T($"移除 {address} 并清理本机配置？", $"Remove {address} and clear its local settings?"))) return;
-            await RunOperation(async () => { await SendDashboardAsync("remove", address, fingerprint); await ShowAllDisplaysAsync(); await SettingsAsync("settings-read"); });
-        });
-        remove.Foreground = DangerBrush;
-        remove.BorderBrush = Avalonia.Media.Brush.Parse("#5A2C30");
-        remove.IsEnabled = address is not null;
-        panel.Children.Add(SettingsCard(T("Windows 环境与诊断", "Windows setup and diagnostics"),
-            Hint(settings.Readiness),
+        panel.Children.Add(SettingsCard(T("Windows 环境", "Windows environment"),
+            Hint(string.IsNullOrWhiteSpace(settings.Readiness) ? T("检查虚拟显示驱动和采集服务。", "Check the virtual display driver and capture service.") : settings.Readiness),
+            Buttons(SettingButton(T("一键准备 Windows", "Prepare Windows"), "settings-prepare"),
+                SettingButton(T("允许专用网络连接", "Allow private LAN"), "settings-network"))));
+        panel.Children.Add(SettingsCard(T("显示与窗口", "Displays and windows"),
+            Hint(T("召回会将本机所有虚拟屏上的窗口移回实体屏。", "Recall moves windows from all virtual displays back to a physical display.")),
             Buttons(SettingButton(T("Windows 显示设置", "Windows display settings"), "settings-display"),
-                SettingButton(T("召回窗口", "Bring back windows"), "settings-recall"),
-                SettingButton(T("一键准备 Windows", "Prepare Windows"), "settings-prepare"), pair,
-                SettingButton(T("串流日志", "Streaming log"), "settings-log"),
-                SettingButton(T("允许专用网络连接", "Allow private LAN"), "settings-network")), Buttons(touch, remove)));
+                SettingButton(T("召回窗口", "Recall windows"), "settings-recall"))));
+        panel.Children.Add(SettingsCard(T("本机串流日志", "PC streaming log"),
+            Hint(T("打开这台电脑最近一次串流的日志，可能来自其他接收端。", "Opens the most recent stream log across all receivers on this PC.")),
+            SettingButton(T("打开日志", "Open log"), "settings-log")));
+    }
+
+    WrapPanel UpdateButtons(IEnumerable<Button> buttons)
+    {
+        var row = new WrapPanel { ItemSpacing = 8, LineSpacing = 8 };
+        foreach (var button in buttons)
+        {
+            button.MinWidth = chinese ? 96 : 148;
+            button.MinHeight = 36;
+            button.HorizontalContentAlignment = HorizontalAlignment.Center;
+            button.VerticalContentAlignment = VerticalAlignment.Center;
+            row.Children.Add(button);
+        }
+        return row;
     }
 
     void BuildUpdateSettings(StackPanel panel, DesktopSettings settings)
     {
-        var actions = Buttons(SettingButton(T("检查更新", "Check for updates"), "settings-update-check"));
+        var actions = new List<Button> { SettingButton(T("检查更新", "Check for updates"), "settings-update-check") };
         if (settings.ClientUpdateAvailable && settings.PendingVersion is null)
-            actions.Children.Add(SettingButton(T("下载更新", "Download update"), "settings-update-download"));
+            actions.Add(SettingButton(T("下载更新", "Download update"), "settings-update-download"));
         if (settings.PendingVersion is { } pending)
         {
-            actions.Children.Add(Action(T("立即重启并更新", "Restart and update"), async () =>
+            actions.Add(Action(T("立即重启并更新", "Restart and update"), async () =>
             {
                 if (await ConfirmSettingsAsync(T("立即重启并更新", "Restart and update"),
                     T($"重启屏桥并更新至 v{pending}？正在使用的连接将短暂断开。", $"Restart ScreenBridge to install v{pending}? Current streams will disconnect briefly.")))
                     await RunOperation(() => SettingsAsync("settings-update-restart"));
             }));
-            actions.Children.Add(SettingButton(settings.ApplyOnExit ? T("取消退出时自动更新", "Cancel update on exit") :
+            actions.Add(SettingButton(settings.ApplyOnExit ? T("取消退出时自动更新", "Cancel update on exit") :
                 T("退出时自动更新", "Update on exit"), "settings-update-on-exit"));
         }
-        if (settings.ReleaseNotes is not null) actions.Children.Add(Action(T("更新说明", "Release notes"), () => ShowReleaseNotesAsync(settings.ReleaseNotes)));
-        panel.Children.Add(SettingsCard(T("软件更新", "Software updates"), Hint(settings.ClientVersion), Hint(settings.ClientStatus), actions,
+        if (settings.ReleaseNotes is not null) actions.Add(Action(T("更新说明", "Release notes"), () => ShowReleaseNotesAsync(settings.ReleaseNotes)));
+        panel.Children.Add(SettingsCard(T("软件更新", "Software updates"), Hint(settings.ClientVersion), Hint(settings.ClientStatus), UpdateButtons(actions),
             Preference(T("启动时自动检查新版本", "Check for updates on startup"), settings.AutoCheck, "settings-auto-update"),
             Preference(T("包含预发布测试版（Pre-release）", "Include pre-release builds"), settings.Prerelease, "settings-prerelease")));
 
@@ -246,25 +191,25 @@ sealed partial class ControllerWindow
         if (settings.Receivers.Length == 0) devices.Children.Add(Hint(T("未添加接收端", "No receivers")));
         foreach (var receiver in settings.Receivers)
         {
-            var row = Buttons();
+            var row = new List<Button>();
             if (receiver.Online && !receiver.Updating)
             {
                 if (receiver.RemoteUpdate)
                 {
                     if (receiver.StagedVersion is not null)
                     {
-                        row.Children.Add(ReceiverUpdateButton(T("立即安装", "Install now"), "settings-receiver-apply", receiver, confirm: true));
-                        row.Children.Add(ReceiverUpdateButton(T("取消待重启更新", "Cancel staged update"), "settings-receiver-cancel", receiver));
+                        row.Add(ReceiverUpdateButton(T("立即安装", "Install now"), "settings-receiver-apply", receiver, confirm: true));
+                        row.Add(ReceiverUpdateButton(T("取消待重启更新", "Cancel staged update"), "settings-receiver-cancel", receiver));
                     }
                     else if (receiver.TargetVersion is not null)
                     {
-                        row.Children.Add(ReceiverUpdateButton(T("立即升级", "Update now"), "settings-receiver-install", receiver, confirm: true));
-                        row.Children.Add(ReceiverUpdateButton(T("下次重启升级", "Update on next reboot"), "settings-receiver-stage", receiver));
+                        row.Add(ReceiverUpdateButton(T("立即升级", "Update now"), "settings-receiver-install", receiver, confirm: true));
+                        row.Add(ReceiverUpdateButton(T("下次重启升级", "Update on next reboot"), "settings-receiver-stage", receiver));
                     }
-                    row.Children.Add(Action(T("上传本地 .deb", "Upload local .deb"), () => UploadDebAsync(receiver)));
+                    row.Add(Action(T("上传本地 .deb", "Upload local .deb"), () => UploadDebAsync(receiver)));
                 }
                 else if (receiver.TargetVersion is not null)
-                    row.Children.Add(SettingButton(T("查看下载页面", "Open download page"), "settings-release-page"));
+                    row.Add(SettingButton(T("查看下载页面", "Open download page"), "settings-release-page"));
             }
             var target = receiver.StagedVersion ?? receiver.TargetVersion;
             var label = target is null ? receiver.Version : $"{receiver.Version} → {target}";
@@ -275,8 +220,17 @@ sealed partial class ControllerWindow
             var cardTitle = matched is not null
                 ? $"{DisplayName(matched)} · {PlatformName(receiver.Platform)} · {receiver.Address}"
                 : $"{receiver.Address} · {PlatformName(receiver.Platform)}";
-            var cardItems = row.Children.Count > 0 ? new Control[] { Hint(label), row } : [Hint(label)];
-            devices.Children.Add(SettingsCard(cardTitle, cardItems));
+            var cardItems = row.Count > 0 ? new Control[] { Hint(label), UpdateButtons(row) } : [Hint(label)];
+            var card = SettingsCard(cardTitle, cardItems);
+            devices.Children.Add(card);
+            if (StringComparer.OrdinalIgnoreCase.Equals(updateTarget,receiver.Fingerprint))
+            {
+                card.BorderBrush=AccentBrush;
+                Avalonia.Threading.Dispatcher.UIThread.Post(()=>
+                {
+                    if (settingsTab==2 && card.IsEffectivelyVisible) card.BringIntoView();
+                },Avalonia.Threading.DispatcherPriority.Loaded);
+            }
         }
         panel.Children.Add(Card(devices));
     }
@@ -376,8 +330,6 @@ sealed partial class ControllerWindow
         if (action != "settings-read") settingsStatus.Text = SettingsProgressText(action);
         try
         {
-            if(settingsDialog!=null && address==null && action is not ("settings-read" or "settings-language"))
-            {address=desktopSettings?.Address;fingerprint=desktopSettings?.Fingerprint;}
             var reply = await session.SendAsync(new DesktopCommand(action, address, fingerprint, Value: value, Name: name, Number: number));
             if (reply.Settings is { } updated) desktopSettings = updated;
             ApplyDashboardReply(reply);

@@ -1166,6 +1166,45 @@ var screen=new DisplayInfo("DP-3",597,336,new Mode(2560,1440,59.94),[new(2560,14
         WindowsDisplay.UniqueSecondary(targetVdd,[replacedVdd]) is null,
         "Re-enumeration must preserve the route's unique path and capture GUID, including when detaching a recycled DISPLAY name");
     Console.WriteLine("Passed: delayed split capture recovery and rejection of reused display names or GUIDs.");
+    // A mode commit can exchange DISPLAY names without moving either monitor path.
+    var otherTouch=targetVdd with {MonitorId="virtual-other",Name="DISPLAY40",Bounds=new(-1080,-480,1080,1080)};
+    var recycled=otherTouch with {Name=targetVdd.Name};
+    foreach(var live in new[]{new[]{recycled,renamed},new[]{renamed,recycled}})
+    {
+        Require(WindowsDisplay.UniqueSecondary(targetVdd,live)==renamed && WindowsDisplay.UniqueSecondary(otherTouch,live)==recycled &&
+            WindowsDisplay.FindLayoutTarget(targetVdd.MonitorId,targetVdd.Name,live)==renamed &&
+            WindowsDisplay.FindLayoutTarget("missing",targetVdd.Name,live)==null &&
+            WindowsDisplay.FindLayoutTarget(null,targetVdd.Name,live)==recycled,
+            "Recycled device names must never override a known virtual monitor path");
+    }
+    var atOrigin=targetVdd with {Bounds=new(0,0,1080,1080)};
+    Require(WindowsDisplay.FindLayoutTarget(atOrigin.MonitorId,null,[atOrigin])==atOrigin &&
+        WindowsDisplay.UniqueSecondary(atOrigin,[atOrigin])==null,"Only placement may use a new monitor at the origin");
+    var touchA=new MultiDisplay.TouchRoute("primary~1",48989,renamed,captureId);
+    var touchB=new MultiDisplay.TouchRoute("primary~4",49021,recycled,Guid.NewGuid());
+    var secondCapture=new SetupPayload.DisplayOutput(recycled.Name,recycled.MonitorId!,touchB.CaptureId);
+    Require(MultiDisplay.TouchCapturesMatch([touchA,touchB],[secondCapture,captured]) &&
+        !MultiDisplay.TouchCapturesMatch([touchA],[captured with{Id=Guid.NewGuid()}]) &&
+        !MultiDisplay.DistinctTouchTargets([touchA,touchB with{Target=renamed}]) &&
+        !MultiDisplay.DistinctTouchTargets([touchA,touchB with{Port=touchA.Port}]) &&
+        !MultiDisplay.DistinctTouchTargets([touchA,touchB with{CaptureId=captureId}]) &&
+        !MultiDisplay.DistinctTouchTargets([touchA,touchB with{Target=recycled with{MonitorId="VIRTUAL-PATH"}}]),
+        "Reject duplicate touch destinations or a new capture behind a reused display");
+    foreach(var bounds in new Rectangle[]{new(-1080,0,1080,960),new(1920,-480,1080,960),new(-1920,-1080,640,1080),
+        new(-1280,-1080,1280,1080),new(1920,0,1080,1920),new(1920,0,1080,2160),new(0,-1440,2560,1440)})
+    {
+        for(var x=0;x<bounds.Width;x++)
+        {
+            var nx=(int)MathF.Round((float)x/(bounds.Width-1)*65535);
+            Require(ReceiverTouchInjector.Map(bounds,nx,0)==new Point(bounds.Left+x,bounds.Top),"Touch X drifted off the rendered pixel");
+        }
+        for(var y=0;y<bounds.Height;y++)
+        {
+            var ny=(int)MathF.Round((float)y/(bounds.Height-1)*65535);
+            Require(ReceiverTouchInjector.Map(bounds,65535,ny)==new Point(bounds.Right-1,bounds.Top+y),"Touch Y drifted off the rendered pixel");
+        }
+    }
+    Console.WriteLine("Passed: touch capture identity, swapped display names, duplicate targets and 18,400 normalized axis positions.");
 }
 var primaryCapture=Guid.NewGuid();
 var virtual1=Guid.NewGuid();
@@ -2321,6 +2360,13 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
         var replyBack = JsonSerializer.Deserialize<DesktopReply>(replyJson);
         Require(cmdBack?.RequestId == 42 && replyBack?.RequestId == 42 && replyBack.Settings?.WakeSupported == true,
             "DesktopCommand/DesktopReply must preserve RequestId and WakeSupported across JSON serialization");
+        Require(ReceiverTouchPolicy.Ready("windows","rendering_unverified") && ReceiverTouchPolicy.Ready("linux","rendering_unverified") &&
+            !ReceiverTouchPolicy.Ready("android","rendering_unverified") && ReceiverTouchPolicy.Ready("android","streaming") &&
+            !ReceiverTouchPolicy.Ready("android","starting"), "Receiver-specific touch readiness must match the receiver protocol");
+        Require(ReceiverTouchPolicy.Mapped("windows",[sharedDisp1],["DP1"]) && !ReceiverTouchPolicy.Mapped("linux",[sharedDisp1],["DP1~1"]) &&
+            ReceiverTouchPolicy.Mapped("android",[sharedDisp1],["DP1~1","DP1~2"]) && !ReceiverTouchPolicy.Mapped("android",[sharedDisp1],["DP2~1"]) &&
+            !ReceiverTouchPolicy.Mapped("windows",[sharedDisp1,sharedDisp2],["DP1"]) && !ReceiverTouchPolicy.Mapped("android",[sharedDisp1],[]),
+            "Touch must be bound to one physical panel and supported routes only");
     }
     finally { perfDir.Delete(recursive: true); }
 

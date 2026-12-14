@@ -187,7 +187,12 @@ sealed partial class MainWindow
                 await DisconnectAllAsync();
                 break;
             case "remove":
-                await RemoveReceiver(RequireDesktopReceiver(command).Address.ToString(), skipConfirmation: true);
+                var removedClient=RequireDesktopReceiver(command);
+                var endpoint=removedClient.Address.ToString();
+                if (_connectCancellation!=null || _receiverInfo.GetValueOrDefault(endpoint)?.Updating == true ||
+                    command.DeviceId!=null && KnownReceiverId(endpoint)!=command.DeviceId)
+                    throw new BoxRequestException("DISPLAY_CHANGED");
+                await RemoveReceiver(endpoint, skipConfirmation: true, localOnly: command.Value == true);
                 break;
             case "split-save":
             case "split-apply":

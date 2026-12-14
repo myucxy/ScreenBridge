@@ -143,11 +143,25 @@ static partial class WindowsDisplay
         return true;
     }
 
-    internal static Target? UniqueSecondary(Target expected, IReadOnlyList<Target> active)
+    internal static Target? UniqueSecondary(Target expected, IReadOnlyList<Target> active) =>
+        FindLayoutTarget(expected.MonitorId, null, active) is {} target && target.Bounds.Location!=Point.Empty ? target : null;
+
+    // Windows can recycle DISPLAYn during a topology commit. A name may only
+    // identify a legacy layout that never supplied a monitor path.
+    internal static Target? FindLayoutTarget(string? monitorId, string? legacyName, IReadOnlyList<Target> active)
     {
-        if (string.IsNullOrWhiteSpace(expected.MonitorId)) return null;
-        var matches=active.Where(item=>StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,expected.MonitorId)).ToArray();
-        return matches.Length==1 && matches[0].Bounds.Location!=Point.Empty ? matches[0] : null;
+        var byPath=!string.IsNullOrWhiteSpace(monitorId);
+        if (!byPath && string.IsNullOrWhiteSpace(legacyName)) return null;
+        Target? found=null;
+        foreach(var item in active)
+        {
+            if (!StringComparer.OrdinalIgnoreCase.Equals(byPath?item.MonitorId:item.Name,byPath?monitorId:legacyName))continue;
+            // A newly created virtual display may still need to be positioned.
+            // Only capture/touch (UniqueSecondary) must reject the origin.
+            if(found!=null)return null;
+            found=item;
+        }
+        return found;
     }
 
     internal static Target? VerifiedSecondary(Target expected, IReadOnlyList<Target> active) =>

@@ -94,7 +94,32 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         if(remaining.Length==0)await StopAsync();
     }
 
-    internal sealed record TouchRoute(string Connector, int Port, WindowsDisplay.Target Target);
+    internal sealed record TouchRoute(string Connector, int Port, WindowsDisplay.Target Target, Guid CaptureId);
+
+    internal static bool DistinctTouchTargets(IReadOnlyList<TouchRoute> routes)
+    {
+        for (var i=0; i<routes.Count; i++)
+        {
+            var route=routes[i];
+            if (route.CaptureId==Guid.Empty || string.IsNullOrWhiteSpace(route.Target.MonitorId)) return false;
+            for (var j=0; j<i; j++)
+            {
+                var other=routes[j];
+                if (route.CaptureId==other.CaptureId || route.Port==other.Port || route.Connector==other.Connector ||
+                    StringComparer.OrdinalIgnoreCase.Equals(route.Target.MonitorId,other.Target.MonitorId) ||
+                    StringComparer.OrdinalIgnoreCase.Equals(route.Target.Name,other.Target.Name)) return false;
+            }
+        }
+        return routes.Count!=0;
+    }
+
+    internal static bool TouchCapturesMatch(TouchRoute[] routes, SetupPayload.DisplayOutput[] outputs) =>
+        DistinctTouchTargets(routes) && routes.All(route=>
+            SetupPayload.FindOutput(outputs,route.Target.MonitorId,route.Target.Name)==route.CaptureId);
+
+    // Run the external capture probe once per grant, never on the input path.
+    internal async Task<bool> VerifyTouchCapturesAsync(TouchRoute[] routes,CancellationToken cancellation) =>
+        TouchCapturesMatch(routes,await setup.ReadDisplayOutputs(cancellation));
 
     internal TouchRoute[] TouchOutputs()
     {
@@ -109,18 +134,14 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         foreach (var output in _running.Values.OrderBy(route => route.Route.Connector, StringComparer.Ordinal))
         {
             if (!output.Capture.Running || string.IsNullOrWhiteSpace(output.Target.MonitorId)) return [];
-            var targets = live.Where(item =>
-                StringComparer.OrdinalIgnoreCase.Equals(item.MonitorId,output.Target.MonitorId) &&
-                StringComparer.OrdinalIgnoreCase.Equals(item.Name,output.Target.Name)).ToArray();
-            if (targets.Length != 1) return [];
-            var target = targets[0];
+            if (WindowsDisplay.VerifiedSecondary(output.Target,live) is not {} target) return [];
             if (target.Bounds.Width < 2 || target.Bounds.Height < 2 ||
                 (!primaryBounds.IsEmpty && target.Bounds.IntersectsWith(primaryBounds)) ||
                 live.Any(screen => screen != target && screen.Bounds.IntersectsWith(target.Bounds)) ||
                 physical.Any(screen => screen.Bounds.IntersectsWith(target.Bounds))) return [];
-            routes.Add(new(output.Route.Connector,output.Route.VideoPort,target));
+            routes.Add(new(output.Route.Connector,output.Route.VideoPort,target,output.Route.CaptureId));
         }
-        return [..routes];
+        return DistinctTouchTargets(routes) ? [..routes] : [];
     }
 
     internal IReadOnlyList<ActiveOutputInfo> ActiveOutputs()
@@ -130,9 +151,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         var list = new List<ActiveOutputInfo>(_running.Count);
         foreach (var (connector, output) in _running)
         {
-            var target = live.FirstOrDefault(v =>
-                (!string.IsNullOrWhiteSpace(output.Target.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId, output.Target.MonitorId)) ||
-                StringComparer.OrdinalIgnoreCase.Equals(v.Name, output.Target.Name)) ?? output.Target;
+            var target = WindowsDisplay.UniqueSecondary(output.Target,live) ?? output.Target;
             list.Add(new ActiveOutputInfo(
                 deviceId,
                 connector,
@@ -150,9 +169,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     {
         foreach (var (connector, output) in _running.ToArray())
         {
-            var matched = liveTargets.FirstOrDefault(v =>
-                (!string.IsNullOrWhiteSpace(output.Target.MonitorId) && StringComparer.OrdinalIgnoreCase.Equals(v.MonitorId, output.Target.MonitorId)) ||
-                StringComparer.OrdinalIgnoreCase.Equals(v.Name, output.Target.Name));
+            var matched = WindowsDisplay.UniqueSecondary(output.Target,liveTargets);
             if (matched is not null)
                 _running[connector] = output with { Target = matched };
         }

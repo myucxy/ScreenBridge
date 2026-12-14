@@ -260,8 +260,9 @@ sealed class TouchOverlay(ReceiverAgent agent) : Form
             if (!ids.TryGetValue(sourceId,out int contact)) return;
             var point = new Point(info.Pixel.X,info.Pixel.Y);
             if (message.Msg == PointerUp) { contacts.Remove(contact); ids.Remove(sourceId); }
-            else if (Bounds.Contains(point))
-                contacts[contact] = new Point((int)((long)(point.X-Left)*65535/(Width-1)),(int)((long)(point.Y-Top)*65535/(Height-1)));
+            else if (video.Contains(point))
+                contacts[contact] = new Point((int)(((long)(point.X-video.Left)*65535+(video.Width-1)/2)/(video.Width-1)),
+                    (int)(((long)(point.Y-video.Top)*65535+(video.Height-1)/2)/(video.Height-1)));
             else { CancelContacts(); return; }
             if (message.Msg == PointerUpdate)
             {

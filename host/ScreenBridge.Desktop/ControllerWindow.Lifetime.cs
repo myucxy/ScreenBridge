@@ -120,6 +120,8 @@ sealed partial class ControllerWindow
         await next.RunOperation(() => next.SendDashboardAsync("list"));
         if(editingReceiver && next.devices.FirstOrDefault(item=>item.Id==selected?.Id) is {} entry)
             await next.OpenReceiverSettingsAsync(entry,activeDisplay);
+        else if(managingReceiver && next.devices.FirstOrDefault(item=>item.Id==toolsDevice) is {} managed)
+            await next.OpenReceiverToolsAsync(managed);
         RequestDesktopExit();
     }
 }

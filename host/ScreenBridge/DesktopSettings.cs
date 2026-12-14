@@ -60,7 +60,12 @@ sealed partial class MainWindow
                 await PrepareWindows(SelectedLayout, installDriver: true, cancellation);
                 break;
             case "settings-pair-video":
-                SelectReceiver(Receiver().Address.ToString());
+                var video = Receiver();
+                var videoInfo = await video.Info(cancellation);
+                if (videoInfo.OutputStreaming || videoInfo.Updating || ReceiverSessionActive(video) || video.HasLease ||
+                    (await video.Status(cancellation)).Usage is "busy" or "shared" or "owned")
+                    throw new InvalidOperationException(Text("请在没有画面使用时修复视频配对。逐屏连接请重试失败的画面。", "Repair video pairing when idle. For independent streams, retry the failed display."));
+                SelectReceiver(video.Address.ToString());
                 await PairVideo(cancellation);
                 break;
             case "settings-log":
@@ -71,10 +76,13 @@ sealed partial class MainWindow
                 await _setup.AllowNetwork(_multi.CapturePaths(), cancellation);
                 _settingsStatus.Text = Text("已允许专用局域网串流。", "Streaming is allowed on private local networks.");
                 break;
-            case "settings-touch":
+            case "settings-touch" when command.Value is bool enable:
                 var receiver = Receiver();
-                if (_touchRun is { IsCancellationRequested: false }) StopDesktopTouch();
-                else await StartDesktopTouchAsync(receiver, cancellation);
+                if (!enable)
+                {
+                    if (_touchOwner == receiver) StopDesktopTouch();
+                }
+                else await StartDesktopTouchAsync(receiver, command.RowKeys ?? [], command.Generation, cancellation);
                 break;
             case "settings-auto-update":
                 _updates.SavePreferences(preferences with { AutoCheckUpdates = command.Value == true });
@@ -154,11 +162,11 @@ sealed partial class MainWindow
                 online, device?.UpdateSupported == true && device.Platform is not ("windows" or "android"), device?.Updating == true);
         }).OrderBy(receiver => receiver.Address, StringComparer.Ordinal).ToArray();
         var wakeSupported = info?.DisplayWake ?? (info?.Platform == "linux" && info?.HostDisplayPower == true);
-        var message = !string.IsNullOrEmpty(_settingsStatus.Text) ? _settingsStatus.Text : _touchError ?? "";
+        var message = !string.IsNullOrEmpty(_settingsStatus.Text) ? _settingsStatus.Text : target == _touchErrorOwner ? _touchError ?? "" : "";
         return new DesktopSettings(Current, DesktopIntegration.ReadStartupAlways(_settingsFolder), DesktopIntegration.HasDesktopShortcut(),
             DesktopIntegration.HasStartMenuShortcut(), DesktopFrontendPath ?? AppContext.BaseDirectory, address, target?.Fingerprint, SelectedLayout == "mirror",
             StreamingPerformanceStore.ToWireValue(StreamingPerformanceStore.Read(_settingsFolder)), preferences.Experimental, box?.IdleSeconds,
-            info?.HostDisplayPower == true, _touchRun is { IsCancellationRequested: false }, info?.TouchReturn == true,
+            info?.HostDisplayPower == true, target != null && target == _touchOwner && _touchRun is { IsCancellationRequested: false }, info?.TouchReturn == true,
             _hostStatus.Text, target==_client?_dpi.Text:"", updates.AutoCheckUpdates, updates.IncludePrereleases, _clientVersionBadge.Text, _clientUpdateStatus.Text,
             HasNewerClientRelease(), _pendingClientUpdate?.Version, _pendingClientUpdate?.ApplyOnExit == true, _latestRelease?.Body, receivers, message, wakeSupported, _latestRelease is not null);
     }

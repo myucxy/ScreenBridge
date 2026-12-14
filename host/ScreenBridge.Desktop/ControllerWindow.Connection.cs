@@ -228,6 +228,7 @@ sealed partial class ControllerWindow
     void ShowOperationMessage(string? message)
     {
         dashboardStatus.Text = message;
+        if (managingReceiver) toolsMessage.Text = message;
         if (editingReceiver && message is not null) SetEditorResult(message,true);
         if (workspace.Content == topologyPage) topologyStatus.Text = message;
         if (settingsDialog is not null) settingsStatus.Text = message;

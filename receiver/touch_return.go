@@ -218,7 +218,7 @@ func (a *Agent) pollTouch(w http.ResponseWriter, r *http.Request) {
 	}()
 	g.until = now.Add(touchGrantLifetime)
 	if a.linuxTouch != nil && a.linuxTouch.HasDevice() {
-		a.linuxTouch.StartForGrant(a, g.Epoch, s.request.Connector)
+		a.linuxTouch.StartForGrant(a, g.Epoch, s.display.Rotation)
 	}
 	a.publishLocked()
 	changed := g.changed
@@ -300,7 +300,7 @@ func (a *Agent) streamTouch(w http.ResponseWriter, r *http.Request) {
 	g.polling = true
 	g.until = now.Add(touchGrantLifetime)
 	if a.linuxTouch != nil && a.linuxTouch.HasDevice() {
-		a.linuxTouch.StartForGrant(a, g.Epoch, s.request.Connector)
+		a.linuxTouch.StartForGrant(a, g.Epoch, s.display.Rotation)
 	}
 	a.publishLocked()
 	a.mu.Unlock()

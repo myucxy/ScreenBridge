@@ -125,7 +125,7 @@ sealed partial class ControllerWindow
     Control BuildDashboard()
     {
         var root=new Grid{ColumnDefinitions=new ColumnDefinitions("192,*")};
-        var sidebar=new Grid{RowDefinitions=new RowDefinitions("Auto,Auto,Auto,Auto,*,Auto,Auto"),RowSpacing=5,Margin=new Thickness(11,13,11,14)};
+        var sidebar=new Grid{RowDefinitions=new RowDefinitions("Auto,Auto,Auto,Auto,*,Auto"),RowSpacing=5,Margin=new Thickness(11,13,11,14)};
         var title=Label(chinese?22:16,TextBrush,true);title.Text=T("屏桥","ScreenBridge");
         var brand=Line(BrandMark(),new StackPanel{Children={title,Small(T("ScreenBridge","LAN displays"))}});brand.Margin=new Thickness(8,0,0,17);
         Place(sidebar,brand,0,0);
@@ -143,10 +143,6 @@ sealed partial class ControllerWindow
         Place(sidebar,new ScrollViewer{Content=receiverRows,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled},0,4);
         Open(openSettings,"",ShowSettingsAsync);openSettings.Content=Line(Symbol("settings"),settingsLabel);settingsLabel.MaxWidth=117;
         Place(sidebar,Nav(openSettings),0,5);
-        var version=typeof(ControllerWindow).Assembly.GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute),false)
-            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion.Split('+')[0];
-        var footer=Small(T("本机控制端","Controller")+" · "+version);footer.Margin=new Thickness(7,3);footer.FontSize=11;ToolTip.SetTip(footer,footer.Text);
-        Place(sidebar,footer,0,6);
         Place(root,new Border{Background=Brush.Parse("#0D1B2F"),Child=sidebar,BorderThickness=new Thickness(0,0,1,0),BorderBrush=OutlineBrush},0,0);
         Place(root,workspace,1,0);
         AutomationProperties.SetName(allDisplays,T("全部显示器","All displays"));
@@ -154,11 +150,11 @@ sealed partial class ControllerWindow
         AutomationProperties.SetName(openSettings,T("设置与偏好","Settings"));
         resizeReceiverNavigation=()=>{
             var onLayout=topologyPage is not null && workspace.Content==topologyPage;
-            compactNavigation=(editingReceiver || onLayout) && root.Bounds.Width>0 && root.Bounds.Width<(chinese?934:1010);
+            compactNavigation=(editingReceiver || managingReceiver || receiverFilter!=null || onLayout) && root.Bounds.Width>0 && root.Bounds.Width<(chinese?934:1010);
             var navWidth=compactNavigation?66:192;
             if(root.ColumnDefinitions[0].Width.Value!=navWidth)root.ColumnDefinitions[0].Width=new GridLength(navWidth);
             sidebar.Margin=compactNavigation?new Thickness(6,12):new Thickness(11,13,11,14);
-            brand.Children[1].IsVisible=footer.IsVisible=receiverCount.IsVisible=!compactNavigation;
+            brand.Children[1].IsVisible=receiverCount.IsVisible=!compactNavigation;
             receiverHeader.Margin=compactNavigation?new Thickness(0,8,4,3):new Thickness(9,16,4,5);
             foreach(var b in new[]{allDisplays,openLayout,openSettings})
             {
@@ -173,7 +169,9 @@ sealed partial class ControllerWindow
         displayPage=BuildDashboardPage();
         settingsWorkspace=BuildReceiverWorkspace();
         settingsWorkspace.IsVisible=false;
-        dashboardPage=new Grid{Children={displayPage,settingsWorkspace}};
+        toolsWorkspace=BuildReceiverTools();
+        toolsWorkspace.IsVisible=false;
+        dashboardPage=new Grid{Children={displayPage,settingsWorkspace,toolsWorkspace}};
         workspace.Content=dashboardPage;
         RenderDashboard();
         return WindowFrame(root);
@@ -206,7 +204,7 @@ sealed partial class ControllerWindow
             var live=receiver is null?0:ConfirmedCount(receiver);
             var failed=receiver?.Outputs.Count(output=>output.Retryable)??0;
             view.Status.Text=!entry.Paired?T("待配对","Unpaired"):receiver is null?T("读取中…","Reading…"):
-                !receiver.Online?T("离线或需检查","Check device"):receiver.Sleeping?T("跟随系统待机","Standby"):
+                !receiver.Online?T("离线或需检查","Check device"):receiver.Sleeping?T("跟随系统待机","Standby"):receiver.Tools?.Standby==true?T("屏幕待机","Display asleep"):
                 failed>0?T($"{failed} 路需处理",$"{failed} need attention"):live>0?T($"已连接 {live} 路",$"{live} connected"):
                 receiver.Outputs.Any(o=>o.Local && !o.Occupied && o.State=="rendering_unverified")?T("待确认画面","Awaiting picture"):
                 receiver.Outputs.Any(o=>o.Local && !o.Occupied && o.State is "starting" or "video_pairing")?T("正在连接","Connecting"):

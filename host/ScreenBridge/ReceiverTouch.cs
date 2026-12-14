@@ -11,6 +11,8 @@ internal sealed record ReceiverTouchBatch(string Epoch, ReceiverTouchFrame[]? Fr
 sealed partial class MainWindow
 {
     CancellationTokenSource? _touchRun;
+    BoxClient? _touchOwner;
+    BoxClient? _touchErrorOwner;
     volatile bool _touchUserStopped;
     string? _touchError;
     readonly RoundedButton _touchAccess = new() { Name = "ReceiverTouchPermission", AutoSize = true, MinimumSize = new Size(0,36) };
@@ -27,25 +29,40 @@ sealed partial class MainWindow
     internal void StopDesktopTouch()
     {
         _touchUserStopped = true;
+        _touchOwner = null;
         try { _touchRun?.Cancel(); }
         catch (ObjectDisposedException) { }
     }
 
-    internal async Task StartDesktopTouchAsync(BoxClient client, CancellationToken cancellation)
+    internal async Task StartDesktopTouchAsync(BoxClient client, string[] expected, long? generation, CancellationToken cancellation)
     {
-        if (_touchRun is { IsCancellationRequested: false }) return;
-        SelectReceiver(client.Address.ToString());
-        var controller = _multi;
+        if (_touchRun is { IsCancellationRequested: false })
+            throw new InvalidOperationException(Text("另一台设备正使用触控，请先关闭。", "Stop touch on the other receiver first."));
+        var address = client.Address.ToString();
+        if (SelectedLayout == "mirror" || !_outputControllers.TryGetValue(address, out var controller))
+            throw new InvalidOperationException(Text("请先连接扩展屏。", "Connect an extended display first."));
         var targets = controller.TouchOutputs();
         if (client.TouchLeaseId is not { } lease || targets.Length == 0)
             throw new InvalidOperationException(Text("请先以扩展模式连接一块接收端显示器。", "First connect one receiver display in extend mode."));
         var receiverInfo = await client.Info(cancellation);
         if (!receiverInfo.TouchReturn)
             throw new InvalidOperationException(Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."));
+        if (!await controller.VerifyTouchCapturesAsync(targets,cancellation)) throw new BoxRequestException("DISPLAY_CHANGED");
+        var current = await client.Status(cancellation);
+        cancellation.ThrowIfCancellationRequested();
+        if (_touchRun is { IsCancellationRequested:false } || SelectedLayout=="mirror" || _windowsPower.Locked || _windowsPower.Asleep ||
+            current.HostDisplay is "locked" or "off" or "suspended" || _outputControllers.GetValueOrDefault(address)!=controller ||
+            current.DisplayGeneration != generation || client.TouchLeaseId != lease || _pairedReceivers.GetValueOrDefault(address) != client ||
+            !ReceiverTouchPolicy.Mapped(receiverInfo.Platform,current.Displays??[current.Display],expected) ||
+            !targets.Select(t=>t.Connector).SequenceEqual(expected) || !controller.TouchOutputs().SequenceEqual(targets) ||
+            targets.Any(t => current.Outputs?.Any(o => o.Connector == t.Connector && !o.Occupied && ReceiverTouchPolicy.Ready(receiverInfo.Platform,o.State) && string.IsNullOrEmpty(o.LastError)) != true))
+            throw new BoxRequestException("DISPLAY_CHANGED");
         _touchError = null;
+        _touchErrorOwner = null;
         _touchUserStopped = false;
         var stop = new CancellationTokenSource();
         _touchRun = stop;
+        _touchOwner = client;
         _touchAccess.Text = Text("关闭接收端触控", "Stop receiver touch");
         _ = RunTouchSessionAsync(client, controller, lease, targets, receiverInfo.TouchStream, stop);
     }
@@ -58,8 +75,9 @@ sealed partial class MainWindow
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException or System.Text.Json.JsonException)
         {
-            if (!_touchUserStopped && error is not OperationCanceledException)
+            if (ReferenceEquals(_touchRun,stop) && !_touchUserStopped && error is not OperationCanceledException)
             {
+                _touchErrorOwner = client;
                 _touchError = error is HttpRequestException
                     ? Text("触控回传已中断，请检查网络连接。", "Touch return stopped. Check the network connection.")
                     : error.Message;
@@ -68,7 +86,7 @@ sealed partial class MainWindow
         }
         finally
         {
-            if (ReferenceEquals(_touchRun, stop)) _touchRun = null;
+            if (ReferenceEquals(_touchRun, stop)) { _touchRun = null; _touchOwner = null; }
             stop.Dispose();
             if (!IsDisposed) _touchAccess.Text = Text("允许当前接收端触控", "Allow touch for the current receiver");
         }
@@ -91,6 +109,7 @@ sealed partial class MainWindow
 
         var stop = new CancellationTokenSource();
         _touchRun = stop;
+        _touchOwner = client;
         _touchAccess.Text = Text("关闭接收端触控", "Stop receiver touch");
         try
         {
@@ -101,12 +120,14 @@ sealed partial class MainWindow
                 else MessageBox.Show(this, Text("当前接收端版本没有触控回传。", "The current receiver version has no touch return."), Text("触控回传", "Touch return"));
                 return;
             }
+            if (!await controller.VerifyTouchCapturesAsync(targets,stop.Token) || !controller.TouchOutputs().SequenceEqual(targets))
+                throw new BoxRequestException("DISPLAY_CHANGED");
             await Task.WhenAll(targets.Select(target => RunTouchOutput(client, controller, lease, targets, target, receiverInfo.TouchStream, stop)));
         }
         catch (Exception error) when (error is HttpRequestException or OperationCanceledException or InvalidOperationException or IOException or System.Text.Json.JsonException) { }
         finally
         {
-            if (ReferenceEquals(_touchRun, stop)) _touchRun = null;
+            if (ReferenceEquals(_touchRun, stop)) { _touchRun = null; _touchOwner = null; }
             stop.Dispose();
             if (!IsDisposed) _touchAccess.Text = Text("允许当前接收端触控", "Allow touch for the current receiver");
         }
@@ -197,8 +218,9 @@ sealed partial class MainWindow
             }
         }
 
-        bool StillAuthorized() => !IsDisposed && !stop.IsCancellationRequested && !_windowsPower.Locked && !_windowsPower.Asleep &&
-            _client == client && client.TouchLeaseId == lease && controller.TouchOutputs().SequenceEqual(targets) && ReceiverTouchInjector.OnDefaultDesktop();
+        bool StillAuthorized() => !IsDisposed && !stop.IsCancellationRequested && !_windowsPower.Locked && !_windowsPower.Asleep && SelectedLayout!="mirror" &&
+            _touchOwner == client && ReferenceEquals(_touchRun, stop) && _pairedReceivers.GetValueOrDefault(client.Address.ToString()) == client &&
+            client.TouchLeaseId == lease && controller.TouchOutputs().SequenceEqual(targets) && ReceiverTouchInjector.OnDefaultDesktop();
     }
 }
 
@@ -279,8 +301,8 @@ internal sealed class ReceiverTouchInjector : IDisposable
     }
 
     internal static Point Map(Rectangle bounds,int x,int y) => new(
-        bounds.Left + (int)((long)x * (bounds.Width - 1) / 65535),
-        bounds.Top + (int)((long)y * (bounds.Height - 1) / 65535));
+        bounds.Left + (int)(((long)x * (bounds.Width - 1) + 32767) / 65535),
+        bounds.Top + (int)(((long)y * (bounds.Height - 1) + 32767) / 65535));
 
     static PointerTypeInfo Event(int id,Point point,uint flags) => new()
     {

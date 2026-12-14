@@ -38,7 +38,6 @@ sealed partial class ControllerWindow
     Control BuildDashboardPage()
     {
         var page=new Grid{Margin=new Thickness(20,12,20,14),RowDefinitions=new RowDefinitions("Auto,*,Auto,Auto,Auto"),RowSpacing=5};
-        var header=new Grid{ColumnDefinitions=new ColumnDefinitions("*,Auto"),RowDefinitions=new RowDefinitions("Auto,Auto"),ColumnSpacing=8,RowSpacing=6,Margin=new Thickness(0,0,0,6)};
         var heading=new StackPanel{Spacing=4,Children={dashboardTitle,dashboardSummary}};
         dashboardSummary.FontSize=13;
         Open(showAll,T("查看全部","All displays"),()=>NavigateAsync(null));Quiet(showAll);
@@ -47,19 +46,9 @@ sealed partial class ControllerWindow
         Open(disconnectReceiver,T("断开此设备","Disconnect device"),DisconnectCurrentAsync);
         Open(connectReceiver,T("连接此设备","Connect device"),ConnectDeviceAsync);
         Open(addDevice,T("＋ 添加接收端","＋ Add receiver"),()=>ShowAddReceiverAsync());
-        displayTabs=ReceiverTabs(false);
-        var actions=Buttons(showAll,refreshAll,disconnectReceiver,connectReceiver,addDevice,displayTabs);
-        actions.VerticalAlignment=VerticalAlignment.Center;
-        Place(header,heading,0,0);Place(header,actions,1,0);
-        void HeaderLayout()
-        {
-            var w=header.Bounds.Width;
-            var stacked=w<(receiverFilter!=null?(chinese?810:965):650);
-            actions.MaxWidth=stacked?Math.Max(260,w):chinese?530:670;
-            Grid.SetColumn(actions,stacked?0:1);Grid.SetRow(actions,stacked?1:0);Grid.SetColumnSpan(actions,stacked?2:1);
-            Grid.SetColumnSpan(heading,stacked?2:1);
-        }
-        header.SizeChanged+=(_,_)=>HeaderLayout();showAll.PropertyChanged+=(_,e)=>{if(e.Property==IsVisibleProperty)HeaderLayout();};
+        displayTabs=ReceiverTabs(ReceiverTab.Displays);
+        var header=ReceiverHeader(heading,Line(refreshAll,addDevice,displayTabs));
+        header.Margin=new Thickness(0,0,0,6);
         Place(page,header,0,0);
         Open(selectAvailable,T("全选本页","Select visible"),()=>ChangeVisibleAsync(true));Quiet(selectAvailable);
         Open(clearSelection,T("取消本页勾选","Clear visible"),()=>ChangeVisibleAsync(false));Quiet(clearSelection);
@@ -74,6 +63,17 @@ sealed partial class ControllerWindow
         changeHint.FontSize=12;
         changeHint.Text=T("勾选只修改本机方案。分区的连接和释放立即生效。","Selections edit this PC’s plan. Connect and Release act immediately.");
         displayPanel.Children.Add(changeHint);
+        Open(wakeShortcut,T("唤醒屏幕","Wake display"),()=>RunToolAsync("settings-wake"));
+        Open(touchShortcut,"",RequestTouchAsync);
+        var actions=new WrapPanel{ItemSpacing=6,LineSpacing=6};
+        Open(refreshDevice,T("刷新","Refresh"),()=>RunOperation(RefreshDashboardAsync));Quiet(refreshDevice);
+        foreach(var button in new[]{showAll,refreshDevice,wakeShortcut,touchShortcut,connectReceiver,disconnectReceiver})
+        {
+            button.FontSize=13;button.MinHeight=31;button.Padding=new Thickness(9,4);
+            actions.Children.Add(button);
+        }
+        deviceActions=actions;
+        displayPanel.Children.Add(actions);
         emptyTitle.TextWrapping=TextWrapping.Wrap;emptyAction.HorizontalAlignment=HorizontalAlignment.Center;
         Open(emptyAction,"",()=>{
             if (!devices.Any(entry => entry.Paired)) return ShowAddReceiverAsync();
@@ -171,7 +171,7 @@ sealed partial class ControllerWindow
             T($" · {screens} 块实体屏 · 本机已连接 {live} 路",$"  ·  {screens} {(screens==1?"display":"displays")}  ·  {live} local {(live==1?"stream":"streams")}")+
             (occupied>0?T($" · 他机占用 {occupied} 路",$"  ·  {occupied} in use by other PCs"):"");
         scopeHeading.Text=current==null?T("远端显示器","Remote displays"):T("此设备的显示器","Device displays");
-        showAll.IsVisible=current!=null;addDevice.IsVisible=current is null&&!first;refreshAll.IsVisible=!first;
+        deviceActions.IsVisible=showAll.IsVisible=current!=null;addDevice.IsVisible=refreshAll.IsVisible=current is null&&!first;
         displayTabs.IsVisible=receiverOptions.IsVisible=current?.Paired==true || current!=null&&!OperatingSystem.IsWindows();
         disconnectReceiver.IsVisible=current!=null && scoped.FirstOrDefault()?.Requested==true;
         disconnectReceiver.Content=live>0?T($"断开此设备 · {live} 路",$"Disconnect device ({live})"):T("断开此设备","Disconnect device");
@@ -195,6 +195,7 @@ sealed partial class ControllerWindow
         headerStats.IsVisible=meter.IsVisible=planItems.IsVisible=planTotals.IsVisible=powerOptions.IsVisible=planDivider.IsVisible=!first;
         UpdateCompactPanel();
         RenderReceiverNavigation();RenderPlan(entries,receivers);
+        RenderReceiverTools(current,scoped.FirstOrDefault());
         settingsLabel.Text=dashboard?.ClientUpdate==true?T("设置 · 有更新","Settings · Update"):dashboard?.ReceiverUpdates>0?T($"设置 · {dashboard.ReceiverUpdates} 台可更新",$"Settings · {dashboard.ReceiverUpdates} updates"):T("设置与偏好","Settings");
         dashboardStatus.Text=pendingRetry is {} retry?T($"正在重试 {retry.Address} 的失败画面…",$"Retrying a failed stream on {retry.Address}…"):dashboard?.Message;
         ToolTip.SetTip(dashboardStatus,dashboardStatus.Text);

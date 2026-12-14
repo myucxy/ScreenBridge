@@ -4,7 +4,7 @@
 
 [下载最新正式版](https://github.com/myucxy/ScreenBridge/releases/latest) · [全部版本](https://github.com/myucxy/ScreenBridge/releases) · [快速开始](#快速开始) · [分屏与多台电脑共享](#分屏与多台电脑共享)
 
-![屏桥 0.5.0 Windows 控制端，三台接收端同时提供四路扩展屏](docs/screenshots/windows-dashboard.png)
+![屏桥 Windows 控制端，三台接收端同时提供四路扩展屏](docs/screenshots/windows-dashboard.png)
 
 ## 下载哪个文件
 
@@ -49,7 +49,9 @@
 
 **虚拟屏被禁用，或主界面跑到看不见的屏幕上怎么办？** 点击连接可请求 Windows 启用随包驱动。若实体屏仍不是主屏，进入 Windows「设置 → 系统 → 屏幕」，选中实体屏并设为主显示器。选中窗口后可用 `Win + Shift + ← / →` 把它移回当前显示器。
 
-**如何开启触控？** 在「设置与偏好 → 设备与诊断」选择目标接收端，点「允许当前接收端触控」并确认。Android 支持分区触控。Windows 和 Debian 的分区触控能力以接收端提示为准。
+**如何开启触控？** 先用扩展模式连接，在左侧选中接收端，打开「连接与维护 → 允许触控」，核对目标后确认。也可以使用「显示器」页上的快捷按钮。本机一次只授权一台接收端。Android 支持本机占用的分区，Windows 和 Debian 支持符合条件的单个整屏。连接或映射变化后，请核对画面并重新授权。
+
+![连接与维护页面，显示本机上区、其他电脑占用的下区和允许触控按钮](docs/screenshots/windows-connection-tools.png)
 
 **如何升级？** 在控制端「设置与偏好 → 软件更新」检查版本。Android 接收端下载后按系统提示确认安装。Windows 便携接收端使用等待页的更新入口。使用新版分屏和共享功能时，建议同时升级控制端与接收端。
 

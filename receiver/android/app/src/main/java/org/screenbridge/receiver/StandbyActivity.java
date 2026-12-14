@@ -89,8 +89,11 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private int requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
     private boolean orientationFlippedOnce;
     private String lastRotation = "";
-    private float gestureX, gestureY;
-    private boolean edgeGesture;
+    private final ExitSwipe exitSwipe = new ExitSwipe();
+    private JSONArray pendingEdgeDown, pendingEdgeMove;
+    private final Runnable releaseEdgeHold = () -> {
+        if (pendingEdgeDown != null && exitSwipe.releaseHold()) flushEdgePress();
+    };
 
     @Override public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -519,20 +522,15 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     }
 
     @Override public boolean dispatchTouchEvent(MotionEvent event) {
-        float density = getResources().getDisplayMetrics().density;
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN -> {
-                gestureX = event.getX();
-                gestureY = event.getY();
-                float rightInset = getWindow().getDecorView().getWidth() - gestureX;
-                edgeGesture = rightInset >= 24 * density && rightInset <= 56 * density;
+                if (touchSurface != null) cancelTouch();
+                exitSwipe.begin(event.getX(), event.getY(),getWindow().getDecorView().getWidth(), getResources().getDisplayMetrics().density);
             }
-            case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> edgeGesture = false;
+            case MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_CANCEL -> exitSwipe.cancel();
+            case MotionEvent.ACTION_MOVE -> exitSwipe.move(event.getX(), event.getY());
             case MotionEvent.ACTION_UP -> {
-                boolean triggered = edgeGesture && gestureX - event.getX() > 52 * density &&
-                    Math.abs(gestureY - event.getY()) < 36 * density;
-                edgeGesture = false;
-                if (triggered) {
+                if (exitSwipe.finish(event.getX(), event.getY())) {
                     var cancel = MotionEvent.obtain(event);
                     cancel.setAction(MotionEvent.ACTION_CANCEL);
                     super.dispatchTouchEvent(cancel);
@@ -552,8 +550,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private boolean forwardTouch(MotionEvent event) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
-            cancelTouch();
-            if (edgeGesture || !foreground || !hasWindowFocus() || snapshot.covered() || exitDialog != null && exitDialog.isShowing()) return true;
+            if (!foreground || !hasWindowFocus() || snapshot.covered() || exitDialog != null && exitDialog.isShowing()) return true;
             if (connecting == null && insideSurface(surface, event)) {
                 touchSurface = surface;
                 touchPlayback = currentPlayback;
@@ -562,9 +559,9 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 touchPlayback = secondPlayback;
             }
             if (touchPlayback == null) return true;
-            if (snapshot.masked(touchPlayback)) { cancelTouch(); return true; }
+            if (snapshot.masked(touchPlayback)) { resetTouchTarget(); return true; }
             touchEpoch = snapshot.epochFor(touchPlayback);
-            if (touchEpoch.isEmpty()) { cancelTouch(); return true; }
+            if (touchEpoch.isEmpty()) { resetTouchTarget(); return true; }
             lastMoveSentMs = 0L;
         }
         if (touchEpoch.isEmpty()) return true;
@@ -589,6 +586,19 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 points.put(new JSONObject().put("id", event.getPointerId(index))
                     .put("x", Math.round(Math.min(1f, x / (width - 1)) * 65535))
                     .put("y", Math.round(Math.min(1f, y / (height - 1)) * 65535)));
+            }
+            if (action == MotionEvent.ACTION_DOWN && exitSwipe.pending()) {
+                pendingEdgeDown = points;
+                main.postDelayed(releaseEdgeHold, ExitSwipe.HOLD_MS);
+                return true;
+            }
+            if (pendingEdgeDown != null) {
+                if (action == MotionEvent.ACTION_UP && !insideSurface(touchSurface, event)) { cancelTouch(); return true; }
+                if (action == MotionEvent.ACTION_MOVE && exitSwipe.pending()) {
+                    pendingEdgeMove = points;
+                    return true;
+                }
+                if (!flushEdgePress()) return true;
             }
             if (action == MotionEvent.ACTION_MOVE) {
                 long now = android.os.SystemClock.uptimeMillis();
@@ -640,10 +650,29 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         pendingMovePoints = null;
     }
 
+    private boolean flushEdgePress() {
+        if (!foreground || !hasWindowFocus() || touchPlayback == null || snapshot.covered() || snapshot.masked(touchPlayback) ||
+                touchEpoch.isEmpty() || !touchEpoch.equals(snapshot.epochFor(touchPlayback)) || pendingTouch.get() >= 10) {
+            cancelTouch();
+            return false;
+        }
+        sendTouch(touchEpoch, pendingEdgeDown, false);
+        if (pendingEdgeMove != null) sendTouch(touchEpoch, pendingEdgeMove, false);
+        clearEdgePress();
+        return true;
+    }
+
+    private void clearEdgePress() {
+        main.removeCallbacks(releaseEdgeHold);
+        pendingEdgeDown = pendingEdgeMove = null;
+    }
+
     private void cancelTouch() {
+        exitSwipe.cancel();
         clearCoalescedMove();
         lastMoveSentMs = 0L;
-        if (!touchEpoch.isEmpty()) sendTouch(touchEpoch, new JSONArray(), true);
+        if (!touchEpoch.isEmpty() && pendingEdgeDown == null) sendTouch(touchEpoch, new JSONArray(), true);
+        clearEdgePress();
         resetTouchTarget();
     }
 

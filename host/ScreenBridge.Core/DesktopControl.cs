@@ -12,7 +12,30 @@ internal sealed record DesktopReceiver(string Address, string Fingerprint, strin
     DisplaySplitPlan? SavedSplit = null, string? SavedConnector = null, string? SavedEdid = null, DisplaySplitPlan[]? SavedPlans = null,
     int SplitWidth = 3840, int SplitHeight = 2160, int SplitBudget = 0, bool Online = false,
     ReceiverConfig? Config=null,long Generation=0,int? IdleSeconds=null,DisplayInfo[]? Published=null,
-    DisplayInfo[]? SplitDisplays=null,int SavedCount=0,string? Model=null,bool Sleeping=false);
+    DisplayInfo[]? SplitDisplays=null,int SavedCount=0,string? Model=null,bool Sleeping=false,
+    ReceiverTools? Tools=null);
+
+// Cheap, receiver-scoped fields on the normal dashboard snapshot. Reading the
+// tools page must never change the selected host or query the network.
+internal sealed record ReceiverTools(string? Version=null, bool UpdateAvailable=false, bool Updating=false,
+    bool WakeSupported=false, bool Standby=false, bool LegacyPower=false, bool CompatibilityModes=false,
+    bool Experimental=false, bool PerOutput=false, bool TouchSupported=false, bool TouchActive=false,
+    bool TouchBlocked=false, bool Busy=false, bool RepairRequired=false, string? TouchError=null);
+
+// Mirror receiver/touch_return.go. A desktop player can report a positioned
+// decoder without a presentation callback. That does not confirm playback.
+internal static class ReceiverTouchPolicy
+{
+    internal static bool Ready(string? platform, string state) => state=="streaming" ||
+        state=="rendering_unverified" && platform is "windows" or "linux";
+
+    internal static bool Mapped(string? platform, DisplayInfo[] panels, string[] connectors)
+    {
+        if (panels is not [{Active:true,LinkBad:false} panel] || connectors.Length==0) return false;
+        return connectors.Length==1 && connectors[0]==panel.Connector || platform=="android" &&
+            connectors.All(c=>c.StartsWith(panel.Connector+"~",StringComparison.Ordinal));
+    }
+}
 
 internal sealed record DesktopOutput(string Connector, string State, string? Error, bool Occupied,
     bool Retryable=false, Mode? WindowsMode=null, Mode? StreamMode=null, string? Decoder=null, bool Local=true)

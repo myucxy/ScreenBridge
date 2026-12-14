@@ -371,7 +371,21 @@ sealed partial class MainWindow
             savedCount=planned.Length;
             if(split is not {Length:>0})split=planned;
         }
-        return new DesktopReceiver(address, client.Fingerprint, KnownReceiverId(address), _receiverInfo.GetValueOrDefault(address)?.Platform,
+        var info = _receiverInfo.GetValueOrDefault(address);
+        var touchRunning = _touchRun is { IsCancellationRequested: false };
+        var tools = new ReceiverTools(
+            Version: info?.Version is { Length: > 0 } ver ? UpdateVersion.ReceiverVersionLabel(info.Platform, ver) : null,
+            UpdateAvailable: info?.StagedUpdate != null || HasNewerReceiverRelease(info), Updating: info?.Updating == true,
+            WakeSupported: info?.DisplayWake ?? (info?.Platform == "linux" && info.HostDisplayPower),
+            Standby: inventory?.PowerState == "standby" || inventory?.Outputs?.Any(o => !o.Occupied && o.PowerState is "standby" or "blackout" or "wake_failed") == true,
+            LegacyPower: info?.HostDisplayPower == true && inventory?.Config == null,
+            CompatibilityModes: info is { ExactOutputModes: false } && inventory?.Displays?.Any(d => d.Modes?.Any(m=>Math.Abs(m.Rate-75)<=0.2)==true)==true,
+            Experimental: preferences.Experimental, PerOutput: info?.OutputStreaming == true,
+            TouchSupported: info?.TouchReturn == true, TouchActive: touchRunning && _touchOwner == client,
+            TouchBlocked: touchRunning && _touchOwner != client,
+            Busy: inventory?.Usage is "busy" or "shared" or "owned" || inventory?.ExternalCast != null || client.HasLease,
+            RepairRequired: _repairReasons.ContainsKey(address), TouchError: _touchErrorOwner == client ? _touchError : null);
+        return new DesktopReceiver(address, client.Fingerprint, KnownReceiverId(address), info?.Platform,
             ReceiverSessionActive(client), inventory?.SplitPlayback == true, inventory is null ? [] : SplitParents(inventory),
             outputs,
             _repairReasons.GetValueOrDefault(address) is { } repair ? Error(repair) : controller?.Errors.Values.FirstOrDefault() ??
@@ -379,7 +393,7 @@ sealed partial class MainWindow
             preferences.UseSplit ? preferences.ActiveSplitPlan : null, selection?.Connector, selection?.Edid, preferences.SplitPlans,
             inventory?.SplitWidthLimit ?? 3840, inventory?.SplitHeightLimit ?? 2160, inventory?.SplitBudgetKbps ?? 0,
             online,inventory?.Config,inventory?.DisplayGeneration??0,inventory?.IdleSeconds,inventory?.Published,
-            split,savedCount,_receiverInfo.GetValueOrDefault(address)?.Hardware?.Model,inventory?.HostDisplay=="off");
+            split,savedCount,info?.Hardware?.Model,inventory?.HostDisplay is "off" or "suspended",tools);
     }
 
     internal async Task<DesktopReply> ExecuteDesktopCommand(DesktopCommand command, CancellationToken cancellation)
