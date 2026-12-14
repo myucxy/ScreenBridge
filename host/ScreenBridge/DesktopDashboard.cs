@@ -82,10 +82,14 @@ sealed partial class MainWindow
         var windowsMode = _outputControllers.GetValueOrDefault(row.Address)?.ReadWindowsMode(display.Connector, useCache: true);
         var windows = windowsMode is { Width: > 0, Height: > 0 }
             ? $"{windowsMode.Width} × {windowsMode.Height} · {windowsMode.Rate:0.##} Hz" : Text("未读取", "Unavailable");
-        var output = _inventories.GetValueOrDefault(row.Address)?.Outputs?.FirstOrDefault(item => item.Connector == display.Connector);
+        var output = row.Online && !row.NeedsRepair && OwnsOutput(row.Address, display.Connector)
+            ? _inventories.GetValueOrDefault(row.Address)?.Outputs?.FirstOrDefault(item => item.Connector == display.Connector && !item.Occupied && item.State != "in_use")
+            : null;
         return string.Join('\n', new[] { $"{row.Address} · {row.DisplayLabel}", row.OutputTooltip,
             $"{Text("实际输出", "Current output")} {row.OutputText.Replace('\n', ' ')}",
-            $"{Text("Windows 虚拟屏", "Windows virtual display")} {windows}", output?.Codec, output?.Decoder }.Where(text => !string.IsNullOrWhiteSpace(text)));
+            $"{Text("Windows 虚拟屏", "Windows virtual display")} {windows}", output?.Codec, output?.Decoder,
+            output?.StreamProfile is { BitrateKbps: > 0 } stream ? FormattableString.Invariant($"{stream.BitrateKbps / 1000.0:0.##} Mbps") : null,
+            output is { ConnectMs: > 0 } ? $"{Text("连接耗时", "Connection")} {output.ConnectMs} ms" : null }.Where(text => !string.IsNullOrWhiteSpace(text)));
     }
 
     async Task<DesktopReply> ExecuteDesktopDashboardCommand(DesktopCommand command, CancellationToken cancellation)

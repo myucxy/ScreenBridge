@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -55,7 +57,7 @@ func (p *androidPlayback) reset() error {
 	if err := os.MkdirAll(p.dir, 0700); err != nil {
 		return err
 	}
-	for _, name := range []string{"request", "report", "ready"} {
+	for _, name := range []string{"request", "report", "ready", "stats", "stats.pending"} {
 		if err := os.Remove(p.path(name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
@@ -146,6 +148,7 @@ func (a *Agent) startAndroidOutputLocked(owner, peerAddr string, in outputReques
 		owner:        owner, peer: peer.Unmap().String(),
 		request: in, display: display, done: done,
 		androidPlayer: p,
+		startedAt:     time.Now(),
 		covered:       previous != nil && previous.owner == owner && previous.covered,
 		cancel: func() {
 			if p.request.ID == request.ID {
@@ -234,6 +237,8 @@ func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {
 			case "first_frame":
 				if session.State == "starting" && !reported.After(worker.deadline) {
 					session.State = "streaming"
+					session.Codec, session.Decoder = "H.264", "MediaCodec"
+					session.ConnectMs = max(int64(1), reported.Sub(session.startedAt).Milliseconds())
 					session.covered = false
 				}
 			case "paired":
@@ -288,14 +293,65 @@ func (a *Agent) refreshAndroidPlaybackLocked(now time.Time) {
 	}
 }
 
+// Poll each slot on the existing refresh tick. Statistics are independent of
+// control reports, so a late sample can never hide a failure or confirm video.
+type androidStats struct {
+	ID    string       `json:"id"`
+	Stats *OutputStats `json:"stats"`
+}
+
+func (p *androidPlayback) readStats() (results []androidStats) {
+	for ; p != nil; p = p.secondary {
+		var sample androidStats
+		stamp, ok := p.readPlaybackFile("stats", 1024, &sample)
+		s := sample.Stats
+		if !ok || sample.ID == "" || s == nil || stamp.After(time.Now()) || s.PacerDropped < 0 || s.IDRRequests == nil || *s.IDRRequests < 0 ||
+			s.ReceivedFPS < 0 || s.DecodedFPS < 0 || s.RenderedFPS < 0 || max(s.ReceivedFPS, s.DecodedFPS, s.RenderedFPS) > 240 ||
+			s.NetworkDropped != nil && *s.NetworkDropped < 0 ||
+			s.AvgDecodeMs != nil && (*s.AvgDecodeMs < 0 || *s.AvgDecodeMs > 10000) ||
+			s.AvgRenderMs != nil && (*s.AvgRenderMs < 0 || *s.AvgRenderMs > 10000) {
+			continue
+		}
+		s.observed = stamp
+		results = append(results, sample)
+	}
+	return results
+}
+
+func (a *Agent) applyAndroidStatsLocked(samples []androidStats) {
+	for _, s := range a.outputs {
+		if s.androidPlayer == nil || s.cancel == nil || s.State != "streaming" {
+			continue
+		}
+		for _, sample := range samples {
+			if sample.ID == s.androidPlayer.request.ID {
+				s.Stats = sample.Stats
+			}
+		}
+	}
+}
+
 func (p *androidPlayback) readReport(report *androidPlaybackReport) (time.Time, bool) {
-	file, err := os.Open(p.path("report"))
+	return p.readPlaybackFile("report", 256, report)
+}
+
+func (p *androidPlayback) readPlaybackFile(name string, limit int64, target any) (time.Time, bool) {
+	file, err := os.Open(p.path(name))
 	if err != nil {
 		return time.Time{}, false
 	}
 	defer file.Close()
 	info, err := file.Stat()
-	if err != nil || info.Size() > 256 || json.NewDecoder(file).Decode(report) != nil {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > limit {
+		return time.Time{}, false
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || int64(len(data)) > limit {
+		return time.Time{}, false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(target) != nil || decoder.Decode(new(any)) != io.EOF {
 		return time.Time{}, false
 	}
 	return info.ModTime(), true

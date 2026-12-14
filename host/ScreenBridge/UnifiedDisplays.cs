@@ -166,7 +166,8 @@ sealed partial class MainWindow
                     var canCheck = !needsRepair && !busy && !isOccupied && !blocked && outputStreaming && SelectedLayout == "extend" && status?.Config?.Rotating!=display.Connector;
                     var pendingAdd = isChecked && !running && online && canCheck && !display.LinkBad;
 
-                    var mode = remote?.StreamProfile is { } prof ? new Mode(prof.Width, prof.Height, prof.Fps) : display.Preferred ?? display.Current;
+                    var stream = online && !isOccupied && OwnsOutput(address, display.Connector) ? remote?.StreamProfile : null;
+                    var mode = stream is { } prof ? new Mode(prof.Width, prof.Height, prof.Fps) : display.Preferred ?? display.Current;
                     var physical = display.Current;
                     var native = display.Native ?? display.Preferred ?? physical;
                     var compatible = display.Active && native is { Width: > 0, Height: > 0 } && (physical.Width != native.Width || physical.Height != native.Height);
@@ -175,7 +176,7 @@ sealed partial class MainWindow
                         : "—";
 
                     var dpi = Profiles.RecommendDpi(display, new Profile(mode.Width, mode.Height, (int)Math.Round(mode.Rate), 0));
-                    var streamTip = remote?.StreamProfile is null ? "" : Text($"串流 {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz", $"Stream {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz");
+                    var streamTip = stream is null ? "" : Text($"串流 {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz", $"Stream {mode.Width} × {mode.Height} @ {mode.Rate:0.##} Hz");
                     if (regions.Length > 0)
                         streamTip = string.Join("\n", regions.Select(region => Text($"分区 {region.Number} · ", $"Region {region.Number} · ") +
                             $"{region.Current.Width} × {region.Current.Height} @ {region.Current.Rate:0.##} fps"));

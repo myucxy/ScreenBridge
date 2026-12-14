@@ -35,35 +35,36 @@ type outputRequest struct {
 }
 
 type outputStatus struct {
-	Connector  string   `json:"connector"`
-	State      string   `json:"state"`
-	Profile    *Profile `json:"stream_profile,omitempty"`
-	LastError  string   `json:"last_error,omitempty"`
-	Codec      string   `json:"codec,omitempty"`
-	Decoder    string   `json:"decoder,omitempty"`
-	ConnectMs  int64    `json:"connect_ms,omitempty"`
-	Occupied   bool     `json:"occupied,omitempty"`
-	PowerState string   `json:"power_state,omitempty"`
+	Stats      *OutputStats `json:"stats,omitempty"`
+	Connector  string       `json:"connector"`
+	State      string       `json:"state"`
+	Profile    *Profile     `json:"stream_profile,omitempty"`
+	LastError  string       `json:"last_error,omitempty"`
+	Codec      string       `json:"codec,omitempty"`
+	Decoder    string       `json:"decoder,omitempty"`
+	ConnectMs  int64        `json:"connect_ms,omitempty"`
+	Occupied   bool         `json:"occupied,omitempty"`
+	PowerState string       `json:"power_state,omitempty"`
 }
 
 type outputSession struct {
 	androidPlayer *androidPlayback
 	outputStatus
-	owner          string
-	peer           string
-	leaseID        string
-	request        outputRequest
-	display        Display
-	parent         Display
-	placementID    string
-	cancel         context.CancelFunc
-	done           <-chan struct{}
-	timer          *time.Timer
-	restorePairing func()
+	owner            string
+	peer             string
+	leaseID          string
+	request          outputRequest
+	display          Display
+	parent           Display
+	placementID      string
+	cancel           context.CancelFunc
+	done             <-chan struct{}
+	timer            *time.Timer
+	restorePairing   func()
 	playerPID        int
-	fallbackCompat   bool
-	retryFPS          int
+	retryFPS         int
 	covered          bool
+	canFallback      bool
 	expectFirstFrame bool
 	startedAt        time.Time
 }
@@ -174,7 +175,11 @@ func (a *Agent) outputSnapshotLocked() []outputStatus {
 	statuses := make([]outputStatus, 0, len(a.outputs))
 	now := time.Now()
 	for _, session := range a.outputs {
-		statuses = append(statuses, a.outputStatusLocked(session, now))
+		// The ordering/configuration snapshot is also persisted by the local shell.
+		// Attach volatile windows only to the requesting player's owner view.
+		status := a.outputStatusLocked(session, now)
+		status.Stats = nil
+		statuses = append(statuses, status)
 	}
 	slices.SortFunc(statuses, func(l, r outputStatus) int { return strings.Compare(l.Connector, r.Connector) })
 	return statuses
@@ -182,8 +187,10 @@ func (a *Agent) outputSnapshotLocked() []outputStatus {
 
 func (a *Agent) outputStatusLocked(session *outputSession, now time.Time) outputStatus {
 	status := session.outputStatus
+	status.Stats = status.Stats.live(now)
 	if status.State == "placing" || session.retryFPS != 0 {
 		status.State = "starting"
+		status.Stats = nil
 	}
 	sleep := a.sleepingOutputs[session.Connector]
 	switch {
@@ -237,7 +244,7 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 		session.restorePairing = nil
 	}
 	session.State, session.LastError, session.Profile, session.retryFPS = "waiting_host", code, nil, 0
-	session.Codec, session.Decoder, session.ConnectMs = "", "", 0
+	session.Codec, session.Decoder, session.ConnectMs, session.Stats = "", "", 0, nil
 }
 
 func (a *Agent) coverOwnerOutputsLocked(owner string) {
@@ -524,12 +531,10 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			if a.desktopFirstFramePlayer != "" && a.desktopFirstFramePlayer == a.outputPlayer() {
 				receipt = newFirstFrameReceipt(effectiveProfile.Width, effectiveProfile.Height)
 				cmd.Env = append(cmd.Env, receipt.environment)
-				if a.adaptivePlayback() && in.Profile.FPS > 30 {
-					id := strings.TrimPrefix(receipt.environment, firstFrameReceiptEnv)
-					cmd.Env = append(cmd.Env, "SCREENBRIDGE_STATS_ID="+id)
-					monitor = rateMonitor{marker: videoStatsPrefix + id + " ", fps: effectiveProfile.FPS, started: time.Now()}
-				}
 			}
+			var statsEnv string
+			monitor, statsEnv = newRateMonitor(effectiveProfile.FPS)
+			cmd.Env = append(cmd.Env, statsEnv)
 			output := placement
 			if placement.Parent != "" {
 				cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_REGION_RECT=%d,%d,%d,%d", placement.X, placement.Y, placement.Current.Width, placement.Current.Height))
@@ -559,7 +564,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	session := &outputSession{
 		outputStatus: outputStatus{Connector: in.Connector, State: state},
 		owner:        owner, peer: peer, leaseID: leaseID,
-		request: in, display: display, parent: parent, placementID: placementID, cancel: cancel, done: done, fallbackCompat: fallbackCompat,
+		request: in, display: display, parent: parent, placementID: placementID, cancel: cancel, done: done,
 		expectFirstFrame: receipt.marker != "",
 		startedAt:        time.Now(),
 	}
@@ -568,6 +573,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	}
 	if !pairing {
 		session.Profile = &effectiveProfile
+		session.canFallback = !fallbackCompat && (a.platformPlayer != "" || linuxVideoCodec(a.effectiveHardwareProfile()) != "H.264")
 		if a.platformPlayer != "" {
 			session.playerPID = cmd.Process.Pid
 		}
@@ -589,7 +595,9 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		ready, presented := false, false
 		for scanner.Scan() {
 			line := scanner.Text()
+			complete := ready && (receipt.marker == "" || presented)
 			if strings.HasPrefix(line, videoStatsPrefix) {
+				a.recordWindow(session, &monitor, line, time.Now(), complete)
 				continue // Never persist session-specific statistics receipts.
 			}
 			if receipt.matches(line) {
@@ -597,7 +605,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 				line = "ScreenBridge first video frame submitted to the display window"
 			}
 			a.appendPlayerLog(logPrefix + line)
-			if pairing {
+			if pairing || complete {
 				continue
 			}
 			if !ready && (strings.Contains(line, "Please open Moonlight to pair") || strings.Contains(line, "未配对")) {
@@ -616,7 +624,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 					session.State = "rendering_unverified"
 					if evidence.codec != "" {
 						session.Codec = evidence.codec
-					} else if fallbackCompat || (a.platformPlayer == "" && !a.effectiveHardwareProfile().HasCodec("HEVC")) {
+					} else if !session.canFallback {
 						session.Codec = "H.264"
 					}
 					if evidence.decoder != "" {
@@ -641,28 +649,6 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 					a.publishLocked()
 				}
 				a.mu.Unlock()
-			}
-			if ready && (receipt.marker == "" || presented) {
-				// Process one stats window per second off-lock, not each video frame.
-				for scanner.Scan() {
-					line := scanner.Text()
-					if !strings.HasPrefix(line, videoStatsPrefix) {
-						a.appendPlayerLog(logPrefix + line)
-						continue
-					}
-					now := time.Now()
-					reduce, stable := monitor.sample(line, now)
-					if reduce || stable {
-						a.mu.Lock()
-						if reduce {
-							a.reduceRateLocked(session, "sustained decoder or renderer overload")
-						} else {
-							a.rememberRateLocked(session, now)
-						}
-						a.mu.Unlock()
-					}
-				}
-				return
 			}
 		}
 	}()
@@ -697,25 +683,8 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		} else if pairing && session.restorePairing == nil {
 			restoreBackup()
 		}
-		// Controlled single-attempt fallback for Win64 HEVC/4:4:4 or Linux modern HEVC startup failure:
-		// retry once with safe H.264 4:2:0 decode inside the same lease and display binding.
-		canFallback := a.platformPlayer != "" || a.effectiveHardwareProfile().HasCodec("HEVC")
-		ownerLease := a.leaseForOwnerLocked(owner)
-		if !pairing && canFallback && !session.fallbackCompat && session.State == "starting" && code == "PLAYER_EXIT" &&
-			ownerLease != nil && ownerLease.Explicit && !ownerLease.Expired(time.Now()) && ownerLease.ID == leaseID {
-			actual, ok := a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
-			if ok && in.Generation == a.status.Generation {
-				a.appendPlayerLog(logPrefix + "auto-fallback to H.264 4:2:0 decode")
-				if session.timer != nil {
-					session.timer.Stop()
-					session.timer = nil
-				}
-				session.cancel = nil
-				if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true, 0); err == nil {
-					a.publishLocked()
-					return
-				}
-			}
+		if a.retryOutputCompatLocked(session, code) {
+			return
 		}
 		a.stopOutputLocked(session, code)
 		a.updatePowerLocked()
@@ -737,19 +706,8 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 					code = "VIDEO_PAIR_REQUIRED"
 				}
 			}
-			// Share single-attempt Win64 H.264 4:2:0 fallback on first-frame timeout as well as early exit.
-			ownerLease := a.leaseForOwnerLocked(owner)
-			if !pairing && a.platformPlayer != "" && !session.fallbackCompat && code == "FIRST_FRAME_TIMEOUT" &&
-				ownerLease != nil && ownerLease.Explicit && !ownerLease.Expired(time.Now()) && ownerLease.ID == leaseID {
-				actual, ok := a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
-				if ok && in.Generation == a.status.Generation {
-					a.appendPlayerLog(logPrefix + "Win64 first-frame timeout; auto-fallback to H.264 4:2:0 hardware decode")
-					a.stopOutputLocked(session, "")
-					if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true, 0); err == nil {
-						a.publishLocked()
-						return
-					}
-				}
+			if a.retryOutputCompatLocked(session, code) {
+				return
 			}
 			restoreLegacy := pairing && session.restorePairing == nil
 			a.stopOutputLocked(session, code)
@@ -762,6 +720,35 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		}
 	})
 	return nil
+}
+
+// Only an unconfirmed original player can retry. The compatibility player is
+// created with canFallback=false, even if it exits before its first frame.
+func (a *Agent) retryOutputCompatLocked(s *outputSession, code string) bool {
+	if !s.canFallback || a.outputs[s.Connector] != s || s.cancel == nil || s.retryFPS != 0 ||
+		(s.State != "starting" && s.State != "rendering_unverified") ||
+		(code != "PLAYER_EXIT" && code != "FIRST_FRAME_TIMEOUT") || a.status.Generation != s.request.Generation {
+		return false
+	}
+	lease := a.leaseForOwnerLocked(s.owner)
+	if lease == nil || !lease.Explicit || lease.Expired(time.Now()) || !lease.Matches(s.owner, s.peer, s.leaseID, false) {
+		return false
+	}
+	actual, ok := a.resolveOutput(a.status.Displays, s.owner, s.Connector, s.request.EDID)
+	if !ok || !sameOutputGeometry(actual, s.display) {
+		return false
+	}
+	s.canFallback = false
+	a.stopOutputLocked(s, "")
+	if lease.Expired(time.Now()) {
+		return false
+	}
+	a.appendPlayerLog(fmt.Sprintf("[%s:%d] %s: auto-fallback to H.264 4:2:0 decode", s.Connector, s.request.VideoPort, code))
+	if err := a.startOutputWithFallbackLocked(s.owner, s.peer, s.leaseID, s.request, actual, "", true, 0); err != nil {
+		return false
+	}
+	a.publishLocked()
+	return true
 }
 
 func (a *Agent) finishOutputPlacementLocked(session *outputSession) {
@@ -777,12 +764,15 @@ func (a *Agent) finishOutputPlacementLocked(session *outputSession) {
 			a.mu.Lock()
 			defer a.mu.Unlock()
 			if a.outputs[connector] == session && session.State == "rendering_unverified" && session.cancel != nil {
-				if a.reduceRateLocked(session, "decoded but no first frame") {
+				if a.adaptivePlayback() && session.Profile != nil && session.Profile.FPS > 30 && a.reduceRateLocked(session, "decoded but no first frame") {
 					return
 				}
 				code := session.LastError
 				if code == "" {
 					code = "FIRST_FRAME_TIMEOUT"
+				}
+				if a.retryOutputCompatLocked(session, code) {
+					return
 				}
 				a.stopOutputLocked(session, code)
 				a.updatePowerLocked()
@@ -952,6 +942,21 @@ func streamArguments(videoHost string, profile Profile, isWindows bool, fallback
 	return streamArgumentsWithHardware(videoHost, profile, isWindows, defaultLinuxHardwareProfile(), fallbackCompat)
 }
 
+func linuxVideoCodec(hw HardwareProfile) string {
+	if !hw.HardwareDecode || hw.LegacyIntelXorg || strings.EqualFold(hw.VAAPIDriver, "i965") ||
+		isCherryViewOrWyse3040(nil, hw.Model) || strings.Contains(strings.ToLower(hw.Model), "cherryview") {
+		return "H.264"
+	}
+	if hw.HasCodec("AV1") {
+		return "auto"
+	}
+	// Qt's auto mode only deprioritizes AV1. FORCE_HEVC excludes it entirely.
+	if hw.HasCodec("HEVC") {
+		return "HEVC"
+	}
+	return "H.264"
+}
+
 func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bool, hw HardwareProfile, fallbackCompat bool) []string {
 	decoder := "hardware"
 	if !isWindows && !hw.HardwareDecode {
@@ -964,14 +969,17 @@ func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bo
 	args := []string{"stream", videoHost, "Desktop", "--resolution", fmt.Sprintf("%dx%d", profile.Width, profile.Height),
 		"--fps", strconv.Itoa(profile.FPS), "--bitrate", strconv.Itoa(bitrate),
 		"--video-decoder", decoder, "--display-mode", "fullscreen", "--capture-system-keys", "never", "--audio-on-host", "--no-game-optimization"}
+	if profile.PerformanceOverlay {
+		args = append(args, "--performance-overlay")
+	} else {
+		args = append(args, "--no-performance-overlay")
+	}
 	if !isWindows {
-		if fallbackCompat || !hw.HardwareDecode || !hw.HasCodec("HEVC") {
-			// Legacy i965 (e.g. Wyse 3040 Cherry Trail), software decode, and fallback stay strictly locked to H.264 8-bit 4:2:0.
-			args = append(args, "--video-codec", "H.264", "--no-yuv444", "--no-hdr")
-		} else {
-			// Modern Debian GPUs with probed HEVC VLD (e.g. Intel iHD / AMD radeonsi) allow auto H.264/HEVC negotiation.
-			args = append(args, "--video-codec", "auto", "--no-yuv444", "--no-hdr")
+		codec := linuxVideoCodec(hw)
+		if fallbackCompat {
+			codec = "H.264"
 		}
+		args = append(args, "--video-codec", codec, "--no-yuv444", "--no-hdr")
 		if profile.QualityMode == "low_latency" {
 			args = append(args, "--no-vsync", "--no-frame-pacing")
 		}
@@ -981,9 +989,9 @@ func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bo
 		args = append(args, "--video-codec", "H.264", "--no-yuv444", "--no-hdr")
 		return args
 	}
-	// Win64 receiver allows HEVC 4:2:0 negotiation via auto (host advertises H.264/HEVC, AV1 disabled)
+	// Win64 uses Qt hardware-only SDR negotiation (H.264, HEVC, AV1)
 	// and optional YUV 4:4:4 in sharp_text mode with single-attempt automatic fallback above.
-	args = append(args, "--video-codec", "auto")
+	args = append(args, "--video-codec", "auto", "--no-hdr")
 	switch profile.QualityMode {
 	case "sharp_text":
 		args = append(args, "--yuv444")

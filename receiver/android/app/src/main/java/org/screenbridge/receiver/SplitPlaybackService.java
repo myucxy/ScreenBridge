@@ -16,6 +16,7 @@ public final class SplitPlaybackService extends Service {
     static final int START = 1;
     static final int STOP = 2;
     static final int REPORT = 3;
+    static final int STATS = 4;
     private PlaybackBackend player;
     private final Messenger commands = new Messenger(new Handler(Looper.getMainLooper(), this::handleCommand));
 
@@ -51,17 +52,18 @@ public final class SplitPlaybackService extends Service {
         try {
             var playback = ControlAgent.parsePlayback(new org.json.JSONObject(data.getString("request", "")));
             if (playback != null && id.equals(playback.id()) && (playback.pairing() || surface != null && surface.isValid())) {
-                player.start(playback, surface, result -> reply(target, id, result));
+                player.start(playback, surface, result -> reply(target, id, REPORT, result),
+                    window -> reply(target, id, STATS, window.toString()));
                 return true;
             }
         } catch (org.json.JSONException ignored) { }
         if (surface != null) surface.release();
-        reply(target, id, "failed");
+        reply(target, id, REPORT, "failed");
         return true;
     }
 
-    private static void reply(Messenger target, String id, String result) {
-        Message message = Message.obtain(null, REPORT);
+    private static void reply(Messenger target, String id, int what, String result) {
+        Message message = Message.obtain(null, what);
         Bundle data = new Bundle();
         data.putString("id", id);
         data.putString("result", result);

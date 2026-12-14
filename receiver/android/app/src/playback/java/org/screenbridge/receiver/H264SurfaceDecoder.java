@@ -6,7 +6,7 @@ import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Handler;
-import android.os.Looper;
+import android.os.HandlerThread;
 import android.view.Surface;
 
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
@@ -14,6 +14,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 final class H264SurfaceDecoder extends VideoDecoderRenderer {
     private static final String AVC = MediaFormat.MIMETYPE_VIDEO_AVC;
@@ -25,14 +26,18 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
     private static final long CRITICAL_INPUT_WAIT_US = 25_000L;
     private static final long IDR_COOLDOWN_MS = 500L;
     private MediaCodec codec;
+    private HandlerThread frameThread;
     private Thread drain;
     private volatile boolean running;
     private volatile boolean waitingForIdr;
     private long previousTimestamp;
     private long lastIdrRequestMs;
     private long renderedFrames;
-    private long droppedFrames;
-    private long idrRequests;
+    private final AtomicLong droppedFrames = new AtomicLong();
+    private final AtomicLong idrRequests = new AtomicLong();
+    private final VideoStats stats = new VideoStats();
+
+    VideoStats.Window sample() { return stats.sample(System.nanoTime(), droppedFrames.get(), idrRequests.get()); }
 
     H264SurfaceDecoder(Surface surface, Runnable onFrame, Runnable onFailure) {
         this.surface = surface;
@@ -41,8 +46,8 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
     }
 
     long getRenderedFrames() { return renderedFrames; }
-    long getDroppedFrames() { return droppedFrames; }
-    long getIdrRequests() { return idrRequests; }
+    long getDroppedFrames() { return droppedFrames.get(); }
+    long getIdrRequests() { return idrRequests.get(); }
 
     static String findDecoder(int width, int height, double rate) {
         var decoder = findCapability(width, height, rate);
@@ -131,14 +136,17 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
                 return -1;
             }
             codec = configureWithFallback(name, width, height);
+            frameThread = new HandlerThread("ScreenBridge H.264 presentation");
+            frameThread.start();
             codec.setOnFrameRenderedListener((instance, time, nanoTime) -> {
-                if (running && presented.compareAndSet(false, true)) onFrame.run();
-            }, new Handler(Looper.getMainLooper()));
+                if (!running || instance != codec) return;
+                stats.rendered(time, nanoTime);
+                if (presented.compareAndSet(false, true)) onFrame.run();
+            }, new Handler(frameThread.getLooper()));
             codec.start();
             return 0;
         } catch (IOException | RuntimeException error) {
-            if (codec != null) codec.release();
-            codec = null;
+            cleanup();
             onFailure.run();
             return -1;
         }
@@ -148,22 +156,28 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
         running = true;
         drain = new Thread(() -> {
             var info = new MediaCodec.BufferInfo();
+            var nextInfo = new MediaCodec.BufferInfo();
             try {
                 while (running) {
                     int latestIndex = codec.dequeueOutputBuffer(info, 10_000);
                     if (latestIndex < 0) continue;
                     boolean latestHasData = info.size != 0;
+                    long pts = info.presentationTimeUs;
                     // Non-blocking drain: drop superseded queued frames and render only the newest decoded frame.
                     while (running) {
-                        var nextInfo = new MediaCodec.BufferInfo();
                         int nextIndex = codec.dequeueOutputBuffer(nextInfo, 0);
                         if (nextIndex < 0) break;
+                        if (latestHasData) {
+                            stats.decoded(pts, System.nanoTime(), false);
+                            droppedFrames.incrementAndGet();
+                        }
                         codec.releaseOutputBuffer(latestIndex, false);
-                        if (latestHasData) droppedFrames++;
+                        pts = nextInfo.presentationTimeUs;
                         latestIndex = nextIndex;
                         latestHasData = nextInfo.size != 0;
                     }
                     boolean render = running && latestHasData;
+                    if (render) stats.decoded(pts, System.nanoTime(), true);
                     codec.releaseOutputBuffer(latestIndex, render);
                     if (render) renderedFrames++;
                 }
@@ -181,13 +195,14 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
             return MoonBridge.DR_NEED_IDR;
         }
         boolean isConfig = type != MoonBridge.BUFFER_TYPE_PICDATA;
+        if (!isConfig) stats.received(System.nanoTime());
         boolean isIdr = !isConfig && frameType == MoonBridge.FRAME_TYPE_IDR;
         if (waitingForIdr && !isConfig && !isIdr) {
             // Never feed P-frames after a dropped reference frame; wait cleanly for the next IDR with cooldown.
             long now = android.os.SystemClock.uptimeMillis();
             if (now - lastIdrRequestMs >= IDR_COOLDOWN_MS) {
                 lastIdrRequestMs = now;
-                idrRequests++;
+                idrRequests.incrementAndGet();
                 return MoonBridge.DR_NEED_IDR;
             }
             return MoonBridge.DR_OK;
@@ -204,7 +219,7 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
                 long now = android.os.SystemClock.uptimeMillis();
                 if (now - lastIdrRequestMs >= IDR_COOLDOWN_MS) {
                     lastIdrRequestMs = now;
-                    idrRequests++;
+                    idrRequests.incrementAndGet();
                     return MoonBridge.DR_NEED_IDR;
                 }
                 return MoonBridge.DR_OK;
@@ -213,7 +228,7 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
             if (buffer == null || len > buffer.capacity()) {
                 codec.queueInputBuffer(index, 0, 0, previousTimestamp, 0);
                 waitingForIdr = true;
-                idrRequests++;
+                idrRequests.incrementAndGet();
                 return MoonBridge.DR_NEED_IDR;
             }
             buffer.clear();
@@ -221,6 +236,7 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
             long pts = Math.max(enqueueUs, previousTimestamp + 1);
             previousTimestamp = pts;
             int flags = isConfig ? MediaCodec.BUFFER_FLAG_CODEC_CONFIG : 0;
+            if (!isConfig) stats.queued(pts, System.nanoTime());
             codec.queueInputBuffer(index, 0, len, pts, flags);
             if (isIdr) waitingForIdr = false;
             return MoonBridge.DR_OK;
@@ -244,9 +260,15 @@ final class H264SurfaceDecoder extends VideoDecoderRenderer {
     }
 
     @Override public void cleanup() {
-        if (codec != null) {
-            codec.release();
+        running = false;
+        try {
+            if (codec != null) codec.release();
+        } finally {
             codec = null;
+            if (frameThread != null) {
+                frameThread.quitSafely();
+                frameThread = null;
+            }
         }
     }
 

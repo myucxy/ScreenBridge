@@ -89,6 +89,7 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 		}
 	}
 	a.coverOwnerOutputsLocked(owner)
+	in.Profile.PerformanceOverlay = true
 	if err := a.startOutputLocked(owner, a.lease.Peer, a.lease.ID, in, display, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -107,9 +108,58 @@ func TestAndroidPlaybackLifecycle(t *testing.T) {
 	if a.outputs[in.Connector].State != "streaming" || a.outputs[in.Connector].covered {
 		t.Fatal("first-frame acknowledgement did not reveal the matching request")
 	}
+	active := a.outputs[in.Connector]
+	if active.Codec != "H.264" || active.Decoder != "MediaCodec" || active.ConnectMs < 1 || !bridge.request.Profile.PerformanceOverlay {
+		t.Fatal("missing Android metadata")
+	}
+	for _, id := range []string{pairID, bridge.request.ID} {
+		data := []byte(`{"id":"` + id + `","stats":{"received_fps":55,"decoded_fps":54,"rendered_fps":52,"avg_decode_ms":3.5,"pacer_dropped":2,"idr_requests":1}}`)
+		if err := atomicWrite(bridge.path("stats"), data); err != nil {
+			t.Fatal(err)
+		}
+		a.applyAndroidStatsLocked(bridge.readStats())
+		if (id == pairID) != (active.Stats == nil) {
+			t.Fatal("wrong slot or stale Android report")
+		}
+	}
+	if active.Stats.RenderedFPS != 52 || *active.Stats.IDRRequests != 1 || active.Stats.NetworkDropped != nil {
+		t.Fatal("invalid MediaCodec stats")
+	}
 	a.refreshAndroidPlaybackLocked(now.Add(androidHeartbeat + time.Second))
 	if _, err := os.Stat(bridge.path("request")); !os.IsNotExist(err) || a.outputs[in.Connector].LastError != "PLAYER_EXIT" {
 		t.Fatal("missing heartbeat did not clear the session")
+	}
+}
+
+func TestAndroidPlaybackFilesAreBoundedAndStrict(t *testing.T) {
+	bridge := &androidPlayback{dir: t.TempDir()}
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(bridge.path(name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const report = `{"id":"slot","state":"first_frame"}`
+	for _, invalid := range []string{report + "{}", report + "!", report + strings.Repeat(" ", 257-len(report)),
+		`{"id":"slot","state":"first_frame","other":true}`} {
+		write("report", invalid)
+		if _, ok := bridge.readReport(&androidPlaybackReport{}); ok {
+			t.Fatal("accepted malformed or oversized control report")
+		}
+	}
+	write("report", report+strings.Repeat(" ", 256-len(report)))
+	if _, ok := bridge.readReport(&androidPlaybackReport{}); !ok {
+		t.Fatal("rejected a valid report at the byte limit")
+	}
+	for _, field := range []string{`"network_dropped":-1`, `"avg_decode_ms":10001`, `"avg_render_ms":10000.01`, `"extra":1`} {
+		write("stats", `{"id":"slot","stats":{"idr_requests":0,`+field+`}}`)
+		if len(bridge.readStats()) != 0 {
+			t.Fatalf("accepted bad stats field %s", field)
+		}
+	}
+	write("stats", `{"id":"slot","stats":{"idr_requests":0,"avg_decode_ms":10000,"avg_render_ms":null}}`)
+	if len(bridge.readStats()) != 1 {
+		t.Fatal("rejected a valid latency or missing timing")
 	}
 }
 

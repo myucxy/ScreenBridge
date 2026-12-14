@@ -24,8 +24,9 @@ sealed partial class ControllerWindow
     bool pairingExpanded;
     sealed record ToolSnapshot(string Id, long Generation, bool Online, bool Sleeping, bool Requested, string? Issue,
         ReceiverTools Features, string? TouchOwner, bool Mirror, int RetryCount);
-    sealed record ToolRoute(string Label, string State, IBrush Color, string Mode, string? Details);
+    sealed record ToolRoute(string Label, string State, IBrush Color, string Mode);
     ToolRoute[] renderedRoutes=[];
+    readonly List<TextBlock> liveStats = [];
     sealed record ToolReview(string Action,string Identity,string Address,long Generation,bool Online,string Routes);
     ToolReview? pendingTool;
 
@@ -76,7 +77,7 @@ sealed partial class ControllerWindow
         if(!managingReceiver)return;
         toolsDevice=null;renderedTools=null;renderedRoutes=[];CancelToolReview();
         toolsWorkspace.IsVisible=false;displayPage.IsVisible=true;
-        toolsBody.Children.Clear();resizeReceiverNavigation?.Invoke();
+        toolsBody.Children.Clear();liveStats.Clear();resizeReceiverNavigation?.Invoke();
     }
 
     async Task ReturnFromToolsAsync()
@@ -108,6 +109,18 @@ sealed partial class ControllerWindow
         return managingReceiver ? ReviewTool("touch") : OpenReceiverToolsAsync(entry,"touch");
     }
 
+    string Telemetry(OutputStats s)
+    {
+        static string Ms(double? value) => value is {} ms && double.IsFinite(ms) && ms >= 0
+            ? FormattableString.Invariant($"{ms:0.0} ms") : "—";
+        var fps = FormattableString.Invariant($"{s.ReceivedFps:0.0} / {s.DecodedFps:0.0} / {s.RenderedFps:0.0} FPS");
+        var drops = s.NetworkDropped is {} network ? T($"网络丢帧 {network} · ", $"Network drops {network} · ") : "";
+        drops += T($"本地丢帧 {s.PacerDropped}", $"Local drops {s.PacerDropped}");
+        if (s.IdrRequests is {} idr) drops += $" · IDR {idr}";
+        return T($"接收 / 解码 / 渲染   {fps}\n解码 {Ms(s.AvgDecodeMs)} · 渲染 {Ms(s.AvgRenderMs)}",
+            $"Received / decoded / rendered   {fps}\nDecode {Ms(s.AvgDecodeMs)} · Render {Ms(s.AvgRenderMs)}") + "\n" + drops;
+    }
+
     void RenderReceiverTools(ReceiverEntry? entry,DesktopReceiver? device)
     {
         wakeShortcut.IsVisible=entry!=null && device!=null && CanWake(device);
@@ -119,6 +132,7 @@ sealed partial class ControllerWindow
         var ownerName=touchOwner==null?null:DisplayName(touchOwner);
         var snapshot=new ToolSnapshot(entry.Id,d.Generation,d.Online,d.Sleeping,d.Requested,d.Issue,info,ownerName,dashboard?.Mirror==true,DeviceRetries(d).Length);
         var routes=new List<ToolRoute>();
+        var samples=new List<string>();
         if(d.Online && !info.Standby && !d.Sleeping)foreach(var group in groups.Where(g=>g.Entry?.Id==entry.Id))
         {
             foreach(var route in group.Routes)
@@ -132,13 +146,20 @@ sealed partial class ControllerWindow
                     if(output.Error is {Length:>0} error)details=error;
                     else if(output.StreamMode is {} stream)
                     {
-                        var video=$"{Metric(stream,false)} · {stream.Rate:0.##} FPS";
-                        details=string.Join("  ·  ",new[]{T("串流 ","Stream ")+video,output.Decoder}.Where(s=>!string.IsNullOrWhiteSpace(s)));
+                        var video=FormattableString.Invariant($"{Metric(stream,false)} · {stream.Rate:0.##} FPS");
+                        var connect = FormattableString.Invariant($"{output.ConnectMs} ms");
+                        details=string.Join("  ·  ",new[]{T("串流 ","Stream ")+video,
+                            output.BitrateKbps>0 ? FormattableString.Invariant($"{output.BitrateKbps/1000.0:0.##} Mbps") : null,
+                            output.Codec, output.Decoder, output.ConnectMs>0 ? T("连接 ","Connected in ") + connect : null
+                        }.Where(s=>!string.IsNullOrWhiteSpace(s)));
                     }
                 }
                 var mode=Metric(route.Display?.Current);
                 if(output is {Local:true,Occupied:false,WindowsMode:{} win})mode+=T("   ·   虚拟屏 ","   ·   Windows ")+Metric(win);
-                routes.Add(new(label,state,color,mode,details));
+                routes.Add(new(label,state,color,mode));
+                if (output is {Local:true, Occupied:false, Error:null or "", State:"streaming" or "rendering_unverified", Stats:{} stats})
+                    details = string.IsNullOrEmpty(details) ? Telemetry(stats) : details + "\n" + Telemetry(stats);
+                samples.Add(details ?? "");
             }
         }
         toolsTitle.Text=DisplayName(entry);ToolTip.SetTip(toolsTitle,toolsTitle.Text);
@@ -151,7 +172,22 @@ sealed partial class ControllerWindow
         {
             CancelToolReview();toolsMessage.Text=T("状态已变化，请重新确认。","Status changed. Review the action again.");
         }
-        if(renderedTools==snapshot && routes.SequenceEqual(renderedRoutes))return;
+        // Samples follow route order but never participate in the structural comparison.
+        void UpdateSamples()
+        {
+            var count = Math.Min(liveStats.Count, samples.Count);
+            for (var i=0; i<count; i++)
+            {
+                if (liveStats[i].Text != samples[i]) liveStats[i].Text=samples[i];
+                liveStats[i].IsVisible=samples[i].Length!=0;
+            }
+        }
+        if(renderedTools==snapshot && liveStats.Count == samples.Count && routes.SequenceEqual(renderedRoutes))
+        {
+            UpdateSamples();
+            return;
+        }
+        liveStats.Clear();
         renderedTools=snapshot;renderedRoutes=routes.ToArray();
         toolsBody.Children.Clear();
         var rows=new List<Control>();
@@ -172,9 +208,12 @@ sealed partial class ControllerWindow
                     var status=Small(r.State);status.Foreground=r.Color;
                     var label=Label(14,TextBrush,true);label.Text=r.Label;
                     var routeLine=new StackPanel{Spacing=3,Children={Pair(label,status),Hint(r.Mode)}};
-                    if(r.Details!=null)routeLine.Children.Add(Hint(r.Details));
+                    var sample=Hint("");
+                    liveStats.Add(sample);
+                    routeLine.Children.Add(sample);
                     list.Children.Add(routeLine);
                 }
+                UpdateSamples();
                 rows.Add(new Border{Background=BackgroundBrush,Padding=new Thickness(13,10),CornerRadius=new CornerRadius(9),Child=list});
             }
             else if(!info.Standby&&!d.Sleeping)rows.Add(Hint(d.Issue??T("暂无可用显示器。","No displays available.")));

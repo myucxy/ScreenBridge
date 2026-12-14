@@ -259,7 +259,8 @@ sealed partial class ControllerWindow
                     details.Add($"{route.Label}   ·   {notConnected}");
                 else
                     details.Add($"{route.Label}   ·   {T("虚拟屏","Windows")} {(output.WindowsMode is {} mode?Metric(mode):notConnected)}   ·   {T("串流","Stream")} {(output.StreamMode is {} stream?Metric(stream):notConnected)}");
-                if(!string.IsNullOrEmpty(output?.Decoder))details.Add(output.Decoder);
+                var codec = string.Join(" · ", new[] { output?.Codec, output?.Decoder }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                if (codec.Length != 0) details.Add(codec);
                 if(output?.State=="rendering_unverified")details.Add(T("已开始解码，接收端尚未确认首帧。","Decoding started. The first frame is unconfirmed."));
             }
         }

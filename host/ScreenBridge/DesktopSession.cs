@@ -349,19 +349,21 @@ sealed partial class MainWindow
         var controller = _outputControllers.GetValueOrDefault(address);
         var preferences = SafeReadPreferences(client, preferenceSnapshot);
         var selection = preferences.Selected?.FirstOrDefault();
-        var online=inventory is not null && !_offlineReceivers.Contains(address) && !_repairReasons.ContainsKey(address);
+        var online=inventory is not null && ReceiverOnline(address);
         var reported=(inventory?.Outputs??[]).GroupBy(output=>output.Connector).ToDictionary(group=>group.Key,group=>group.First());
         var connectors=reported.Keys.Concat(controller?.Errors.Keys??[]).Distinct(StringComparer.Ordinal);
         var outputs=connectors.Select(connector=>{
             var output=reported.GetValueOrDefault(connector);
             var occupied=output is {Occupied:true} or {State:"in_use"};
-            var owned=controller?.HasRoute(connector)==true || _desiredConnection && _client==client;
+            var owned=OwnsOutput(address, connector);
+            var metrics=online && owned && !occupied ? output : null;
             var failure=output?.LastError is {Length:>0} code?Error(code):
                 output?.State=="streaming" && owned?null:controller?.Errors.GetValueOrDefault(connector);
             return new DesktopOutput(connector,output?.State??"error",occupied?null:failure,occupied,
                 online && controller?.CanRetry(inventory!,connector)==true,controller?.ReadWindowsMode(connector,useCache:true),
-                output?.StreamProfile is {} stream?new Mode(stream.Width,stream.Height,stream.Fps):null,
-                string.Join(" · ",new[]{output?.Codec,output?.Decoder}.Where(item=>!string.IsNullOrWhiteSpace(item))),owned);
+                metrics?.StreamProfile is {} stream?new Mode(stream.Width,stream.Height,stream.Fps):null,
+                metrics?.Decoder, owned, metrics?.Codec, metrics?.ConnectMs ?? 0, metrics?.StreamProfile?.BitrateKbps ?? 0,
+                metrics?.Stats);
         }).ToArray();
         var split=inventory?.SplitDisplays;
         var savedCount=preferences.Selected?.Length??0;

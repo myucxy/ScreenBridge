@@ -134,7 +134,11 @@ sealed partial class ControllerWindow
         };
         panel.Children.Add(SettingsCard(T("本机串流", "PC streaming"),Field(T("显示方式 · 全局","Display mode · Global"),displayMode),
             Hint(T("复制主屏仅连接当前设备。扩展桌面按勾选的方案连接。","Mirroring targets one receiver. Extend uses the selected plan.")),
-            Field(T("性能与画质档位 · 所有设备 · 下次连接生效", "Performance & quality · All devices · Next connection"),performance)));
+            Field(T("性能与画质档位 · 所有设备 · 下次连接生效", "Performance & quality · All devices · Next connection"),performance),
+            new StackPanel { Spacing = 4, Children = {
+                Preference(T("在接收端画面显示性能叠加信息", "Show performance overlay on receiver"), settings.PerformanceOverlay, "settings-performance-overlay"),
+                Hint(T("支持此功能的接收端将在下次连接或重连时应用设置。", "Applies on the next connection or reconnect to a supported receiver."))
+            }}));
     }
 
     void BuildDiagnostics(StackPanel panel,DesktopSettings settings)
@@ -244,7 +248,10 @@ sealed partial class ControllerWindow
 
     CheckBox Preference(string label, bool initial, string action, string? address = null, string? fingerprint = null)
     {
-        var box = new CheckBox { Content = new TextBlock{Text=label,TextWrapping=Avalonia.Media.TextWrapping.Wrap}, IsChecked = initial };
+        var box = new CheckBox {
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Content = new TextBlock { Text = label, TextWrapping = Avalonia.Media.TextWrapping.Wrap }, IsChecked = initial
+        };
         box.IsCheckedChanged += async (_, _) =>
         {
             if (!renderingSettings) await RunOperation(() => SettingsAsync(action, address, fingerprint, value: box.IsChecked));

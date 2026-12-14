@@ -7,6 +7,105 @@ using System.Text.Json;
 var processEntry = System.Diagnostics.Stopwatch.GetTimestamp();
 Console.OutputEncoding=Encoding.UTF8;
 
+if(args is ["--streaming-performance"])
+{
+    TestStreamingPerformance();
+    return;
+}
+
+static void TestStreamingPerformance()
+{
+    var perfDir = Directory.CreateTempSubdirectory("screenbridge-perf-");
+    try
+    {
+        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.Balanced, "Default performance mode must be Balanced");
+        Require(!StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Overlay must default off");
+        File.WriteAllText(Path.Combine(perfDir.FullName, "performance-overlay.txt"), "broken");
+        Require(!StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Invalid overlay value must default off");
+        StreamingPerformanceStore.SaveOverlay(perfDir.FullName, true);
+        Require(StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Overlay preference did not persist");
+        var wire = new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower };
+        var oldBox = JsonSerializer.Deserialize<BoxInfo>("""{"quality_modes":true}""", wire)!;
+        var newBox = JsonSerializer.Deserialize<BoxInfo>("""{"performance_overlay":true}""", wire)!;
+        var calls = 0;
+        using var lifetime = new CancellationTokenSource();
+        Task<BoxInfo> Info(CancellationToken token)
+        {
+            Require(token == lifetime.Token, "Overlay probe lost batch cancellation");
+            return Task.FromResult(Interlocked.Increment(ref calls) == 1 ? newBox : oldBox);
+        }
+        var batch = MultiDisplay.OverlayForBatch(perfDir.FullName, Info, lifetime.Token);
+        Require(calls == 0, "A poll with no applies must not fetch receiver capabilities");
+        Parallel.For(0, 8, _ => Require(batch.Value.GetAwaiter().GetResult(), "Parallel applies did not share the capability snapshot"));
+        Require(calls == 1 && !MultiDisplay.OverlayForBatch(perfDir.FullName, Info, lifetime.Token).Value.GetAwaiter().GetResult() && calls == 2,
+            "Retry batches must independently check for a receiver downgrade");
+        foreach (var box in new BoxInfo?[] { null, oldBox, newBox })
+        foreach (var enabled in new[] { false, true })
+        {
+            var stream = (Profiles.Baseline with { PerformanceOverlay = true }).ForReceiver(box, enabled);
+            var json = JsonSerializer.SerializeToElement(stream, wire);
+            var sent = json.TryGetProperty("performance_overlay", out var overlay);
+            Require(sent == (enabled && box == newBox) && (!sent || overlay.GetBoolean()), "Only send an opted-in, supported overlay");
+        }
+        var live = JsonSerializer.Deserialize<OutputStatus>("""{"connector":"DP1","state":"streaming","codec":"AV1","decoder":"vaapi","connect_ms":234,"stats":{"received_fps":60,"decoded_fps":59.9,"rendered_fps":57,"network_dropped":3,"pacer_dropped":2,"avg_decode_ms":2.5,"avg_render_ms":1.5}}""", wire);
+        Require(live is { Codec:"AV1", Decoder:"vaapi", ConnectMs:234, Stats:{ReceivedFps:60, DecodedFps:59.9, RenderedFps:57, NetworkDropped:3, PacerDropped:2, AvgDecodeMs:2.5, AvgRenderMs:1.5} }, "Live stats wire format mismatch");
+        var status = new BoxStatus("mock", 1, "streaming", new DisplayInfo("DP1", 0, 0, new Mode(1920,1080,60), []), null, null, null, true, null, "outputs", Outputs:[live!], Usage:"owned");
+        static bool Local(string connector) => connector == "DP1";
+        Require(MainWindow.HasLiveTelemetry(status, true, Local) &&
+            MainWindow.HasLiveTelemetry(status with {Usage=null, Layout="mirror", Outputs=[live! with {State="rendering_unverified"}]}, true, Local),
+            "Live local output or legacy mirror should enable fast polling");
+        Require(!MainWindow.HasLiveTelemetry(status, false, Local) && !MainWindow.HasLiveTelemetry(status with {Usage="busy"}, true, Local),
+            "Offline or foreign receiver retained fast polling");
+        foreach (var inactive in new[] { live! with {Occupied=true}, live! with {Connector="DP2"}, live! with {State="starting"}, live! with {Stats=null} })
+            Require(!MainWindow.HasLiveTelemetry(status with {Outputs=[inactive]}, true, Local), "Inactive telemetry enabled fast polling");
+        var overlayPath = Path.Combine(perfDir.FullName, "performance-overlay.txt");
+        File.WriteAllText(overlayPath, "false");
+        File.SetLastWriteTimeUtc(overlayPath, DateTime.UtcNow.AddMinutes(-1));
+        Require(!StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Changed overlay file was not reloaded");
+        Parallel.For(0, 12, i => StreamingPerformanceStore.SaveOverlay(perfDir.FullName, i % 2 == 0));
+        Require(!Directory.EnumerateFiles(perfDir.FullName, "*.pending").Any(), "Concurrent writes left a pending settings file");
+        StreamingPerformanceStore.SaveOverlay(perfDir.FullName, false);
+        Require(!StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Overlay could not be disabled");
+        Require(!MultiDisplay.OverlayForBatch(perfDir.FullName, Info, lifetime.Token).Value.GetAwaiter().GetResult() && calls == 2,
+            "Disabled overlay issued a capability probe");
+        StreamingPerformanceStore.Save(perfDir.FullName, StreamingPerformanceMode.LowLatency);
+        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.LowLatency, "LowLatency mode must persist");
+        StreamingPerformanceStore.Save(perfDir.FullName, StreamingPerformanceMode.SharpText);
+        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.SharpText, "SharpText mode must persist");
+        Require(StreamingPerformanceStore.Parse("unknown_value") == StreamingPerformanceMode.Balanced, "Unknown mode must fall back to Balanced");
+
+        foreach (var m in new[] { StreamingPerformanceMode.Balanced, StreamingPerformanceMode.LowLatency, StreamingPerformanceMode.SharpText })
+        {
+            var cfg = SunshineConfigBuilder.Build(48989, "apps.json", m);
+            Require(cfg.Contains("dd_configuration_option = disabled"),"A managed capture must leave display topology under controller ownership");
+            Require(cfg.Contains("keep_display_awake = false"), "Managed Sunshine must let Windows control display-off timing");
+            Require(cfg.Contains("lan_encryption_mode = 2") && cfg.Contains("wan_encryption_mode = 2"), "Mandatory LAN/WAN encryption must never be disabled");
+            Require(cfg.Contains("hevc_mode = 0") && cfg.Contains("av1_mode = 0"), "HEVC and AV1 must both be probed");
+            Require(cfg.Split(Environment.NewLine).Contains(m == StreamingPerformanceMode.LowLatency ? "fec_percentage = 5" : "fec_percentage = 20"), "Unexpected FEC setting");
+            Require(cfg.Contains("stream_audio = disabled") && cfg.Contains("keyboard = disabled") && cfg.Contains("mouse = disabled"), "Isolated input/audio invariants must hold");
+        }
+        var llCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.LowLatency);
+        Require(llCfg.Contains("fec_percentage = 5") && llCfg.Contains("nvenc_twopass = disabled") &&
+                llCfg.Contains("qsv_preset = veryfast") && llCfg.Contains("amd_quality = speed") &&
+                llCfg.Contains("minimum_fps_target = 15"),
+            "LowLatency Sunshine config values mismatch");
+        var balCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.Balanced);
+        Require(balCfg.Contains("fec_percentage = 20") && llCfg != balCfg && balCfg.Contains("minimum_fps_target = 10") &&
+                balCfg.Contains("qsv_preset = medium") && balCfg.Contains("amd_quality = balanced"),
+            "Balanced Sunshine config values mismatch");
+
+        var route = new DisplayLayoutPlan.Route("DP1", "edid", Guid.NewGuid(), Profiles.Baseline, 48989);
+        Require(MultiDisplay.SameRunningRoute(route, route with { Profile = route.Profile with { PerformanceOverlay = true } }),
+            "Changing the overlay preference must not restart a running route");
+        var output = new DesktopOutput("DP1", "streaming", null, false, Codec:live!.Codec, Decoder:live.Decoder,
+            ConnectMs:live.ConnectMs, Stats:live.Stats, BitrateKbps:20000);
+        Require(JsonSerializer.Deserialize<DesktopOutput>(JsonSerializer.Serialize(output)) == output,
+            "Desktop IPC must preserve all stream metrics");
+    }
+    finally { perfDir.Delete(recursive: true); }
+    Console.WriteLine("Passed: overlay persistence and gating, stats and desktop IPC, AV1, FEC and mandatory encryption.");
+}
+
 if(args is ["--validate-primary-paths"])
 {
     Application.SetHighDpiMode(HighDpiMode.PerMonitorV2);
@@ -159,8 +258,8 @@ if(args.SequenceEqual(["--config-interop"]))
     catch(BoxRequestException error)when(error.Code=="OUTPUT_IN_USE"){}
     await second.ClaimRegions(observed,[bottom],cancel);
     DisplayLayoutPlan.Route RouteFor(DisplayInfo display)=>new(display.Connector,display.EdidSha256,Guid.NewGuid(),new Profile(1080,960,60,10000),49021);
-    await first.ApplyOutput(shared.DisplayGeneration,RouteFor(top),cancel);
-    await second.ApplyOutput(shared.DisplayGeneration,RouteFor(bottom),cancel);
+    await first.ApplyOutput(shared.DisplayGeneration,RouteFor(top),cancel,overlaySupported:false);
+    await second.ApplyOutput(shared.DisplayGeneration,RouteFor(bottom),cancel,overlaySupported:false);
     await first.ReleaseUnusedRegions([],cancel);
     Require((await second.Status(cancel)).Outputs!.Any(output=>output.Connector==bottom.Connector && output.State=="starting"),"Disconnect affected sibling");
     await first.ReleaseLease(cancel);await second.ReleaseLease(cancel);
@@ -190,7 +289,7 @@ if(args.SequenceEqual(["--config-interop"]))
     var full=await first.EditReceiver(publish with{Action="config-clear",Plan=null,Revision=current.Config!.Revision,Generation=current.DisplayGeneration},cancel);
     await first.AcquireLease(cancel,shared:false);
     var fullRoute=RouteFor(full.Displays!.Single()) with{Profile=new Profile(1920,1080,60,16000)};
-    await first.ApplyOutput(full.DisplayGeneration,fullRoute,cancel);
+    await first.ApplyOutput(full.DisplayGeneration,fullRoute,cancel,overlaySupported:false);
     var originalLease=first.TouchLeaseId;
     var proposedSplit=await second.LayoutDecision(request with{Plan=DisplaySplitPlan.Create(full.Displays!.Single(),2,1),
         Revision=full.Config!.Revision,Generation=full.DisplayGeneration},cancel);
@@ -403,7 +502,7 @@ if(args is ["--android-split-lan",var phoneIp,var testRoot])
             var pairing=new ManagedVideoPairing(Path.Combine(root,"config"),route.VideoPort,serviceCert);
             await pairing.Ensure(address,status.DeviceId,()=>client.PairOutput(status.DisplayGeneration,route,ct),ct);
             await WaitFor(value=>value.Outputs?.Any(output=>output.Connector==route.Connector&&output.State=="video_pairing")!=true,TimeSpan.FromSeconds(10));
-            await client.ApplyOutput(status.DisplayGeneration,route,ct);
+            await client.ApplyOutput(status.DisplayGeneration,route,ct,overlaySupported:false);
             await WaitFor(value=>Active(value,route.Connector),TimeSpan.FromSeconds(29));
             Console.WriteLine($"LAN: first frame confirmed for region {regions[i].Number}");
         }
@@ -425,14 +524,14 @@ if(args is ["--android-split-lan",var phoneIp,var testRoot])
         await client.HostDisplayPower(HostDisplayState.Locked,lease,ct);
         await WaitFor(value=>routes.All(route=>!Active(value,route.Connector)),TimeSpan.FromSeconds(8));
         await client.HostDisplayPower(HostDisplayState.On,lease,ct);
-        await client.ApplyOutput(status.DisplayGeneration,routes[1],ct);
+        await client.ApplyOutput(status.DisplayGeneration,routes[1],ct,overlaySupported:false);
         await WaitFor(value=>Active(value,routes[1].Connector),TimeSpan.FromSeconds(29));
         Console.WriteLine("LAN: region 2 recovered after host lock/unlock");
         var grid=DisplaySplitPlan.Create(initial.Display,3,3).Merge([1,4,7]).Merge([2,3,5,6,8,9]) with {PlaybackFps=45};
         status=await client.ApplySplit(status.DisplayGeneration,grid,ct);
         Require((status.SplitDisplays??[]).Select(region=>(region.Connector,region.Current,region.X,region.Y))
             .SequenceEqual(regions.Select(region=>(region.Connector,region.Current,region.X,region.Y))),"Nine-grid merges changed equivalent region geometry");
-        foreach(var route in routes)await client.ApplyOutput(status.DisplayGeneration,route,ct);
+        foreach(var route in routes)await client.ApplyOutput(status.DisplayGeneration,route,ct,overlaySupported:false);
         await WaitFor(value=>routes.All(route=>Active(value,route.Connector)),TimeSpan.FromSeconds(29));
         Console.WriteLine("LAN: equivalent nine-grid merges streamed on both existing routes");
         status=await client.ApplySplit(status.DisplayGeneration,null,ct);
@@ -1928,6 +2027,8 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
     var pref=combo.GetPreferredSize(Size.Empty);
     Require(pref.Height>=textH+6,"DarkComboBox preferred height must not clip text");
 }
+// Keep this Windows user-profile integration test separate from the pure layout/stream tests.
+static void TestReceiverStorageCleanup()
 {
     var tmpSettings=Path.Combine(Path.GetTempPath(),"sb-remove-test-"+Guid.NewGuid().ToString("N"));
     try
@@ -2150,36 +2251,10 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             "Corrupt display-layouts.json must back up and initialize cleanly");
     }
     finally { layoutDir.Delete(recursive: true); }
-    // StreamingPerformanceStore, SunshineConfigBuilder invariants, and per-receiver aggregate bitrate budget tests
-    var perfDir = Directory.CreateTempSubdirectory("screenbridge-perf-");
+    TestStreamingPerformance();
+    var perfDir = Directory.CreateTempSubdirectory("screenbridge-budget-");
     try
     {
-        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.Balanced, "Default performance mode must be Balanced");
-        StreamingPerformanceStore.Save(perfDir.FullName, StreamingPerformanceMode.LowLatency);
-        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.LowLatency, "LowLatency mode must persist");
-        StreamingPerformanceStore.Save(perfDir.FullName, StreamingPerformanceMode.SharpText);
-        Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.SharpText, "SharpText mode must persist");
-        Require(StreamingPerformanceStore.Parse("unknown_value") == StreamingPerformanceMode.Balanced, "Unknown mode must fall back to Balanced");
-
-        foreach (var m in new[] { StreamingPerformanceMode.Balanced, StreamingPerformanceMode.LowLatency, StreamingPerformanceMode.SharpText })
-        {
-            var cfg = SunshineConfigBuilder.Build(48989, "apps.json", m);
-            Require(cfg.Contains("dd_configuration_option = disabled"),"A managed capture must leave display topology under controller ownership");
-            Require(cfg.Contains("keep_display_awake = false"), "Managed Sunshine must let Windows control display-off timing");
-            Require(cfg.Contains("lan_encryption_mode = 2") && cfg.Contains("wan_encryption_mode = 2"), "Mandatory LAN/WAN encryption must never be disabled");
-            Require(cfg.Contains("hevc_mode = 0") && cfg.Contains("av1_mode = 1"), "HEVC auto-probe and AV1 disabled invariants must hold");
-            Require(cfg.Contains("stream_audio = disabled") && cfg.Contains("keyboard = disabled") && cfg.Contains("mouse = disabled"), "Isolated input/audio invariants must hold");
-        }
-        var llCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.LowLatency);
-        Require(llCfg.Contains("fec_percentage = 10") && llCfg.Contains("nvenc_twopass = disabled") &&
-                llCfg.Contains("qsv_preset = veryfast") && llCfg.Contains("amd_quality = speed") &&
-                llCfg.Contains("minimum_fps_target = 15"),
-            "LowLatency Sunshine config values mismatch");
-        var balCfg = SunshineConfigBuilder.Build(48989, "apps.json", StreamingPerformanceMode.Balanced);
-        Require(balCfg.Contains("fec_percentage = 20") && llCfg != balCfg && balCfg.Contains("minimum_fps_target = 10") &&
-                balCfg.Contains("qsv_preset = medium") && balCfg.Contains("amd_quality = balanced"),
-            "Balanced Sunshine config values mismatch");
-
         // Aggregate bitrate budget: Wyse dual 1080p60 (20+20=40 Mbps) must scale down to <= 32 Mbps; modern Debian (80 Mbps) & Win64 keep 40 Mbps; Android caps at 20 Mbps
         var android4k = DisplayLayoutPlan.ExactProfile(new DisplayInfo("ANDROID1", 150, 70, new Mode(1920, 1080, 60), [new Mode(1920, 1080, 60)], Active: true), qualityMode: null, platform: "android");
         Require(android4k is { BitrateKbps: <= 20000 }, "Android bitrate must cap at 20 Mbps");
@@ -2379,6 +2454,7 @@ Console.WriteLine("Passed: Windows Chinese/English interface switch and saved la
 Console.WriteLine("Passed: automatic retry backoff, stable recovery, and pause isolation.");
 Console.WriteLine("Passed: release version ordering, channel selection, and atomic self-update swap.");
 Console.WriteLine("Passed: multi-DPI stroke scaling, working-area clamping, and non-truncating button sizing.");
+TestReceiverStorageCleanup();
 Console.WriteLine("Passed: receiver deletion cleanup of pairing files, output bindings, preferences, and Sunshine certs.");
 
 static class DashboardSnapshot

@@ -156,7 +156,9 @@ sealed partial class ControllerWindow
                 Active:true,X:region.X,Y:region.Y,Number:region.Id,Parent:physical.Connector,RegionId:region.Id.ToString())).ToArray();
             var layout=new PublishedLayout(split,regions.ToDictionary(region=>region.Number,region=>region.RegionId!),1);
             var config=new ReceiverConfig("test",1,T("会议室副屏","Meeting room"),[layout],[],"test-1",CanRotate:true,CanShare:true);
-            var receiver=new DesktopReceiver(testAddress,testIdentity,"mock","android",true,true,[physical],[new DesktopOutput("primary~1","streaming",null,false),new DesktopOutput("primary~4","in_use",null,true)],null,Online:true,Config:config,Generation:1,Published:regions,SavedCount:1);
+            var receiver=new DesktopReceiver(testAddress,testIdentity,"mock","android",true,true,[physical],
+                [new DesktopOutput("primary~1","streaming",null,false,Codec:"H.264",Decoder:"MediaCodec"),new DesktopOutput("primary~4","in_use",null,true)],
+                null,Online:true,Config:config,Generation:1,Published:regions,SavedCount:1);
             var rows=regions.Select((region,index)=>new DesktopDisplayRow(region.Connector,testAddress,testIdentity,config.Name,region,index==0?T("上区","Top"):T("下区","Bottom"),"1080 × 960\n60 Hz","1080 × 960",
                 index==0?T("已连接","Connected"):T("其他电脑使用中","In use by another PC"),index==0?"#76EAD4":"#ffce89",index==0?T("释放","Release"):T("详情","Details"),index==0?"region-release":"details",index==0,index==0,index==0,index==0,false)).ToArray();
             var model=new DesktopDashboard(rows,false,true,false,true,null,false,"Disconnect all",true,true,false,[],0,T("上区 · 已连接","Top · Connected"),"",false,T("已选 1 路","1 selected"));
@@ -174,6 +176,8 @@ sealed partial class ControllerWindow
             if(!groupsShown[firstGroup.Id].Detail.IsEffectivelyVisible || groupsShown[firstGroup.Id].Children.Count!=2 ||
                !displayedRows[rows[0].Key].Box.IsEnabled || groups.Single().Live!=1 || groups.Single().Selected!=1)
                 throw new InvalidOperationException("Shared details, confirmed streams or available region controls were inconsistent");
+            if(groupsShown[firstGroup.Id].Detail.Text?.Contains("H.264 · MediaCodec")!=true)
+                throw new InvalidOperationException("Codec and decoder should share a line in display details");
             detailKey=null;RenderDashboard();
             if(arguments.Contains("--narrow")){Width=760;Height=570;}
             var capture=Array.IndexOf(arguments,"--snapshot");
@@ -266,6 +270,20 @@ sealed partial class ControllerWindow
                 await ChooseSettingsTab(index);
                 if(settingsPage?.Content is not Avalonia.Controls.StackPanel {Children.Count:>0}||settingsTabs.Count(tab=>Equals(tab.Background,SelectedBrush))!=1 || !Equals(settingsTabs[index].Background,SelectedBrush))
                     throw new InvalidOperationException("Settings navigation lost selected section");
+                if(index==3)
+                {
+                    var label = T("在接收端画面显示性能叠加信息", "Show performance overlay on receiver");
+                    var checkbox = settingsPage.GetLogicalDescendants().OfType<CheckBox>()
+                        .FirstOrDefault(box => box.Content is TextBlock text && text.Text == label);
+                    if(checkbox is not { IsChecked:false, Content:TextBlock { TextWrapping:Avalonia.Media.TextWrapping.Wrap } overlay, Parent:StackPanel { Spacing:4 } })
+                        throw new InvalidOperationException("Missing default-off, wrapping overlay preference");
+                    if(narrow) checkbox.MaxWidth = 160;
+                    UpdateLayout();
+                    if(overlay.Bounds.Width <= 0 || overlay.Bounds.Width > checkbox.Bounds.Width || checkbox.Bounds.Height < overlay.Bounds.Height ||
+                        overlay.TextLayout.Height > overlay.Bounds.Height + 1 || narrow && overlay.TextLayout.TextLines.Count < 2)
+                        throw new InvalidOperationException("Overlay preference text is clipped");
+                    if(narrow) checkbox.ClearValue(MaxWidthProperty);
+                }
                 if(index==1 && settingsPage.GetLogicalDescendants().OfType<ComboBox>().Any())
                     throw new InvalidOperationException("PC diagnostics must not ask for a receiver");
                 await Snapshot("-settings-"+index);
@@ -316,7 +334,7 @@ sealed partial class ControllerWindow
         if(Title?.Contains("  v")!=true)throw new InvalidOperationException("Missing controller version in title");
         var tools=new ReceiverTools(Version:"0.5.4",PerOutput:true,TouchSupported:true);
         var video=new Mode(1080,960,60);
-        var d=original with{Tools=tools,Outputs=[original.Outputs[0] with{StreamMode=video,WindowsMode=video,Decoder="H.264 · MediaCodec"},original.Outputs[1]]};
+        var d=original with{Tools=tools,Outputs=[original.Outputs[0] with{StreamMode=video,WindowsMode=video,Codec="H.264",Decoder="MediaCodec",ConnectMs=321,BitrateKbps=12000},original.Outputs[1]]};
         void Apply(DesktopReceiver item)=>ApplyDashboardReply(new DesktopReply([item],Dashboard:model));
         Apply(d);
         if(!touchShortcut.IsVisible || wakeShortcut.IsVisible)throw new InvalidOperationException("Incorrect shortcut availability");
@@ -333,8 +351,33 @@ sealed partial class ControllerWindow
         Apply(d);
         var first=toolsBody.Children[0];Apply(d);
         if(first!=toolsBody.Children[0])throw new InvalidOperationException("Unchanged snapshot rebuilt maintenance buttons");
+        var button=toolsBody.GetLogicalDescendants().OfType<Button>().First(b=>b.IsEnabled);
+        if(liveStats.Count!=2)throw new InvalidOperationException("Expected one telemetry slot per route");
+        if(!button.Focus(NavigationMethod.Tab) || !button.IsFocused)
+            throw new InvalidOperationException("Could not establish keyboard focus before the telemetry test");
+        var block=liveStats[0];
+        foreach(var (fps,mbps) in new[]{(57,10),(48,12)})
+        {
+            Apply(d with { Outputs=[d.Outputs[0] with { Stats=new OutputStats(60,59,fps,null,1,3.2,1.2,2),
+                BitrateKbps=mbps*1000 },d.Outputs[1]] });
+            if(liveStats.Count!=2 || first!=toolsBody.Children[0] || block!=liveStats[0] || !button.IsFocused || !block.IsVisible ||
+                block.Text?.Contains(FormattableString.Invariant($"{fps:0.0} FPS"))!=true || !block.Text.Contains(FormattableString.Invariant($"{mbps} Mbps")) ||
+                !block.Text.Contains("H.264") || !block.Text.Contains("MediaCodec") || !block.Text.Contains("321 ms") ||
+                !block.Text.Contains(T("解码 3.2 ms", "Decode 3.2 ms")) || !block.Text.Contains(T("渲染 1.2 ms", "Render 1.2 ms")) ||
+                !block.Text.Contains("IDR 2") || liveStats[1].IsVisible)
+                throw new InvalidOperationException("Live telemetry lost focus, rebuilt controls or exposed another output");
+        }
+        await snapshot("-tools-live");
+        Apply(d);
+        if(block.Text?.Contains("IDR")==true || block.Text?.Contains("MediaCodec")!=true || !button.IsFocused)
+            throw new InvalidOperationException("Expired telemetry should leave the negotiated profile and focus intact");
         await RequestTouchAsync();
         if(!toolsReview.IsVisible || TouchTargets(d).Length!=1)throw new InvalidOperationException("Wrong touch confirmation scope");
+        var review=toolsReview.Content;
+        Apply(d with { Outputs=[d.Outputs[0] with { Stats=new OutputStats(60,59,51,null,1,double.NaN,-1,2) },d.Outputs[1]] });
+        if(!toolsReview.IsVisible || toolsReview.Content!=review || block.Text?.Contains("51.0 FPS")!=true ||
+            !block.Text.Contains(T("解码 — · 渲染 —", "Decode — · Render —")))
+            throw new InvalidOperationException("A telemetry tick disrupted the confirmation or displayed invalid timings");
         Apply(d with{Outputs=[d.Outputs[0] with{StreamMode=video with{Rate=45}},d.Outputs[1]]});
         if(!toolsReview.IsVisible)throw new InvalidOperationException("A rate change cancelled a valid touch confirmation");
         await snapshot("-tools-touch");

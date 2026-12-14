@@ -37,8 +37,12 @@ internal static class ReceiverTouchPolicy
     }
 }
 
+public sealed record OutputStats(double ReceivedFps, double DecodedFps, double RenderedFps,
+    long? NetworkDropped, long PacerDropped, double? AvgDecodeMs, double? AvgRenderMs, long? IdrRequests=null);
+
 internal sealed record DesktopOutput(string Connector, string State, string? Error, bool Occupied,
-    bool Retryable=false, Mode? WindowsMode=null, Mode? StreamMode=null, string? Decoder=null, bool Local=true)
+    bool Retryable=false, Mode? WindowsMode=null, Mode? StreamMode=null, string? Decoder=null, bool Local=true,
+    string? Codec=null, long ConnectMs=0, int BitrateKbps=0, OutputStats? Stats=null)
 {
     internal bool Confirmed => Local && !Occupied && State=="streaming" && string.IsNullOrEmpty(Error);
 }
@@ -65,7 +69,7 @@ internal sealed record DesktopSettings(string Language, bool LaunchAtSignIn, boo
     string InstallPath, string? Address, string? Fingerprint, bool Mirror, string Performance, bool Experimental, int? IdleSeconds,
     bool PowerSupported, bool TouchActive, bool TouchSupported, string Readiness, string Dpi, bool AutoCheck, bool Prerelease,
     string ClientVersion, string ClientStatus, bool ClientUpdateAvailable, string? PendingVersion, bool ApplyOnExit, string? ReleaseNotes,
-    DesktopDeviceUpdate[] Receivers, string? Message, bool WakeSupported = false, bool ReleaseChecked = false);
+    DesktopDeviceUpdate[] Receivers, string? Message, bool WakeSupported = false, bool ReleaseChecked = false, bool PerformanceOverlay = false);
 
 internal sealed record DesktopReply(DesktopReceiver[]? Receivers = null, DesktopReceiver? Receiver = null, string? Error = null,
     DesktopDashboard? Dashboard = null, DesktopLayout? Layout = null, DesktopSettings? Settings = null, bool Restarting = false, RotationTrial? Trial=null,

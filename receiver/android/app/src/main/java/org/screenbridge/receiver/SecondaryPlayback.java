@@ -26,20 +26,25 @@ final class SecondaryPlayback implements ServiceConnection {
     private ControlAgent.Playback current;
     private Surface surface;
     private Consumer<String> report;
+    private Consumer<JSONObject> stats;
 
     private final Messenger replies=new Messenger(new Handler(Looper.getMainLooper(),message->{
-        if(message.what!=SplitPlaybackService.REPORT)return false;
+        if(message.what!=SplitPlaybackService.REPORT && message.what!=SplitPlaybackService.STATS)return false;
         Bundle data=message.getData();
-        if(current!=null&&current.id().equals(data.getString("id")))report.accept(data.getString("result","failed"));
+        if(current==null || !current.id().equals(data.getString("id")))return true;
+        String result = data.getString("result", "failed");
+        if (message.what == SplitPlaybackService.REPORT) report.accept(result);
+        else try { stats.accept(new JSONObject(result)); } catch (JSONException ignored) { }
         return true;
     }));
 
     SecondaryPlayback(Context context){this.context=context;}
 
-    void update(ControlAgent.Playback request, SurfaceView view, Consumer<String> report){
+    void update(ControlAgent.Playback request, SurfaceView view, Consumer<String> report, Consumer<JSONObject> stats){
         stop();
         current=request;
         this.report=report;
+        this.stats=stats;
         if(view!=null)view.getHolder().addCallback(new SurfaceHolder.Callback(){
             @Override public void surfaceCreated(SurfaceHolder holder){if(current==request){surface=holder.getSurface();sendStart();}}
             @Override public void surfaceChanged(SurfaceHolder holder,int format,int width,int height){ }
@@ -52,7 +57,7 @@ final class SecondaryPlayback implements ServiceConnection {
     void stop(){
         if(service!=null)try{service.send(Message.obtain(null,SplitPlaybackService.STOP));}catch(RemoteException ignored){ }
         if(bound)context.unbindService(this);
-        current=null;surface=null;service=null;report=null;sent=bound=false;
+        current=null;surface=null;service=null;report=null;stats=null;sent=bound=false;
     }
 
     @Override public void onServiceConnected(ComponentName name,IBinder binder){
@@ -70,6 +75,7 @@ final class SecondaryPlayback implements ServiceConnection {
         try {
             var profile=new JSONObject().put("width",request.width()).put("height",request.height())
                 .put("fps",request.fps()).put("bitrate_kbps",request.bitrate());
+            if(request.performanceOverlay())profile.put("performance_overlay",true);
             var json=new JSONObject().put("id",request.id()).put("host",request.host()).put("peer",request.peer())
                 .put("pin",request.pin()).put("port",request.port()).put("profile",profile);
             Message message=Message.obtain(null,SplitPlaybackService.START);

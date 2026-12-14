@@ -13,6 +13,9 @@ import java.io.IOException;
 import java.net.Inet4Address;
 import java.net.NetworkInterface;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -47,7 +50,7 @@ final class ControlAgent {
         } catch (IOException | JSONException error) { return null; }
     }
     record Region(int x,int y,int width,int height,int parentWidth,int parentHeight) { }
-    record Playback(String id, String host, String peer, int port, String pin, int width, int height, int fps, int bitrate, Region region, String output) {
+    record Playback(String id, String host, String peer, int port, String pin, int width, int height, int fps, int bitrate, Region region, String output, boolean performanceOverlay) {
         boolean pairing() { return !pin.isEmpty(); }
     }
 
@@ -145,7 +148,8 @@ final class ControlAgent {
             region.x() > region.parentWidth() - region.width() || region.y() > region.parentHeight() - region.height())) return null;
         String output = json.optString("output", "");
         if (region != null && !validRegionOutput(output)) return null;
-        return new Playback(id, host, peer, port, pin, width, height, profile.getInt("fps"), profile.getInt("bitrate_kbps"), region, output);
+        return new Playback(id, host, peer, port, pin, width, height, profile.getInt("fps"), profile.getInt("bitrate_kbps"), region, output,
+            pin.isEmpty() && profile.optBoolean("performance_overlay", false));
     }
 
     void report(int request, String id, String result) { report(request,id,result,false); }
@@ -157,6 +161,26 @@ final class ControlAgent {
             write(new AtomicFile(new File(secondary ? new File(playback,"secondary") : playback, "report.json")), json);
         } catch (IOException | JSONException error) {
             Log.w(TAG, "Could not report playback status", error);
+        }
+    }
+
+    // A transient sample must never overwrite a first-frame or terminal report.
+    synchronized void publishStats(int request, String id, JSONObject window, boolean secondary) {
+        if (request != owner) return;
+        File dir = secondary ? new File(playback, "secondary") : playback;
+        var temp = new File(dir, "stats.pending.json").toPath();
+        var target = new File(dir, "stats.json").toPath();
+        try {
+            var payload = new JSONObject().put("id", id).put("stats", window);
+            Files.createDirectories(dir.toPath());
+            Files.write(temp, payload.toString().getBytes(StandardCharsets.UTF_8));
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException unsupported) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (IOException | JSONException | RuntimeException ignored) {
+            try { Files.deleteIfExists(temp); } catch (IOException | RuntimeException cleanupFailed) { /* Best effort. */ }
         }
     }
 

@@ -168,11 +168,27 @@ func (a *Agent) projectStatusLocked(owner string, sharedClient, regions bool) St
 		s.Host = ""
 		return s
 	}
+	// The local snapshot deliberately omits telemetry to keep configuration cursors
+	// and local state files stable. Shared projections below rebuild their own list.
+	if owner != "" && (a.lease.Owner == owner || !sharedClient && len(a.leases) == 1 && a.leases[owner] != nil) {
+		for i := range s.Outputs {
+			out := &s.Outputs[i]
+			if session := a.outputs[out.Connector]; session != nil && session.owner == owner && !out.Occupied && session.cancel != nil && session.retryFPS == 0 {
+				out.Stats = session.Stats.live(now)
+			}
+		}
+	}
 	// Exclusive legacy lease active.
 	if a.lease.Owner != "" {
 		s.Usage = "busy"
 		if a.lease.Owner == owner {
 			s.Usage = "owned"
+			// Mirror/legacy playback has no entry in the shared output map.
+			if a.legacyOutput != nil && s.Profile != nil && s.Layout != "outputs" {
+				output := *a.legacyOutput
+				output.State, output.LastError, output.Stats = s.State, s.LastError, output.Stats.live(now)
+				s.Outputs = append(s.Outputs, output)
+			}
 			s.HostDisplay = a.ownerDisplayPowerLocked(owner, now)
 		} else {
 			s.Host, s.Profile, s.Outputs, s.RequestID, s.LastError, s.Layout = "", nil, nil, "", "", ""

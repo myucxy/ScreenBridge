@@ -8,7 +8,13 @@ using System.Text.Json.Serialization;
 namespace ScreenBridge;
 
 public sealed record Profile(int Width, int Height, int Fps, int BitrateKbps,
-    [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? QualityMode = null);
+    [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? QualityMode = null,
+    [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingDefault)] bool PerformanceOverlay = false)
+{
+    // Older receivers reject unknown request fields, even when set to false.
+    internal Profile ForReceiver(BoxInfo? info, bool enabled) =>
+        this with { PerformanceOverlay = enabled && info?.PerformanceOverlay == true };
+}
 public sealed record ExternalCastInfo(string Protocol, string Connector, string State, string? Title = null, long StartedAt = 0);
 public sealed record CastCapabilityInfo(bool Airplay = false, bool Dlna = false, bool Available = false, string? Target = null, string? Reason = null);
 public sealed record BoxStatus(string DeviceId, long DisplayGeneration, string State, DisplayInfo Display, Profile? StreamProfile,
@@ -37,9 +43,9 @@ public sealed record BoxInfo(string DeviceId, string Fingerprint, bool Pairing, 
     bool ShortPairing=false, bool ExclusiveSession=false, string? Version=null, bool UpdateSupported=false, bool HasBundledPlayer=false, bool Updating=false,
     StagedUpdateInfo? StagedUpdate=null, LastUpdateResult? LastUpdate=null, string? Platform=null, bool? PlaybackSupported=null, bool TouchReturn=false, bool QualityModes=false,
     HardwareProfileInfo? Hardware=null, bool TouchStream=false, bool PerOutputSharing=false, bool SplitDisplayPreview=false,
-    bool ConfigSync=false,bool SharedRegions=false,bool DisplayOrientation=false,bool? DisplayWake=null);
+    bool ConfigSync=false,bool SharedRegions=false,bool DisplayOrientation=false,bool? DisplayWake=null, bool PerformanceOverlay=false);
 public sealed record OutputStatus(string Connector, string State, Profile? StreamProfile = null, string? LastError = null,
-    string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false, string? PowerState = null);
+    string? Codec = null, string? Decoder = null, long ConnectMs = 0, bool Occupied = false, string? PowerState = null, OutputStats? Stats = null);
 public sealed record VideoPairing(string VideoPin);
 
 public static class Profiles
@@ -173,14 +179,19 @@ public sealed partial class BoxClient : IDisposable
     public Task<VideoPairing> VideoPair(int videoPort=0,CancellationToken cancellation=default)=>Send<VideoPairing>(HttpMethod.Post,"/v1/video/pair",videoPort==0?null:new{video_port=videoPort},cancellation);
     internal Task<VideoPairing> PairOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
         Send<VideoPairing>(HttpMethod.Post, "/v2/output/pair", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort,ClaimId:ClaimId(route.Connector)),cancellation);
-    internal Task<BoxStatus> ApplyOutput(long generation, DisplayLayoutPlan.Route route,CancellationToken cancellation=default) =>
-        Send<BoxStatus>(HttpMethod.Put, "/v2/output/apply", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort, route.Profile,ClaimId(route.Connector)),cancellation);
+    // Use the same capability snapshot for every route in this apply batch.
+    internal Task<BoxStatus> ApplyOutput(long generation, DisplayLayoutPlan.Route route, CancellationToken cancellation, bool overlaySupported)
+    {
+        var profile = route.Profile with { PerformanceOverlay = overlaySupported };
+        return Send<BoxStatus>(HttpMethod.Put, "/v2/output/apply", new OutputRequest(route.Connector, route.Edid ?? "", generation, route.VideoPort, profile, ClaimId(route.Connector)), cancellation);
+    }
     internal Task<BoxStatus> StopOutput(string connector,CancellationToken cancellation=default,bool keepCover=false) =>
         Send<BoxStatus>(HttpMethod.Post, "/v2/output/stop", new { connector },cancellation,
             headers:StopHeaders(connector,keepCover));
-    public Task<BoxStatus> Apply(long generation,Profile profile,string layout="extend",int videoPort=0,CancellationToken cancellation=default)
+    public Task<BoxStatus> Apply(long generation,Profile profile,string layout="extend",int videoPort=0,CancellationToken cancellation=default,bool overlay=false,BoxInfo? info=null)
     {
-        var request=new ApplyRequest(Guid.NewGuid().ToString("N"),generation,profile,layout,videoPort);
+        var wireProfile = profile.ForReceiver(info, overlay);
+        var request=new ApplyRequest(Guid.NewGuid().ToString("N"),generation,wireProfile,layout,videoPort);
         return Send<BoxStatus>(HttpMethod.Put,"/v1/session/apply",request,cancellation);
     }
 

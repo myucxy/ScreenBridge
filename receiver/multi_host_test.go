@@ -104,6 +104,13 @@ func TestMultiHostConcurrentPerOutputSharing(t *testing.T) {
 	}
 	a.status.Layout = "outputs"
 
+	a.outputs["DP1"].Stats = &OutputStats{RenderedFPS: 57, observed: time.Now()}
+	own := sharedCall(a, "GET", "/v1/status", tokenA, leaseA, "192.0.2.10:50001", nil)
+	var stA Status
+	if own.Code != 200 || json.Unmarshal(own.Body.Bytes(), &stA) != nil || len(stA.Outputs) != 1 || stA.Outputs[0].Stats == nil || stA.Outputs[0].Stats.RenderedFPS != 57 {
+		t.Fatal("the active host did not receive live output stats")
+	}
+
 	// Host B (with lease) checks status: sees Usage="owned" for its own lease and DP1 occupied WITHOUT leaking A's profile/IP.
 	resB := sharedCall(a, "GET", "/v1/status", tokenB, leaseB, "192.0.2.20:50002", nil)
 	if resB.Code != 200 {
@@ -135,7 +142,7 @@ func TestMultiHostConcurrentPerOutputSharing(t *testing.T) {
 	if len(stB.Outputs) != 1 || stB.Outputs[0].Connector != "DP1" || !stB.Outputs[0].Occupied || stB.Outputs[0].State != "in_use" {
 		t.Fatalf("expected sanitized occupied DP1 for B, got %+v", stB.Outputs)
 	}
-	if stB.Outputs[0].Profile != nil || stB.Outputs[0].Codec != "" {
+	if stB.Outputs[0].Profile != nil || stB.Outputs[0].Codec != "" || stB.Outputs[0].Stats != nil {
 		t.Fatalf("privacy leak: B received A's profile/codec: %+v", stB.Outputs[0])
 	}
 

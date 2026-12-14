@@ -585,6 +585,9 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         }
     }
 
+    internal static Lazy<Task<bool>> OverlayForBatch(string folder, Func<CancellationToken, Task<BoxInfo>> readInfo, CancellationToken cancellation) =>
+        new(async () => StreamingPerformanceStore.ReadOverlay(folder) && (await readInfo(cancellation)).PerformanceOverlay);
+
     async Task Reconcile(BoxClient client, BoxStatus status, Sources sources,CancellationToken cancellation=default,bool deferTrim=false,
         Func<bool>? canResume=null,string? onlyConnector=null)
     {
@@ -675,13 +678,17 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             Drop(connector);
             toStop.Add(connector);
         }
+        // Connect, retry and wake all reconcile here. Read once on demand, never on an idle poll.
+        var overlay = OverlayForBatch(settings, client.Info, cancellation);
+
         if (toResume.Count > 0)
         {
             var results = await Task.WhenAll(toResume.Select(async item =>
             {
                 try
                 {
-                    await client.ApplyOutput(status.DisplayGeneration,item.Route,cancellation);
+                    var overlaySupported = await overlay.Value;
+                    await client.ApplyOutput(status.DisplayGeneration, item.Route, cancellation, overlaySupported);
                     return (Item:item, Error:(Exception?)null);
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
@@ -828,16 +835,18 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
                 {
                     try
                     {
+                        var overlaySupported = await overlay.Value;
                         var replace = _replaceVideoAuthorization.Contains((item.Route.Connector, item.Route.VideoPort));
                         var confirmed = WindowsDisplay.VerifiedCaptureSecondary(item.Fresh, active, item.Route.CaptureId, outputs);
-                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, confirmed, item.SharedEdid, cancellation, replace, freshSources.PhysicalMonitor);
+                        var running = await StartOutput(client, status.DeviceId, item.Route, item.Fresh, confirmed, item.SharedEdid,
+                            cancellation, replace, freshSources.PhysicalMonitor, overlaySupported);
                         return (item.Route.Connector, Running: (RunningOutput?)running, Error: (string?)null, Canceled: false);
                     }
                     catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
                     {
                         return (item.Route.Connector, Running: (RunningOutput?)null, Error: (string?)null, Canceled: true);
                     }
-                    catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException or System.ComponentModel.Win32Exception or HttpRequestException or UnauthorizedAccessException or OperationCanceledException)
+                    catch (Exception error) when (error is InvalidOperationException or IOException or TimeoutException or System.ComponentModel.Win32Exception or HttpRequestException or UnauthorizedAccessException or OperationCanceledException or JsonException)
                     {
                         return (item.Route.Connector, Running: (RunningOutput?)null, Error: (string?)error.Message, Canceled: false);
                     }
@@ -887,7 +896,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     }
 
     async Task<RunningOutput> StartOutput(BoxClient client, string deviceId, DisplayLayoutPlan.Route route, WindowsDisplay.Target fresh, WindowsDisplay.Target? confirmed, bool sharedEdid,
-        CancellationToken cancellation, bool replaceStaleAuthorization, string physicalMonitor)
+        CancellationToken cancellation, bool replaceStaleAuthorization, string physicalMonitor, bool overlaySupported)
     {
         var root = Path.Combine(settings, "capture-outputs", route.VideoPort.ToString(System.Globalization.CultureInfo.InvariantCulture));
         var capture = new ManagedCapture(settings);
@@ -942,7 +951,7 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
             }
             await VerifyTarget();
             touchedReceiver=true;
-            await client.ApplyOutput(status.DisplayGeneration, route,cancellation);
+            await client.ApplyOutput(status.DisplayGeneration, route, cancellation, overlaySupported);
             return new RunningOutput(route, capture, confirmed!, sharedEdid, physicalMonitor);
         }
         catch

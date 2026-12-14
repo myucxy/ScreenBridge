@@ -44,11 +44,12 @@ type Mode struct {
 	Rate   float64 `json:"rate"`
 }
 type Profile struct {
-	Width       int    `json:"width"`
-	Height      int    `json:"height"`
-	FPS         int    `json:"fps"`
-	Bitrate     int    `json:"bitrate_kbps"`
-	QualityMode string `json:"quality_mode,omitempty"`
+	PerformanceOverlay bool   `json:"performance_overlay,omitempty"`
+	Width              int    `json:"width"`
+	Height             int    `json:"height"`
+	FPS                int    `json:"fps"`
+	Bitrate            int    `json:"bitrate_kbps"`
+	QualityMode        string `json:"quality_mode,omitempty"`
 }
 type Display struct {
 	Rotation     int    `json:"rotation,omitempty"`
@@ -174,6 +175,7 @@ type Agent struct {
 	cancel                         context.CancelFunc
 	done                           chan struct{}
 	legacyTimer                    *time.Timer
+	legacyOutput                   *outputStatus
 	job                            uint64
 	previous                       Mode
 	ready                          bool
@@ -846,6 +848,7 @@ func (a *Agent) stopLocked(next string) {
 		a.power.sleepAt = time.Time{}
 	}
 	a.job++
+	a.legacyOutput = nil
 	if a.legacyTimer != nil {
 		a.legacyTimer.Stop()
 		a.legacyTimer = nil
@@ -898,6 +901,15 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 		cmd.Env = append(cmd.Env, "XDG_CONFIG_HOME="+config)
 	}
 	var receipt firstFrameReceipt
+	var monitor rateMonitor
+	var evidence playerEvidence
+	if !pair && a.status.Profile != nil {
+		profile := a.status.Profile
+		var statsEnv string
+		monitor, statsEnv = newRateMonitor(profile.FPS)
+		cmd.Env = append(cmd.Env, statsEnv)
+		evidence = playerEvidence{width: profile.Width, height: profile.Height, positioned: !pinned, softwareOK: !a.effectiveHardwareProfile().HardwareDecode}
+	}
 	if pinned {
 		d := a.status.Display
 		if profile := a.status.Profile; profile != nil {
@@ -935,29 +947,44 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 	a.done = done
 	a.job++
 	id := a.job
+	if !pair && a.status.Profile != nil {
+		a.legacyOutput = &outputStatus{Connector: a.status.Display.Connector, Profile: a.status.Profile}
+	}
 	go func() {
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
-		placed := !pinned
-		frames := false
-		presented := false
+		presented, ready := false, false
 		for scanner.Scan() {
 			line := scanner.Text()
+			if strings.HasPrefix(line, videoStatsPrefix) {
+				if stats, _, _ := monitor.sample(line, time.Now()); stats != nil {
+					a.mu.Lock()
+					if a.job == id && a.legacyOutput != nil {
+						a.legacyOutput.Stats = stats
+					}
+					a.mu.Unlock()
+				}
+				continue
+			}
 			if receipt.matches(line) {
 				presented = true
 				line = "ScreenBridge first video frame submitted to the display window"
 			}
 			a.appendPlayerLog("[legacy] " + line)
-			placed = placed || strings.Contains(line, "Wyse pinned output ready")
+			if !pair && !ready {
+				ready = evidence.observe(line)
+			}
 			a.mu.Lock()
 			if a.job != id {
 				a.mu.Unlock()
 				continue
 			}
-			if !pair && !frames && a.status.Profile != nil && matchesDecodedFrameSize(line, a.status.Profile.Width, a.status.Profile.Height) && strings.Contains(line, "pix_fmt: vaapi") {
-				frames = true
-			}
-			if !pair && placed && frames && a.status.State == "starting" {
+			if ready && a.status.State == "starting" && a.legacyOutput != nil {
+				a.legacyOutput.Codec, a.legacyOutput.Decoder = evidence.codec, evidence.decoder
+				if evidence.codec == "" && linuxVideoCodec(a.effectiveHardwareProfile()) == "H.264" {
+					a.legacyOutput.Codec = "H.264"
+				}
+				a.legacyOutput.ConnectMs = max(int64(1), time.Since(monitor.started).Milliseconds())
 				a.ready = true
 				a.status.State = "rendering_unverified"
 				if a.legacyTimer != nil {
@@ -998,6 +1025,7 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 		a.done = nil
 		a.ready = false
 		a.apply = nil
+		a.legacyOutput = nil
 		a.status.Profile = nil
 		a.status.Layout = ""
 		a.status.State = "waiting_host"
@@ -1096,8 +1124,10 @@ func (a *Agent) refresh() {
 	powerRun := a.power.run
 	needProbe := !inStandby || manage
 	seqBefore := a.displayCommitSeq
+	android := a.androidPlayback
 	a.mu.Unlock()
 
+	samples := android.readStats()
 	var probed []Display
 	var probeOK bool
 	if needProbe {
@@ -1154,6 +1184,7 @@ func (a *Agent) refresh() {
 	a.expireLeaseLocked(time.Now())
 	a.expireClaimsLocked(time.Now())
 	a.refreshAndroidPlaybackLocked(time.Now())
+	a.applyAndroidStatsLocked(samples)
 	if a.pairing.Expired(time.Now()) {
 		a.rotatePINLocked()
 	}
@@ -1252,6 +1283,7 @@ func (a *Agent) handle(w http.ResponseWriter, r *http.Request) {
 			"exact_output_modes":    true,
 			"split_display_preview": true,
 			"quality_modes":         true,
+			"performance_overlay":   true,
 			"short_pairing":         true,
 			"exclusive_session":     true,
 			"update_supported":      a.updateSupported(),

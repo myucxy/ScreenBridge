@@ -27,6 +27,9 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.concurrent.TimeUnit;
+import org.json.JSONException;
+import org.json.JSONObject;
 
 final class PlaybackBackend {
     static final boolean BUNDLED = true;
@@ -60,8 +63,8 @@ final class PlaybackBackend {
         return mode;
     }
 
-    void update(ControlAgent.Playback request, SurfaceView surface, Consumer<String> report) {
-        var session = new Session(request, report);
+    void update(ControlAgent.Playback request, SurfaceView surface, Consumer<String> report, Consumer<JSONObject> stats) {
+        var session = new Session(request, report, stats);
         current = session;
         if (surface == null) {
             PLAYER.execute(() -> run(session, null));
@@ -91,9 +94,9 @@ final class PlaybackBackend {
         }
     }
 
-    void start(ControlAgent.Playback request, android.view.Surface surface, Consumer<String> report) {
+    void start(ControlAgent.Playback request, android.view.Surface surface, Consumer<String> report, Consumer<JSONObject> stats) {
         stop();
-        var session = new Session(request, report);
+        var session = new Session(request, report, stats);
         current = session;
         PLAYER.execute(() -> {
             try { run(session,surface); }
@@ -172,7 +175,17 @@ final class PlaybackBackend {
             session.nativeStart = true;
             try {
                 connection.start(new SilentAudio(), decoder, session, session.canceled::get);
-                if (session.started.get() && !session.canceled.get()) session.stopped.take();
+                while (session.started.get() && !session.canceled.get() && session.stopped.poll(1, TimeUnit.SECONDS) == null) {
+                    if (session.stats == null || !session.sentFrame.get() || session.canceled.get()) continue;
+                    try {
+                        var sample = decoder.sample();
+                        if (sample == null || session.canceled.get()) continue;
+                        session.stats.accept(new JSONObject().put("received_fps", sample.receivedFps())
+                            .put("decoded_fps", sample.decodedFps()).put("rendered_fps", sample.renderedFps())
+                            .put("avg_decode_ms", sample.decodeMs()).put("avg_render_ms", sample.renderMs())
+                            .put("pacer_dropped", sample.dropped()).put("idr_requests", sample.idr()));
+                    } catch (JSONException | RuntimeException ignored) { /* Keep playback independent of telemetry. */ }
+                }
             } finally {
                 session.nativeStart = false;
                 if (session.started.get()) connection.stop();
@@ -189,6 +202,7 @@ final class PlaybackBackend {
     private static final class Session implements NvConnectionListener {
         final ControlAgent.Playback request;
         final Consumer<String> report;
+        final Consumer<JSONObject> stats;
         final AtomicBoolean canceled = new AtomicBoolean();
         final AtomicBoolean started = new AtomicBoolean();
         final AtomicBoolean presented = new AtomicBoolean();
@@ -198,7 +212,11 @@ final class PlaybackBackend {
         final LinkedBlockingQueue<Boolean> stopped = new LinkedBlockingQueue<>(1);
         volatile boolean nativeStart;
 
-        Session(ControlAgent.Playback request, Consumer<String> report) { this.request = request; this.report = report; }
+        Session(ControlAgent.Playback request, Consumer<String> report, Consumer<JSONObject> stats) {
+            this.request = request;
+            this.report = report;
+            this.stats = stats;
+        }
         void cancel() {
             canceled.set(true);
             stopped.offer(true);

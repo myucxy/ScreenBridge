@@ -94,8 +94,37 @@ func TestStreamArgumentsWithHardware(t *testing.T) {
 	}
 	ihd := HardwareProfile{Vendor: "intel", VAAPIDriver: "iHD", Codecs: []string{"H.264", "HEVC"}, HardwareDecode: true, MaxBitrateKbps: 80000}
 	argsIHD := streamArgumentsWithHardware("192.168.1.5:48989", Profile{Width: 2560, Height: 1440, FPS: 60, Bitrate: 40000}, false, ihd, false)
-	if flagVal(argsIHD, "--video-decoder") != "hardware" || flagVal(argsIHD, "--video-codec") != "auto" || flagVal(argsIHD, "--bitrate") != "40000" {
+	if flagVal(argsIHD, "--video-decoder") != "hardware" || flagVal(argsIHD, "--video-codec") != "HEVC" || flagVal(argsIHD, "--bitrate") != "40000" {
 		t.Fatalf("unexpected iHD stream args: %v", argsIHD)
+	}
+	av1 := ihd
+	av1.Codecs = []string{"H.264", "HEVC", "AV1"}
+	for _, test := range []struct {
+		driver, model                       string
+		legacy, software, fallback, windows bool
+		want                                string
+	}{
+		{driver: "iHD", want: "auto"}, {driver: "radeonsi", want: "auto"},
+		{driver: "i965", want: "H.264"}, {driver: "iHD", model: "Dell Wyse 3040", want: "H.264"},
+		{driver: "iHD", model: "Intel CherryView", want: "H.264"},
+		{driver: "iHD", legacy: true, want: "H.264"}, {software: true, want: "H.264"},
+		{driver: "iHD", fallback: true, want: "H.264"}, {windows: true, want: "auto"}, {windows: true, fallback: true, want: "H.264"},
+	} {
+		hw := av1
+		hw.VAAPIDriver, hw.Model, hw.LegacyIntelXorg, hw.HardwareDecode = test.driver, test.model, test.legacy, !test.software
+		for _, overlay := range []bool{true, false} {
+			args := streamArgumentsWithHardware("host", Profile{QualityMode: "sharp_text", PerformanceOverlay: overlay}, test.windows, hw, test.fallback)
+			if flagVal(args, "--video-codec") != test.want || !slices.Contains(args, "--no-hdr") ||
+				(test.want == "H.264" && (!slices.Contains(args, "--no-yuv444") || slices.Contains(args, "--yuv444"))) ||
+				slices.Contains(args, "--performance-overlay") != overlay || slices.Contains(args, "--no-performance-overlay") == overlay ||
+				(test.windows && flagVal(args, "--video-decoder") != "hardware") {
+				t.Fatalf("unsafe negotiation %+v: %v", test, args)
+			}
+		}
+	}
+	av1.Codecs = []string{"H.264", "AV1"}
+	if linuxVideoCodec(av1) != "auto" {
+		t.Fatal("AV1-only modern decoder was not unlocked")
 	}
 	argsFallback := streamArgumentsWithHardware("192.168.1.5:48989", Profile{Width: 2560, Height: 1440, FPS: 60, Bitrate: 40000}, false, ihd, true)
 	if flagVal(argsFallback, "--video-codec") != "H.264" {
@@ -243,13 +272,13 @@ func TestTouchStreamEndpointDeliversNDJSONFrames(t *testing.T) {
 	dir := t.TempDir()
 	token := "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	a := &Agent{
-		stateDir:        dir,
-		dataDir:         dir,
-		controlOnly:     true,
-		platformPlayer:  "fake-player",
-		saved:           Saved{DeviceID: "0123456789abcdef0123456789abcdef", Paired: map[string]bool{digest(token): true}},
-		lease:           controlcore.Lease{ID: "lease-stream-1", Owner: digest(token), Peer: "127.0.0.1", Explicit: true, Expires: time.Now().Add(time.Minute)},
-		outputs:         make(map[string]*outputSession),
+		stateDir:       dir,
+		dataDir:        dir,
+		controlOnly:    true,
+		platformPlayer: "fake-player",
+		saved:          Saved{DeviceID: "0123456789abcdef0123456789abcdef", Paired: map[string]bool{digest(token): true}},
+		lease:          controlcore.Lease{ID: "lease-stream-1", Owner: digest(token), Peer: "127.0.0.1", Explicit: true, Expires: time.Now().Add(time.Minute)},
+		outputs:        make(map[string]*outputSession),
 	}
 	a.status = Status{
 		DeviceID:   a.saved.DeviceID,

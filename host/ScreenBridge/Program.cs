@@ -1037,16 +1037,43 @@ sealed partial class MainWindow : Form
         }
         finally{_loadingIdle=false;}
     }
+    bool ReceiverOnline(string address) => !_offlineReceivers.Contains(address) && !_repairReasons.ContainsKey(address);
+
+    bool OwnsOutput(string address, string connector) =>
+        _outputControllers.GetValueOrDefault(address)?.HasRoute(connector) == true ||
+        _desiredConnection && _client is not null && _pairedReceivers.GetValueOrDefault(address) == _client;
+
+    internal static bool HasLiveTelemetry(BoxStatus? status, bool online, Func<string, bool> ownsOutput) =>
+        online && status is { Usage: null or "owned", Outputs: {} outputs } &&
+        outputs.Any(output => output is { Occupied: false, State: "streaming" or "rendering_unverified", Stats: not null }
+            && ownsOutput(output.Connector));
+
     async Task Poll()
     {
-        ApplyPendingDesktopFocus();
-        if (_desktopRefreshPending && !_windowsPower.Locked && !_windowsPower.Asleep)
+        var nextInterval = 2000;
+        try
         {
-            await RefreshDesktopInventoryAsync(_configurationLifetime.Token);
-            return;
+            ApplyPendingDesktopFocus();
+            if (_desktopRefreshPending && !_windowsPower.Locked && !_windowsPower.Asleep)
+            {
+                await RefreshDesktopInventoryAsync(_configurationLifetime.Token);
+                return;
+            }
+            await PollConnected();
+            if (!_desktopActionWaiting && !_wakePollPending && !_windowsPower.Locked && !_windowsPower.Asleep)
+                await PollIdleReceivers();
+            if (_windowsPower.Locked || _windowsPower.Asleep) return;
+            // Legacy playback may have a newer status than the inventory cache.
+            bool Live(string address, BoxStatus? status) => HasLiveTelemetry(status, ReceiverOnline(address), connector => OwnsOutput(address, connector));
+            var legacy = _desiredConnection ? _client?.Address.ToString() : null;
+            if ((legacy is not null && Live(legacy, _box)) ||
+                _inventories.Any(pair => pair.Key != legacy && Live(pair.Key, pair.Value)))
+                nextInterval = 1000;
         }
-        await PollConnected();
-        if(!_desktopActionWaiting&&!_wakePollPending&&!_windowsPower.Locked&&!_windowsPower.Asleep)await PollIdleReceivers();
+        finally
+        {
+            if (!_cleanedUp && _timer.Interval != nextInterval) _timer.Interval = nextInterval;
+        }
     }
 
     async Task PollConnected()
@@ -1180,8 +1207,12 @@ sealed partial class MainWindow : Form
         SetStatus(()=>UiLanguage.Text("正在重新连接接收端…", "Reconnecting to receiver…"));
         if(_desiredLayout=="extend")WindowsDisplay.Apply(_screen!,_desiredProfile);
         if(_desiredVideoPort!=0)await _capture.EnsureStarted(_desiredLayout,ReceiverAddress());
-        await Client.Presence("online");
-        await Client.Apply(_box.DisplayGeneration,_desiredProfile,_desiredLayout,_desiredVideoPort);
+        var cancellation = _configurationLifetime.Token;
+        var retryClient = Client;
+        await retryClient.Presence("online", cancellation);
+        var overlay = StreamingPerformanceStore.ReadOverlay(_settingsFolder);
+        var info = overlay ? await retryClient.Info(cancellation) : null;
+        await retryClient.Apply(_box.DisplayGeneration, _desiredProfile, _desiredLayout, _desiredVideoPort, cancellation, overlay, info);
     }
 
     async Task PollIdleReceivers()
@@ -1467,12 +1498,16 @@ sealed partial class MainWindow : Form
         if(_box?.Display.Connector==""&&_box.Displays?.Count(display=>display.Active)>1)
             throw new BoxRequestException("MULTI_DISPLAY_NEEDS_MAPPING");
         VerifyLayout(layout,port);
-        var receiver=port!=0?capability??await RequireManagedReceiver():null;
+        var overlay=StreamingPerformanceStore.ReadOverlay(_settingsFolder);
+        var applyInfo=overlay || (port!=0 && capability is null) ? await client.Info(cancellation) : info;
+        if (port!=0 && !applyInfo.AlternateStreaming)
+            throw new InvalidOperationException(Text("请更新接收端以使用一键连接。", "Update the receiver to enable integrated display switching."));
+        var receiver=port!=0?applyInfo:null;
         var modes=ModesFor(layout);
         var selected=preferred??modes.FirstOrDefault();
         if(_box==null||selected==null||!modes.Contains(selected))throw new InvalidOperationException(UiLanguage.Text("所选档位目前无法在双端使用。","The selected mode is no longer available on both displays."));
         _desiredConnection=false;
-        if(_box.StreamProfile is not null&&(_box.Layout!=layout||_box.StreamProfile!=selected||port!=0&&!_capture.IsReady(layout)))await client.Stop(cancellation);
+        if(_box.StreamProfile is not null&&(_box.Layout!=layout||_box.StreamProfile!=selected.ForReceiver(applyInfo,overlay)||port!=0&&!_capture.IsReady(layout)))await client.Stop(cancellation);
         try
         {
             if(layout=="extend")
@@ -1493,7 +1528,7 @@ sealed partial class MainWindow : Form
             await client.Presence("online",cancellation);
             if(receiver is not null)await _capture.Pairing.Ensure(client,client.Address,receiver.DeviceId,cancellation);
             _box=await client.Status(cancellation);
-            await client.Apply(_box.DisplayGeneration,selected,layout,port,cancellation);
+            await client.Apply(_box.DisplayGeneration,selected,layout,port,cancellation,overlay,applyInfo);
         }
         catch
         {

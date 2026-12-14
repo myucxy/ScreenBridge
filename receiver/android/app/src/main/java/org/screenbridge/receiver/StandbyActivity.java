@@ -64,6 +64,10 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
     private ControlAgent.Playback secondPlayback;
     private SurfaceView secondSurface;
     private TextView secondConnecting;
+    private TextView primaryHud, secondaryHud;
+    // Both views use the same UI Handler. Removing one timer must not cancel the other.
+    private final Runnable primaryHudExpiry = this::updatePlaybackCover;
+    private final Runnable secondaryHudExpiry = this::updatePlaybackCover;
     private SecondaryPlayback secondPlayer;
     private volatile boolean playerReady;
     private AlertDialog exitDialog;
@@ -412,6 +416,11 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         if (java.util.Objects.equals(currentPlayback, request)) return;
         cancelTouch();
         player.stop();
+        if (primaryHud != null) {
+            primaryHud.removeCallbacks(primaryHudExpiry);
+            root.removeView(primaryHud);
+            primaryHud = null;
+        }
         if (surface != null) {
             root.removeView(surface);
             surface = null;
@@ -432,6 +441,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 ? new FrameLayout.LayoutParams(Math.round(scale * request.width()), Math.round(scale * request.height()), Gravity.CENTER)
                 : new FrameLayout.LayoutParams(-1, -1);
             root.addView(surface, 0, bounds);
+            primaryHud = createHud(request, surface);
             standby.setVisibility(View.GONE);
             var text = new TextView(localized());
             text.setText(R.string.connecting);
@@ -449,7 +459,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
                 connecting = null;
             }
             WORKER.execute(() -> agent.report(viewSession, request.id(), result));
-        }));
+        }), stats -> runOnUiThread(() -> updateStats(request, viewSession, false, stats)));
     }
 
     private FrameLayout.LayoutParams regionBounds(ControlAgent.Region region) {
@@ -473,6 +483,11 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         if(java.util.Objects.equals(secondPlayback,request))return;
         if (touchSurface != null && touchSurface == secondSurface) cancelTouch();
         secondPlayer.stop();
+        if (secondaryHud != null) {
+            secondaryHud.removeCallbacks(secondaryHudExpiry);
+            root.removeView(secondaryHud);
+            secondaryHud = null;
+        }
         if(secondSurface!=null){root.removeView(secondSurface);secondSurface=null;}
         if(secondConnecting!=null){root.removeView(secondConnecting);secondConnecting=null;}
         secondPlayback=request;
@@ -480,6 +495,7 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
         if(!request.pairing()) {
             secondSurface=new SurfaceView(this);
             root.addView(secondSurface,0,regionBounds(request.region()));
+            secondaryHud = createHud(request, secondSurface);
             secondConnecting=new TextView(localized());secondConnecting.setText(R.string.connecting);
             secondConnecting.setGravity(Gravity.CENTER);secondConnecting.setTextColor(android.graphics.Color.WHITE);
             root.addView(secondConnecting,regionBounds(request.region()));
@@ -488,10 +504,62 @@ public final class StandbyActivity extends Activity implements DisplayManager.Di
             if(secondPlayback!=request||!foreground||session!=viewSession)return;
             if(secondConnecting!=null&&result.equals("first_frame")){root.removeView(secondConnecting);secondConnecting=null;}
             WORKER.execute(()->agent.report(viewSession,request.id(),result,true));
+        }, stats -> updateStats(request, viewSession, true, stats));
+    }
+
+    private TextView createHud(ControlAgent.Playback request, SurfaceView video) {
+        if (!request.performanceOverlay()) return null;
+        var hud = new TextView(this);
+        hud.setTextSize(android.util.TypedValue.COMPLEX_UNIT_DIP, 12);
+        hud.setTextColor(android.graphics.Color.WHITE);
+        hud.setBackgroundColor(0xA6000000);
+        float density = getResources().getDisplayMetrics().density;
+        int horizontal = Math.round(8 * density), vertical = Math.round(4 * density);
+        hud.setPadding(horizontal, vertical, horizontal, vertical);
+        hud.setVisibility(View.GONE);
+        hud.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        int idx = root.indexOfChild(video);
+        root.addView(hud, idx >= 0 ? idx + 1 : 0, new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.LEFT));
+        video.addOnLayoutChangeListener((v, left, top, right, bottom, ol, ot, or, ob) -> {
+            int w = Math.max(0, right - left), h = Math.max(0, bottom - top);
+            if (hud.getX() != left) hud.setX(left);
+            if (hud.getY() != top) hud.setY(top);
+            // TextView requests layout even when a max dimension is unchanged.
+            if (hud.getMaxWidth() != w || hud.getMaxHeight() != h) {
+                hud.post(() -> {
+                    if (hud.getMaxWidth() != w) hud.setMaxWidth(w);
+                    if (hud.getMaxHeight() != h) hud.setMaxHeight(h);
+                });
+            }
         });
+        return hud;
+    }
+
+    private void updateStats(ControlAgent.Playback request, int viewSession, boolean secondary, JSONObject stats) {
+        if (!foreground || session != viewSession || request != (secondary ? secondPlayback : currentPlayback)) return;
+        WORKER.execute(() -> agent.publishStats(viewSession, request.id(), stats, secondary));
+        TextView hud = secondary ? secondaryHud : primaryHud;
+        if (hud == null) return;
+        String decode = !stats.isNull("avg_decode_ms") ? String.format(Locale.ROOT, "%.1f ms", stats.optDouble("avg_decode_ms")) : "—";
+        hud.setText(String.format(Locale.ROOT, "H.264  %d×%d  %.1f FPS%nDecode %s  Drop %d  IDR %d",
+            request.width(), request.height(), stats.optDouble("rendered_fps"), decode,
+            stats.optLong("pacer_dropped"), stats.optLong("idr_requests")));
+        hud.setTag(android.os.SystemClock.uptimeMillis());
+        Runnable hudExpiry = secondary ? secondaryHudExpiry : primaryHudExpiry;
+        hud.removeCallbacks(hudExpiry);
+        hud.postDelayed(hudExpiry, 3000);
+        updatePlaybackCover();
+    }
+
+    private void showHud(TextView hud, ControlAgent.Playback request) {
+        if (hud == null) return;
+        boolean live = hud.getTag() instanceof Long stamp && android.os.SystemClock.uptimeMillis() - stamp < 3000;
+        hud.setVisibility(live && snapshot.sleeping().isEmpty() && !snapshot.masked(request) ? View.VISIBLE : View.GONE);
     }
 
     private void updatePlaybackCover() {
+        showHud(primaryHud, currentPlayback);
+        showHud(secondaryHud, secondPlayback);
         boolean showStandby = snapshot.sleeping().isEmpty() && (currentPlayback == null || currentPlayback.pairing()) &&
             (secondPlayback==null||secondPlayback.pairing());
         standby.setVisibility(showStandby ? View.VISIBLE : View.GONE);

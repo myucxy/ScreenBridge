@@ -32,6 +32,10 @@ sealed partial class MainWindow
             case "settings-mirror":
                 _layoutMode.SelectedIndex = command.Value == true ? 1 : 0;
                 break;
+            case "settings-performance-overlay" when command.Value is bool enabled:
+                StreamingPerformanceStore.SaveOverlay(_settingsFolder, enabled);
+                _settingsStatus.Text = Text("性能叠加设置已保存，下次连接或重连时生效。", "Overlay preference saved. Applies on the next connection or reconnect.");
+                break;
             case "settings-performance" when command.Name is "balanced" or "low_latency" or "sharp_text":
                 StreamingPerformanceStore.Save(_settingsFolder, StreamingPerformanceStore.Parse(command.Name));
                 _settingsStatus.Text = Text("性能与画质档位已保存，将在下次连接时生效。", "Performance mode saved. Applies on the next connection.");
@@ -168,6 +172,7 @@ sealed partial class MainWindow
             StreamingPerformanceStore.ToWireValue(StreamingPerformanceStore.Read(_settingsFolder)), preferences.Experimental, box?.IdleSeconds,
             info?.HostDisplayPower == true, target != null && target == _touchOwner && _touchRun is { IsCancellationRequested: false }, info?.TouchReturn == true,
             _hostStatus.Text, target==_client?_dpi.Text:"", updates.AutoCheckUpdates, updates.IncludePrereleases, _clientVersionBadge.Text, _clientUpdateStatus.Text,
-            HasNewerClientRelease(), _pendingClientUpdate?.Version, _pendingClientUpdate?.ApplyOnExit == true, _latestRelease?.Body, receivers, message, wakeSupported, _latestRelease is not null);
+            HasNewerClientRelease(), _pendingClientUpdate?.Version, _pendingClientUpdate?.ApplyOnExit == true, _latestRelease?.Body, receivers, message, wakeSupported, _latestRelease is not null,
+            StreamingPerformanceStore.ReadOverlay(_settingsFolder));
     }
 }

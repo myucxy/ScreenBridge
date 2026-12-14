@@ -4,12 +4,11 @@
 
 ## 简体中文
 
-### 本版变更
+### 本版变更（预发布）
 
-- 修复 Windows 重新编号后两个触控分区可能指向同一块扩展屏的问题。开启触控时核对显示器标识和视频采集通道，映射发生变化时停止旧授权。
-- Android 右侧退出手势区恢复普通点按。Debian 按屏幕旋转方向转换触点，Windows 控制端和接收端改进坐标取整。
-- 选中接收端后，打开「连接与维护」查看各路画面、授权触控、唤醒屏幕和管理配对。「查看更新」定位到对应设备。「设置与偏好 → 本机诊断」集中管理这台电脑的显示和串流环境。
-- 控制端版本号移至标题栏。软件更新按钮统一尺寸与间距，窄窗口可自动换行。
+- **接收端性能叠加开关（默认关闭）**：在 Windows 控制端「设置与偏好 → 本机串流」新增「在接收端画面显示性能叠加信息」开关，按接收端 `/v1/info` 能力门控下发，兼容旧版严格 JSON 接收端。Debian 与 Win64 显式透传 `--performance-overlay` / `--no-performance-overlay`；Android 开启时在主/副画面左上角显示半透明 HUD（分辨率、编码、渲染 FPS、解码耗时、丢帧、IDR），遮盖、待机或超过 3 秒无新样本时自动隐藏。
+- **控制端内嵌实时串流诊断（不遮挡副屏、无需重连）**：Linux 全部播放会话（含镜像、软解与低帧率）统一通过每秒 1 行完成窗口统计上报实时指标，Android 通过 PTS 匹配环形缓冲独立上报，严格隔离至所属主机且 3 秒自动过期。Avalonia 控制端「连接与维护」页就地刷新接收/解码/渲染 FPS、解码与渲染耗时、丢帧/IDR、协商编码、解码后端、配置码率与连接耗时，不重建按钮、不抢占焦点、不打断待确认操作。
+- **现代硬件 AV1 自动解锁与有线低延迟 FEC 5%**：主机侧开放 `av1_mode = 0` 与 `hevc_mode = 0` 并行探测，低延迟档 `fec_percentage` 调为 `5`（均衡与文字锐利档保持 `20`），全部档位继续强制 `lan_encryption_mode = 2` 与 `wan_encryption_mode = 2`。Wyse 3040 / CherryView / `i965` / 软解 / 兼容回退严格锁定 `H.264 + --no-yuv444 + --no-hdr`；现代 Debian 具备 AV1 硬解走 `auto`，仅有 HEVC 硬解显式使用 `HEVC` 排除 AV1；Win64 与现代 Debian 均保留 `starting` 与 `rendering_unverified` 阶段单次自动回退 H.264 4:2:0。
 
 ### 下载与升级
 
@@ -20,20 +19,19 @@
 | `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` | Android 9 及以上 ARM64 接收端，同应用 ID 和发行签名的旧版可覆盖安装。 |
 | `@DEBIAN_ASSET@` | Debian 13 amd64 / Xorg 接收端，适用于 Wyse 3040 等设备。 |
 
-建议控制端与接收端一起升级。先断开串流并退出旧控制端，使用原目录安装，保留配对和方案。首次使用扩展或重新启用已禁用的驱动时，请按 Windows 提示授权。参见[使用说明与界面截图](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md)。
+建议控制端与接收端一起升级（如需体验接收端性能叠加与实时统计，接收端也需升级至本预发布版）。先断开串流并退出旧控制端，使用原目录安装，保留配对和方案。参见[使用说明与界面截图](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md)。
 
 ### 验证范围和已知限制
 
-已通过中英文宽窄窗口、Windows 后台轮询、跨端配置联调和触控模拟测试，覆盖显示器编号互换、负坐标、分区归属、边缘点击和退出手势。未在实体触摸屏上做端到端点击验收。本机同时只授权一台接收端。Android 支持同一屏上本机使用的分区，Windows 和 Debian 仅支持符合条件的单个整屏。Android 退出手势区的按下事件可能短暂延后。
+本预发布版已通过完整自动化验证：Go 全量与 `-race` 竞态测试、Windows 23 组测试（含 DPAPI 存储清理、能力门控、AV1/FEC 与强加密不变量）、Avalonia 中英文常规/窄窗实时统计与焦点保持烟雾测试、Android Java 编译与 `VideoStatsTest` / `ExitSwipeTest`，以及两轮 `agy` CLI 独立审查。**实体接收端（Win64 / Android / Wyse 3040 / 现代 Debian）端到端播放、真实 AV1 硬编硬解协商及有线 `fec_percentage = 5` 实机表现待本预发布版实测验收。** 现行 Win64 便携接收端使用官方未打 Linux 统计补丁的 Moonlight Qt，控制端可显示其协商编码、解码后端、码率与连接耗时，若需查看每秒 FPS 与解码延迟可在设置中开启「接收端性能叠加信息」。
 
 ## English
 
-### Changes
+### Changes (Pre-release)
 
-- Fixes two touch regions targeting the same virtual screen after Windows renumbers displays. The controller verifies monitor and video capture identities before enabling touch and stops the previous grant when the mapping changes.
-- Restores taps in the Android exit gesture area. Debian now maps touch to the rotated display. Windows controllers and receivers round touch coordinates more accurately.
-- Select a receiver and open Connection tools to see stream details, allow touch, wake the display or manage pairing. View updates locates that device. Settings → PC diagnostics groups local display and streaming tools.
-- The title bar now shows the controller version. Update buttons use consistent sizing and spacing and wrap in narrow windows.
+- **Receiver performance overlay toggle (default off)**: Added "Show performance overlay on receiver" under *Settings and preferences → PC streaming*. The preference is capability-gated on `/v1/info` (`performance_overlay: true`) so older strict-JSON receivers never receive unknown fields. Debian and Win64 pass explicit `--performance-overlay` / `--no-performance-overlay`; Android renders a translucent corner HUD per active primary/split region (resolution, codec, rendered FPS, decode latency, drops, IDR) and hides it when masked, sleeping, or stale (> 3 s).
+- **Embedded live stream diagnostics in the controller (no reconnect required)**: Enabled completed 1-second window telemetry across all Linux Moonlight Qt sessions (while keeping adaptive rate reduction restricted to legacy Intel Xorg above 30 FPS) and added PTS-matched ring-buffer stats on Android, strictly isolated to the owning host with 3-second expiry. The Avalonia *Connection tools* page updates live received/decoded/rendered FPS, decode/render ms, drops/IDR, negotiated codec, decoder backend, target bitrate, and connection time in place without rebuilding buttons, stealing keyboard focus, or cancelling pending confirmations.
+- **Modern hardware AV1 auto-unlock and wired low-latency FEC (5%)**: Enabled host `av1_mode = 0` alongside `hevc_mode = 0` and lowered `LowLatency` `fec_percentage` to `5` (`Balanced` and `SharpText` stay at `20`), keeping mandatory `lan_encryption_mode = 2` and `wan_encryption_mode = 2`. Wyse 3040, CherryView, `i965`, software decode, and compatibility fallbacks remain strictly locked to `H.264 + --no-yuv444 + --no-hdr`; modern Debian uses `auto` when AV1 VLD is probed and explicit `HEVC` when HEVC-only; both Win64 and modern Debian preserve single-attempt H.264 4:2:0 fallback across both `starting` and `rendering_unverified` failures.
 
 ### Downloads and upgrades
 
@@ -44,11 +42,11 @@
 | `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` | Android 9 or later on ARM64. Updates older builds with the same application ID and release signature. |
 | `@DEBIAN_ASSET@` | Debian 13 amd64 / Xorg receiver for devices including Wyse 3040. |
 
-Upgrade the controller and receivers together. Disconnect streams and exit the old controller before installing in the same directory to keep pairings and plans. Windows may ask for permission the first time you extend the desktop or enable a disabled adapter. See the [guide and screenshots](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md).
+Upgrade the controller and receivers together to use the overlay toggle and live telemetry. Disconnect streams and exit the old controller before installing in the same directory to keep pairings and plans. See the [guide and screenshots](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md).
 
 ### Verification and limitations
 
-Local checks passed for wide and narrow Chinese and English layouts, Windows background polling, configuration interop and simulated touch. Tests covered swapped display names, negative coordinates, region ownership, edge taps and exit gestures. End-to-end taps on physical touchscreens remain unverified. Each PC can authorize one receiver at a time. Android supports regions used by this PC on one panel. Windows and Debian support a single eligible full display. Presses inside the Android exit gesture area may be briefly delayed.
+Automated verification passed for the full Go suite and `-race` checks, all 23 Windows host test groups (including DPAPI cleanup, capability gating, AV1/FEC, and mandatory encryption invariants), wide and narrow Chinese/English Avalonia live-telemetry and focus smoke checks, Android Java compilation and `VideoStatsTest` / `ExitSwipeTest`, plus two rounds of independent `agy` CLI review. **Physical-device end-to-end playback (Win64 / Android / Wyse 3040 / modern Debian), real AV1 hardware negotiation, and wired `fec_percentage = 5` latency/loss measurements remain pending validation on this pre-release.** The current Windows receiver uses stock Moonlight Qt without the Linux stats patch: the controller shows its negotiated codec, decoder backend, target bitrate, and connection time, while live per-second FPS and decode latency can be viewed by enabling the receiver performance overlay toggle.
 
 ## 校验与上游源码 · Verification and upstream source
 
