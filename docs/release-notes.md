@@ -6,9 +6,10 @@
 
 ### 本版变更
 
-- 修复 Wyse 3040 等 Debian 接收端无法读取机身电源键的问题。亮屏短按打开电源菜单，默认选中「取消」，熄屏短按唤醒。升级时自动刷新专用电源键设备。
-- 修复 Windows 登录时多屏恢复较慢，控制端提示「操作超时」后不再自动更新的问题。控制端打开后立即开始读取状态，后台独立完成初次设备探测和重连。
-- Android 接收端与 Windows 接收端预览版同步更新版本号，沿用原有配对和选屏方式。
+- 修复 Debian 接收端换屏后旧分区占用新屏、从分屏恢复整屏时误报解码像素超限的问题。播放、分区申请和重连预留按画面去重。
+- Wyse 3040 检测到 i965 支持 H.264 硬件解码后，可按显示器当前模式尝试 2560 × 1440、60 FPS，或两个 1280 × 1440 分区。保留最多两路、合计 32 Mbps 的限制。
+- 旧款 Intel 硬解设备持续过载，或解码后迟迟未显示首帧时，接收端会降低该路串流帧率并重连，保留原生分辨率。相同条件下可在 30 分钟内复用稳定档位。
+- 软件解码时，2K 整屏可自动尝试 30 FPS。Windows 控制端会提示软件解码限制及 VA-API 检查建议。Android 和 Windows 接收端预览版保留原有配对和选屏方式。
 
 ### 下载与升级
 
@@ -23,15 +24,16 @@
 
 ### 验证范围和已知限制
 
-电源菜单适用于具备独立 ACPI 电源按键的设备。部分机型只能上报短按，建议使用快速双按确认。Windows 后台恢复多个屏幕仍可能需要时间。实际输出分辨率和播放路数取决于主机、接收端和网络。
+本地测试覆盖 2K 整屏与分区连接检查、换屏、重连、并发访问和模拟过载降帧。降帧重连时该路画面可能短暂中断。Wyse 3040 尚未完成 2K 60 FPS 持续播放实测。4K 需显示输出和解码器同时支持，超出 Wyse 3040 的官方显示规格。
 
 ## English
 
 ### Changes
 
-- Restores physical power button access on Debian receivers such as the Wyse 3040. A short press opens the power menu with Cancel selected or wakes a sleeping display. Upgrades refresh dedicated power button devices automatically.
-- Fixes a Windows sign-in issue where slow multi-display recovery could leave the dashboard showing a timeout and stale connection counts. The dashboard starts reading status immediately while the host discovers receivers and restores streams in the background.
-- Android and the Windows receiver preview receive matching version updates and retain their existing pairing and display selection behavior.
+- Fixes stale regions marking replacement displays as busy and false pixel limit errors when restoring a full display on Debian. Each stream, region claim or reconnect reservation counts only once per output.
+- When i965 reports H.264 hardware decoding, the Wyse 3040 can try the current display mode at 2560 × 1440 and 60 fps or two 1280 × 1440 regions. The two-stream and combined 32 Mbps limits remain in place.
+- On older Intel hardware decoders, sustained overload or a missing first frame after decoding triggers a lower frame rate and a reconnect for the affected stream. Resolution stays unchanged. The receiver can reuse a stable rate for 30 minutes under matching conditions.
+- Software decoding can try 30 fps for a full 1440p display. The Windows controller explains the software limit and suggests checking VA-API. Android and the Windows receiver preview retain existing pairing and display selection behavior.
 
 ### Downloads and upgrades
 
@@ -46,7 +48,7 @@ Upgrade the controller and receivers together. Disconnect streams and exit the o
 
 ### Verification and limitations
 
-The menu requires a dedicated ACPI power button. Some devices only report short presses, so double-tap to confirm. Restoring multiple Windows displays can still take time. Actual output modes and simultaneous streams depend on the host, receiver and network.
+Local tests covered full and split 1440p admission, monitor replacement, reconnection, concurrency and simulated overload. The affected stream may briefly pause during a rate change. Sustained 1440p60 playback on a physical Wyse 3040 remains unverified. 4K requires compatible display output and decoding hardware and exceeds the official Wyse 3040 display specifications.
 
 ## 校验与上游源码 · Verification and upstream source
 

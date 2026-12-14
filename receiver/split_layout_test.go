@@ -116,19 +116,19 @@ func TestSplitLayoutPreviewIsReadOnlyAndVerifiesParent(t *testing.T) {
 }
 
 func TestOutputBitrateAdmissionRejectsExhaustedBudget(t *testing.T) {
-	a := Agent{hwProfile: &HardwareProfile{MaxBitrateKbps: 32000}, outputs: map[string]*outputSession{}}
+	a := Agent{hwProfile: &HardwareProfile{HardwareDecode: true, MaxBitrateKbps: 32000}, outputs: map[string]*outputSession{}}
 	for _, connector := range []string{"A", "B", "C", "D"} {
 		a.outputs[connector] = &outputSession{outputStatus: outputStatus{Profile: &Profile{Bitrate: 8000}}, cancel: func() {}}
 	}
 	requested := Profile{Bitrate: 12000}
-	if _, ok := a.fitOutputBitrateLocked("E", requested); ok {
+	if _, code := a.checkOutputLocked("E", requested); code != "OUTPUT_STREAM_LIMIT" {
 		t.Fatal("fifth output was admitted despite the 32 Mbps aggregate budget")
 	}
-	if profile, ok := a.fitOutputBitrateLocked("A", requested); !ok || profile.Bitrate != 8000 {
+	if profile, code := a.checkOutputLocked("A", requested); code != "" || profile.Bitrate != 8000 {
 		t.Fatal("replacement cannot double-count its own previous stream")
 	}
 	delete(a.outputs, "D")
-	if profile, ok := a.fitOutputBitrateLocked("E", requested); !ok || profile.Bitrate != 8000 {
+	if profile, code := a.checkOutputLocked("E", requested); code != "" || profile.Bitrate != 8000 {
 		t.Fatal("new output should fit the remaining budget once one stream stops")
 	}
 }
@@ -310,10 +310,10 @@ func TestDesktopSplitAdmissionAndPlacement(t *testing.T) {
 		t.Fatal("another host must see the physical output occupied without seeing the split regions")
 	}
 	requested := Profile{Width: 2560, Height: 720, FPS: 45, Bitrate: desktopSplitBitrate}
-	if fitted, ok := a.fitOutputBitrateLocked(top.Connector, requested); !ok || fitted.Bitrate != desktopSplitBitrate-8000 {
+	if fitted, code := a.checkOutputLocked(top.Connector, requested); code != "" || fitted.Bitrate != desktopSplitBitrate-8000 {
 		t.Fatal("the first stream failed to reserve its sibling's minimum bitrate")
 	}
-	if _, ok := a.fitOutputBitrateLocked(adjacent.Connector, Profile{Width: 1280, Height: 720, FPS: 60, Bitrate: 8000}); ok {
+	if _, code := a.checkOutputLocked(adjacent.Connector, Profile{Width: 1280, Height: 720, FPS: 60, Bitrate: 8000}); code != "OUTPUT_STREAM_LIMIT" {
 		t.Fatal("a third stream took a reserved split decoder")
 	}
 	channel := make(chan struct{})

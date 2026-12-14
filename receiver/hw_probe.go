@@ -11,8 +11,9 @@ import (
 	"time"
 )
 
-// Validated aggregate decode ceiling for legacy X11 and software decoding.
-const legacyDecodePixelLimit int64 = 124416000
+// Software decoding has no hardware queue to absorb bursts. Keep its existing
+// aggregate safety budget separate from the X11 driver and codec selection.
+const softwareDecodePixelLimit int64 = 1920 * 1080 * 60
 
 // HardwareProfile describes the auto-probed video decode capabilities of a Debian/Linux receiver.
 type HardwareProfile struct {
@@ -127,64 +128,28 @@ func probeHardwareWithRunner(
 	vendor := detectGPUVendor(pciDevices)
 	legacyWyse := isCherryViewOrWyse3040(pciDevices, model)
 
-	// Respect explicit user override if set.
-	if override := strings.TrimSpace(envOverride); override != "" {
-		if strings.EqualFold(override, "software") || strings.EqualFold(override, "none") {
-			return HardwareProfile{
-				Vendor:         vendor,
-				VAAPIDriver:    "",
-				Codecs:         []string{"H.264"},
-				HardwareDecode: false,
-				MaxBitrateKbps: 20000,
-				Model:          model,
-			}
-		}
-		if out, err := runVAInfo(override); err == nil {
-			if parsed := parseVAInfoCodecs(out); len(parsed) > 0 {
-				codecs := parsed
-				maxBr := 80000
-				if override == "i965" || legacyWyse {
-					codecs = []string{"H.264"}
-					maxBr = 32000
-				}
-				return HardwareProfile{
-					Vendor:          vendor,
-					VAAPIDriver:     override,
-					Codecs:          codecs,
-					HardwareDecode:  true,
-					MaxBitrateKbps:  maxBr,
-					Model:           model,
-					LegacyIntelXorg: legacyWyse,
-				}
-			}
-		}
-		// Explicit override failed VA-API decode probe; fall through to safe auto-detection.
-	}
-
-	// Wyse 3040 / CherryView locks to i965 + H.264 + 32 Mbps for proven stability.
-	if legacyWyse {
-		return HardwareProfile{
-			Vendor:          "intel",
-			VAAPIDriver:     "i965",
-			Codecs:          []string{"H.264"},
-			HardwareDecode:  true,
-			MaxBitrateKbps:  32000,
-			Model:           model,
-			LegacyIntelXorg: true,
-		}
-	}
-
-	// Choose VA-API driver probe order based on detected PCI GPU vendor.
+	// Select i965 on CherryView, but verify H.264 VLD before advertising
+	// hardware decoding. Respect overrides and probe each driver at most once.
 	var candidates []string
-	switch vendor {
-	case "intel":
+	switch {
+	case legacyWyse:
+		vendor = "intel"
+		candidates = []string{"i965"}
+	case vendor == "intel":
 		candidates = []string{"iHD", "i965", ""}
-	case "amd":
+	case vendor == "amd":
 		candidates = []string{"radeonsi", ""}
-	case "nvidia":
+	case vendor == "nvidia":
 		candidates = []string{"", "nvidia"}
 	default:
 		candidates = []string{"", "iHD", "radeonsi", "i965"}
+	}
+	if override := strings.TrimSpace(envOverride); override != "" {
+		if strings.EqualFold(override, "software") || strings.EqualFold(override, "none") {
+			candidates = nil
+		} else {
+			candidates = append([]string{override}, slices.DeleteFunc(candidates, func(d string) bool { return d == override })...)
+		}
 	}
 
 	for _, driver := range candidates {
@@ -201,29 +166,34 @@ func probeHardwareWithRunner(
 			resolvedDriver = inferVAAPIDriverFromOutput(out)
 		}
 		maxBr := 80000
-		if resolvedDriver == "i965" {
+		if legacyWyse || resolvedDriver == "i965" {
 			// Legacy i965 (Gen7/Gen8) stays locked to H.264 and 32 Mbps.
+			if !slices.Contains(codecs, "H.264") {
+				continue
+			}
 			codecs = []string{"H.264"}
 			maxBr = 32000
 		}
 		return HardwareProfile{
-			Vendor:         vendor,
-			VAAPIDriver:    resolvedDriver,
-			Codecs:         codecs,
-			HardwareDecode: true,
-			MaxBitrateKbps: maxBr,
-			Model:          model,
+			Vendor:          vendor,
+			VAAPIDriver:     resolvedDriver,
+			Codecs:          codecs,
+			HardwareDecode:  true,
+			MaxBitrateKbps:  maxBr,
+			Model:           model,
+			LegacyIntelXorg: legacyWyse,
 		}
 	}
 
 	// Graceful software fallback when no working VA-API hardware decoder is available.
 	return HardwareProfile{
-		Vendor:         vendor,
-		VAAPIDriver:    "",
-		Codecs:         []string{"H.264"},
-		HardwareDecode: false,
-		MaxBitrateKbps: 20000,
-		Model:          model,
+		Vendor:          vendor,
+		VAAPIDriver:     "",
+		Codecs:          []string{"H.264"},
+		HardwareDecode:  false,
+		MaxBitrateKbps:  20000,
+		Model:           model,
+		LegacyIntelXorg: legacyWyse,
 	}
 }
 

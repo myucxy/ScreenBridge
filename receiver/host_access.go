@@ -150,7 +150,9 @@ func (a *Agent) projectStatusLocked(owner string, sharedClient, regions bool) St
 	s := a.snapshotLocked()
 	if !regions && len(a.leases) == 0 {
 		for _, layout := range a.saved.Config.Layouts {
-			s.Outputs = append(s.Outputs, outputStatus{Connector: layout.Plan.Connector, Occupied: true, State: "in_use"})
+			if len(layout.displays(s.Displays)) != 0 {
+				s.Outputs = append(s.Outputs, outputStatus{Connector: layout.Plan.Connector, Occupied: true, State: "in_use"})
+			}
 		}
 	}
 	s.SplitPlayback = a.supportsSplitPlayback()
@@ -248,7 +250,7 @@ func (a *Agent) projectStatusLocked(owner string, sharedClient, regions bool) St
 		}
 	}
 	for _, layout := range a.saved.Config.Layouts {
-		if !regions {
+		if !regions && len(layout.displays(s.Displays)) != 0 {
 			conn := layout.Plan.Connector
 			occupiedByOther[conn] = true
 			if !seenConn[conn] {

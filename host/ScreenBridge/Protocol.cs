@@ -100,6 +100,13 @@ public sealed partial class BoxClient : IDisposable
             if(current is System.Security.Authentication.AuthenticationException)return true;
         return false;
     }
+    internal static string? ResponseError(JsonElement body)
+    {
+        if(body.ValueKind!=JsonValueKind.Object || !body.TryGetProperty("error",out var error) || error.ValueKind!=JsonValueKind.String) return null;
+        var code=error.GetString();
+        return code=="OUTPUT_PIXEL_LIMIT" && body.TryGetProperty("reason",out var reason) &&
+            reason.ValueKind==JsonValueKind.String && reason.ValueEquals("software_decode") ? "OUTPUT_SOFTWARE_PIXEL_LIMIT" : code;
+    }
     async Task<T> Send<T>(HttpMethod method,string path,object? payload=null,CancellationToken cancellation=default,string? leaseOverride=null,TimeSpan? timeout=null,bool includeSharing=true,
         (string Name,string Value)[]? headers=null)
     {
@@ -124,8 +131,7 @@ public sealed partial class BoxClient : IDisposable
             try
             {
                 using var doc=JsonDocument.Parse(body);
-                if(doc.RootElement.ValueKind==JsonValueKind.Object&&doc.RootElement.TryGetProperty("error",out var err)&&err.ValueKind==JsonValueKind.String)
-                    code=err.GetString();
+                code=ResponseError(doc.RootElement);
             }
             catch(JsonException) { }
             throw new BoxRequestException(string.IsNullOrWhiteSpace(code) ? $"HTTP {(int)response.StatusCode}" : code);

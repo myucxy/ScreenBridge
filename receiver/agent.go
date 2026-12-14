@@ -188,6 +188,7 @@ type Agent struct {
 	hotplugKey                     string
 	manageStandbyOutputs           bool
 	outputs                        map[string]*outputSession
+	rateHints                      map[string]rateHint
 	hostSleepUntil                 time.Time
 	hostSleeps                     map[string]time.Time
 	sleepingOutputs                map[string]*sleepingOutput
@@ -485,7 +486,9 @@ func (a *Agent) snapshotLocked() Status {
 func (a *Agent) busyStreamConnectorsLocked() map[string]bool {
 	busy := make(map[string]bool)
 	for _, layout := range a.saved.Config.Layouts {
-		busy[layout.Plan.Connector] = true
+		if len(layout.displays(a.status.Displays)) != 0 {
+			busy[layout.Plan.Connector] = true
+		}
 	}
 	if a.trial != nil {
 		busy[a.trial.Original.Connector] = true

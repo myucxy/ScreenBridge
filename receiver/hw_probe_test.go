@@ -20,19 +20,32 @@ import (
 )
 
 func TestProbeHardwareWyse3040LocksI965H264(t *testing.T) {
-	called := false
+	var called []string
 	hw := probeHardwareWithRunner([]string{"0x8086:0x22b1"}, "Wyse 3040", "", func(driver string) (string, error) {
-		called = true
-		return "", nil
+		called = append(called, driver)
+		return "VAProfileH264High : VAEntrypointVLD\nVAProfileHEVCMain : VAEntrypointVLD", nil
 	})
-	if called {
-		t.Fatal("Wyse 3040 should lock i965 without probing other drivers")
+	if !slices.Equal(called, []string{"i965"}) {
+		t.Fatalf("unexpected VA-API probes: %v", called)
 	}
 	if hw.Vendor != "intel" || hw.VAAPIDriver != "i965" || !hw.HardwareDecode || hw.MaxBitrateKbps != 32000 || !hw.LegacyIntelXorg {
 		t.Fatalf("unexpected Wyse 3040 profile: %+v", hw)
 	}
 	if !slices.Equal(hw.Codecs, []string{"H.264"}) {
 		t.Fatalf("expected H.264 only, got %v", hw.Codecs)
+	}
+}
+
+func TestWyseRequiresActualH264Decode(t *testing.T) {
+	for _, override := range []string{"", "i965", "software"} {
+		calls := 0
+		hw := probeHardwareWithRunner(nil, "Wyse 3040", override, func(driver string) (string, error) {
+			calls++
+			return "VAProfileH264High : VAEntrypointEncSlice\nVAProfileHEVCMain : VAEntrypointVLD", nil
+		})
+		if calls > 1 || hw.HardwareDecode || hw.MaxBitrateKbps != 20000 || hw.VAAPIDriver != "" {
+			t.Fatalf("%q: invalid fallback, probes=%d profile=%+v", override, calls, hw)
+		}
 	}
 }
 

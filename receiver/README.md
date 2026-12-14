@@ -10,11 +10,12 @@
 
 ```bash
 sudo apt update
-sudo apt install ./screenbridge-receiver_0.5.3-1_amd64.deb
+sudo apt install ./screenbridge-receiver_0.5.4-1_amd64.deb
 ```
 
 - **现代 Intel / AMD Debian 主机**：`Recommends` 会自动安装 `intel-media-va-driver` / `mesa-va-drivers`，接收端自动启用 `iHD` 或 `radeonsi` 硬解与 H.264 / HEVC 自适应协商。
-- **Dell Wyse 3040（Intel Atom CherryView）**：请将 Debian `non-free` 的 `i965-va-driver-shaders` 一并安装（`sudo apt install ./i965-va-driver-shaders_*.deb ./screenbridge-receiver_*.deb`）。安装脚本会自动识别 Wyse 3040 并应用 Intel DDX 配置，接收端自动锁定 `i965 + H.264 + 32 Mbps`。
+- **Dell Wyse 3040（Intel Atom CherryView）** 建议一并安装 Debian `non-free` 提供的 `i965-va-driver-shaders`（`sudo apt install ./i965-va-driver-shaders_*.deb ./screenbridge-receiver_*.deb`）。接收端启动时检查 i965 的 H.264 硬解能力，支持后最多同时两路、合计 32 Mbps。可尝试 2560 × 1440、60 FPS，实际流畅度取决于设备负载。持续过载时可自动降低串流帧率并重连该路，屏幕分辨率保持不变。
+- 若控制端提示软件解码，可用接收端会话用户运行 `LIBVA_DRIVER_NAME=i965 vainfo --display drm --device /dev/dri/renderD128`，检查输出是否包含 `VAProfileH264` 和 `VAEntrypointVLD`。设备节点按实际情况选择。软件解码下 2560 × 1440 整屏会优先尝试 30 FPS，分屏可在接收端设置中选择 30 FPS。
 - **从旧版 `wyse-3040-receiver` 升级**：本包声明了 `Replaces/Breaks/Provides: wyse-3040-receiver`，支持通过控制端免 SSH OTA 或 `sudo apt install` 原地平滑更名升级，已有配对凭据、语言设置与旧命令名（`wyse-receiver` / `wyse-receiver-session`）均完整保留。
 - 最小 Debian 安装可通过以下命令启动全屏会话，或在登录器中选择 `ScreenBridge Receiver (Xorg)`：
 

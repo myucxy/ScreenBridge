@@ -334,7 +334,7 @@ func (a *Agent) handleReceiverConfig(w http.ResponseWriter, r *http.Request, rou
 		return
 	}
 	if code := a.applyConfigLocked(owner, edit); code != "" {
-		fail(w, 409, code)
+		a.failAdmissionLocked(w, code)
 		return
 	}
 	reply(w, 200, a.clientSnapshotLocked(owner, r))

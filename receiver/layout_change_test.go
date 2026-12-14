@@ -149,7 +149,7 @@ func TestLayoutCapacityIndependentOfGrid(t *testing.T) {
 	if a.regionCapacity() != 4 {
 		t.Fatal("desktop budget not used")
 	}
-	if _, ok := a.fitPublishedLocked(s.Published[0].Connector, Profile{Width: 1080, Height: 480, FPS: 60, Bitrate: 8000}); !ok {
+	if _, code := a.checkOutputLocked(s.Published[0].Connector, Profile{Width: 1080, Height: 480, FPS: 60, Bitrate: 8000}); code != "" {
 		t.Fatal("third desktop stream blocked")
 	}
 }
@@ -175,8 +175,12 @@ func TestDesktopPanelPixelBudgetFollowsTopology(t *testing.T) {
 	}
 	a.platformPlayer = ""
 	a.hwProfile = &HardwareProfile{LegacyIntelXorg: true, HardwareDecode: true}
-	if a.desktopPanelPixels() != legacyDecodePixelLimit {
-		t.Fatal("legacy decoder ceiling bypassed")
+	if got := a.desktopPanelPixels(); got != 1440*2560*45 {
+		t.Fatalf("hardware decoder incorrectly capped at 1080p60: %d", got)
+	}
+	a.hwProfile.HardwareDecode = false
+	if a.desktopPanelPixels() != softwareDecodePixelLimit {
+		t.Fatal("software decoder ceiling bypassed")
 	}
 }
 

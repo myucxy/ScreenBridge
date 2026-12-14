@@ -1,0 +1,37 @@
+diff --git a/app/streaming/video/ffmpeg.cpp b/app/streaming/video/ffmpeg.cpp
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -1,4 +1,7 @@
+ #include <Limelight.h>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
+ #include "ffmpeg.h"
+ #include "utils.h"
+ #include "streaming/session.h"
+@@ -2139,4 +2142,25 @@ int FFmpegVideoDecoder::submitDecodeUnit(PDECODE_UNIT du)
+         SDL_memcpy(&m_LastWndVideoStats, &m_ActiveWndVideoStats, sizeof(m_ActiveWndVideoStats));
+         SDL_zero(m_ActiveWndVideoStats);
+         m_ActiveWndVideoStats.measurementStartUs = LiGetMicroseconds();
++
++        // Report only completed windows to the supervising local receiver.
++        // The regular stats overlay stays disabled. No per-frame IPC or logs.
++        static const std::string statsId = [] {
++            const char* id = std::getenv("SCREENBRIDGE_STATS_ID");
++            return std::string(id ? id : "");
++        }();
++        if (statsId.size() == 32) {
++            const auto& s = m_LastWndVideoStats;
++            const auto us = m_ActiveWndVideoStats.measurementStartUs - s.measurementStartUs;
++            std::fprintf(stderr, "ScreenBridge video stats %s %llu %u %u %u %u %u %llu %llu\n",
++                         statsId.c_str(), static_cast<unsigned long long>(us),
++                         static_cast<unsigned>(s.receivedFrames),
++                         static_cast<unsigned>(s.decodedFrames),
++                         static_cast<unsigned>(s.renderedFrames),
++                         static_cast<unsigned>(s.networkDroppedFrames),
++                         static_cast<unsigned>(s.pacerDroppedFrames),
++                         static_cast<unsigned long long>(s.totalDecodeTimeUs),
++                         static_cast<unsigned long long>(s.totalRenderTimeUs));
++            std::fflush(stderr);
++        }
+     }

@@ -233,8 +233,14 @@ func (a *Agent) proposeLayoutLocked(owner string, e configEdit) (*layoutChange, 
 			return nil, "INVALID_REQUEST"
 		}
 		preview, err := a.publishedPreview(*p, parent.Current)
-		if err != nil || preview.MinimumBitrate == 0 || !preview.BudgetFits || slices.ContainsFunc(preview.Regions, func(r splitRegion) bool { return r.Selected && !r.ModeSupported }) {
+		if err != nil || preview.MinimumBitrate == 0 || slices.ContainsFunc(preview.Regions, func(r splitRegion) bool { return r.Selected && !r.ModeSupported }) {
 			return nil, "MODE_UNSUPPORTED"
+		}
+		if !preview.BudgetFits {
+			if a.regionCapacity() == 0 {
+				return nil, "OUTPUT_BUDGET_EXCEEDED"
+			}
+			return nil, "OUTPUT_PIXEL_LIMIT"
 		}
 		var old *splitPlan
 		if layout := a.layoutForLocked(e.Connector); layout != nil {
@@ -280,7 +286,7 @@ func (a *Agent) handleLayoutChangeLocked(w http.ResponseWriter, r *http.Request,
 	if e.Decision == "request" {
 		proposal, code := a.proposeLayoutLocked(owner, e)
 		if code != "" {
-			fail(w, 409, code)
+			a.failAdmissionLocked(w, code)
 			return
 		}
 		if a.layoutChanges == nil {
@@ -350,14 +356,14 @@ func (a *Agent) handleLayoutChangeLocked(w http.ResponseWriter, r *http.Request,
 					if code := a.layoutLimitErrorLocked(c); code != "" {
 						a.finishLayoutLocked(c, "capacity")
 						a.notifyConfigLocked()
-						fail(w, 409, code)
+						a.failAdmissionLocked(w, code)
 						return
 					}
 					c.state = "applying"
 					if code := a.commitConfigLocked(c.requester, c.edit, c); code != "" {
 						a.finishLayoutLocked(c, "failed")
 						a.notifyConfigLocked()
-						fail(w, 409, code)
+						a.failAdmissionLocked(w, code)
 						return
 					}
 				}
@@ -377,27 +383,7 @@ func (a *Agent) layoutLimitErrorLocked(c *layoutChange) string {
 	if kbps <= 0 {
 		kbps = desktopSplitBitrate
 	}
-	count := 0
-	pixelLimit := pixels
-	add := func(m Mode, rate int) {
-		count++
-		kbps -= max(8000, rate)
-		pixels -= int64(m.Width) * int64(m.Height) * int64(splitFrameCount(m.Rate))
-	}
-	regions := a.publishedDisplaysLocked()
-	for name, s := range a.outputs {
-		if !onLayout(c.edit.Connector, name) && s != nil && s.cancel != nil && s.Profile != nil {
-			add(Mode{s.Profile.Width, s.Profile.Height, float64(s.Profile.FPS)}, s.Profile.Bitrate)
-			delete(regions, name)
-		}
-	}
-	for name, d := range regions {
-		if d.Parent != c.edit.Connector {
-			if _, held := a.claims[name]; held || a.reservedForOtherLocked(name, "") {
-				add(d.Current, 8000)
-			}
-		}
-	}
+	load := a.decoderLoadLocked(a.publishedDisplaysLocked(), c.edit.Connector, true)
 	parent, ok := outputTarget(a.status.Displays, c.edit.Connector, c.edit.EDID)
 	if !ok {
 		return "DISPLAY_CHANGED"
@@ -420,10 +406,14 @@ func (a *Agent) layoutLimitErrorLocked(c *layoutChange) string {
 			if !ok {
 				return "DISPLAY_CHANGED"
 			}
-			add(m, 8000)
+			if name == parent.Connector {
+				a.reserveWhole(&load, m)
+			} else {
+				load.reserve(m)
+			}
 		}
 	}
-	return regionLimitError(count, a.regionCapacity(), pixelLimit-pixels, pixelLimit, kbps < 0)
+	return regionLimitError(load.streams, a.regionCapacity(), load.pixels, pixels, load.kbps > kbps)
 }
 
 // Called with a.mu held, after durable write. A failed write never stops a player.

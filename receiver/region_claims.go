@@ -150,7 +150,7 @@ func (a *Agent) changeClaimsLocked(w http.ResponseWriter, r *http.Request, owner
 			for _, claim := range added {
 				delete(a.claims, claim.Connector)
 			}
-			fail(w, 409, code)
+			a.failAdmissionLocked(w, code)
 			return
 		}
 		for _, claim := range added {
@@ -163,11 +163,6 @@ func (a *Agent) changeClaimsLocked(w http.ResponseWriter, r *http.Request, owner
 	a.updatePowerLocked()
 	a.publishLocked()
 	reply(w, 200, a.clientSnapshotLocked(owner, r))
-}
-
-func (a *Agent) fitPublishedLocked(connector string, profile Profile) (Profile, bool) {
-	adjusted, code := a.checkPublishedLocked(connector, profile)
-	return adjusted, code == ""
 }
 
 func regionLimitError(count, capacity int, pixels, limit int64, bitrateExceeded bool) string {
@@ -183,59 +178,92 @@ func regionLimitError(count, capacity int, pixels, limit int64, bitrateExceeded 
 	}
 }
 
+// Preserve the public error code for older controllers. A newer controller
+// can explain the software decoder limit without exposing other hosts' data.
+func (a *Agent) failAdmissionLocked(w http.ResponseWriter, code string) {
+	if code == "OUTPUT_PIXEL_LIMIT" && a.androidPlayback == nil && a.platformPlayer == "" &&
+		!a.effectiveHardwareProfile().HardwareDecode && a.desktopPanelPixels() == softwareDecodePixelLimit {
+		reply(w, http.StatusConflict, map[string]string{"error": code, "reason": "software_decode"})
+		return
+	}
+	fail(w, http.StatusConflict, code)
+}
+
+type decoderLoad struct {
+	streams, kbps int
+	pixels        int64
+}
+
+func (l *decoderLoad) add(width, height, fps, bitrate int) {
+	l.streams++
+	l.kbps += max(8000, bitrate)
+	l.pixels += int64(width) * int64(height) * int64(fps)
+}
+
+func (l *decoderLoad) reserve(m Mode) {
+	l.add(m.Width, m.Height, splitFrameCount(m.Rate), 8000)
+}
+
+func (a *Agent) reserveWhole(load *decoderLoad, m Mode) {
+	load.add(m.Width, m.Height, a.wholeStreamFPS(m.Width, m.Height, splitFrameCount(m.Rate)), 8000)
+}
+
+// Account each connector once, in order of precedence: running player (actual
+// negotiated rate), valid claim, then a pending restart on a live display.
+// An edit replaces all children of one panel. A retry replaces only its route.
+func (a *Agent) decoderLoadLocked(regions map[string]Display, skip string, replacePanel bool) decoderLoad {
+	var load decoderLoad
+	playing := func(name string) bool {
+		s := a.outputs[name]
+		return s != nil && s.cancel != nil && s.Profile != nil
+	}
+	excluded := func(name string) bool { return name == skip || replacePanel && onLayout(skip, name) }
+	for name, session := range a.outputs {
+		if !excluded(name) && playing(name) {
+			p := session.Profile
+			load.add(p.Width, p.Height, p.FPS, p.Bitrate)
+		}
+	}
+	for name, region := range regions {
+		if excluded(name) || playing(name) {
+			continue
+		}
+		claim, claimed := a.claims[name]
+		if (claimed && claim.RegionID == region.RegionID) || a.reservedForOtherLocked(name, "") {
+			load.reserve(region.Current)
+		}
+	}
+	// Claims exist only for published regions. A whole screen can have a hold
+	// only after an approved Clear. Pending edits still use the current routes.
+	for name, change := range a.layoutChanges {
+		if !change.edit.Clear || excluded(name) || playing(name) || !a.reservedForOtherLocked(name, "") {
+			continue
+		}
+		if panel, ok := outputTarget(a.status.Displays, name, change.edit.EDID); ok {
+			a.reserveWhole(&load, panel.Current)
+		}
+	}
+	return load
+}
+
 func (a *Agent) checkPublishedLocked(connector string, profile Profile) (Profile, string) {
 	_, _, budget, pixelLimit := a.splitLimits()
 	if budget <= 0 {
 		budget = desktopSplitBitrate
 	}
 	regions := a.publishedDisplaysLocked()
-	active := 0
-	var pixels int64
-	account := func(mode Mode, bitrate int) {
-		active++
-		budget -= bitrate
-		pixels += int64(mode.Width) * int64(mode.Height) * int64(splitFrameCount(mode.Rate))
-	}
-	for name, claim := range a.claims {
-		if name == connector {
-			continue
-		}
-		region, found := regions[name]
-		if !found || region.RegionID != claim.RegionID {
-			continue
-		}
-		bitrate := 8000
-		if session := a.outputs[name]; session != nil && session.Profile != nil {
-			bitrate = max(bitrate, session.Profile.Bitrate)
-		}
-		account(region.Current, bitrate)
-	}
-	for name, session := range a.outputs {
-		if name == connector || session.cancel == nil || session.Profile == nil {
-			continue
-		}
-		if _, reserved := a.claims[name]; !reserved {
-			account(Mode{session.Profile.Width, session.Profile.Height, float64(session.Profile.FPS)}, session.Profile.Bitrate)
-		}
-	}
-	// Reconnection holds count against the same decoder pool as live claims.
-	for name, region := range regions {
-		if name != connector && a.reservedForOtherLocked(name, "") {
-			if _, claimed := a.claims[name]; !claimed {
-				account(region.Current, 8000)
-			}
-		}
-	}
+	load := a.decoderLoadLocked(regions, connector, false)
 	if connector != "" {
 		if region, ok := regions[connector]; ok {
 			count := min(a.regionCapacity(), len(a.layoutForLocked(region.Parent).displays(a.status.Displays)))
-			_, _, limit, _ := a.splitLimits()
-			if count > 1 && limit > 0 {
-				budget = min(budget, limit/count)
+			if count > 1 {
+				profile.Bitrate = min(profile.Bitrate, budget/count)
 			}
+		} else {
+			profile = lowerStreamRate(profile, a.wholeStreamFPS(profile.Width, profile.Height, profile.FPS))
 		}
-		profile.Bitrate = min(budget, profile.Bitrate)
-		account(Mode{profile.Width, profile.Height, float64(profile.FPS)}, profile.Bitrate)
+		profile.Bitrate = min(profile.Bitrate, budget-load.kbps)
+		load.add(profile.Width, profile.Height, profile.FPS, profile.Bitrate)
 	}
-	return profile, regionLimitError(active, a.regionCapacity(), pixels, pixelLimit, budget < 0 || connector != "" && profile.Bitrate < 8000)
+	return profile, regionLimitError(load.streams, a.regionCapacity(), load.pixels, pixelLimit, load.kbps > budget || connector != "" && profile.Bitrate < 8000)
 }

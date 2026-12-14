@@ -91,9 +91,8 @@ func supportsX11FirstFrame(player string) bool {
 	return err == nil && strings.TrimSpace(string(result)) == "screenbridge-x11-first-frame 1"
 }
 
-// Use the active display topology as the upper bound for independent regions.
-// Decoder throughput on legacy and software-only X11 is still constrained by
-// the hardware profile, independently of the size of the attached monitor.
+// Unplugged panels, saved layouts and child regions never add pixel capacity.
+// i965 hardware decoding still has its own stream count and bitrate limits.
 func (a *Agent) desktopPanelPixels() int64 {
 	var total int64
 	for _, d := range a.status.Displays {
@@ -103,11 +102,8 @@ func (a *Agent) desktopPanelPixels() int64 {
 		}
 		total += int64(m.Width) * int64(m.Height) * int64(min(75, splitFrameCount(m.Rate)))
 	}
-	if a.platformPlayer == "" {
-		hw := a.effectiveHardwareProfile()
-		if hw.LegacyIntelXorg || !hw.HardwareDecode {
-			total = min(total, legacyDecodePixelLimit)
-		}
+	if a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode {
+		total = min(total, softwareDecodePixelLimit)
 	}
 	return total
 }
@@ -323,7 +319,7 @@ func (a *Agent) handleSplitApply(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if code := regionLimitError(selected, legacySplitLimit, pixels, pixelBudget, budget > 0 && bitrate > budget); code != "" {
-			fail(w, 409, code)
+			a.failAdmissionLocked(w, code)
 			return
 		}
 	}

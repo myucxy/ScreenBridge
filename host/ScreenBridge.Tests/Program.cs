@@ -2269,6 +2269,13 @@ using(var combo=new DarkComboBox { Width=220, Font=new Font("Segoe UI",10) })
             "ReceiverPreferences.Eligible must exclude outputs occupied by another host while keeping free sibling displays");
         Require(UiLanguage.Error("OUTPUT_IN_USE").Length > 0 && !UiLanguage.Error("OUTPUT_IN_USE").Contains("OUTPUT_IN_USE"),
             "UiLanguage.Error must provide localized message for OUTPUT_IN_USE");
+        using (var soft=System.Text.Json.JsonDocument.Parse("""{"error":"OUTPUT_PIXEL_LIMIT","reason":"software_decode"}"""))
+        using (var plain=System.Text.Json.JsonDocument.Parse("""{"error":"OUTPUT_PIXEL_LIMIT"}"""))
+        {
+            Require(BoxClient.ResponseError(soft.RootElement)=="OUTPUT_SOFTWARE_PIXEL_LIMIT" &&
+                BoxClient.ResponseError(plain.RootElement)=="OUTPUT_PIXEL_LIMIT" && UiLanguage.Error("OUTPUT_SOFTWARE_PIXEL_LIMIT").Contains("VA-API"),
+                "Decoder diagnostics must distinguish software decoding while preserving ordinary pixel limit errors");
+        }
 
         // v0.4.1: MultiDisplay.SameRunningRoute must ignore dynamic shared bitrate-only changes to prevent dual-host ping-pong reconnect loops
         var routeCapId = Guid.NewGuid();

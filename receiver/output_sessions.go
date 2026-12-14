@@ -62,6 +62,7 @@ type outputSession struct {
 	restorePairing func()
 	playerPID        int
 	fallbackCompat   bool
+	retryFPS          int
 	covered          bool
 	expectFirstFrame bool
 	startedAt        time.Time
@@ -181,7 +182,7 @@ func (a *Agent) outputSnapshotLocked() []outputStatus {
 
 func (a *Agent) outputStatusLocked(session *outputSession, now time.Time) outputStatus {
 	status := session.outputStatus
-	if status.State == "placing" {
+	if status.State == "placing" || session.retryFPS != 0 {
 		status.State = "starting"
 	}
 	sleep := a.sleepingOutputs[session.Connector]
@@ -235,7 +236,7 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 		session.restorePairing()
 		session.restorePairing = nil
 	}
-	session.State, session.LastError, session.Profile = "waiting_host", code, nil
+	session.State, session.LastError, session.Profile, session.retryFPS = "waiting_host", code, nil, 0
 	session.Codec, session.Decoder, session.ConnectMs = "", "", 0
 }
 
@@ -353,25 +354,31 @@ func (a *Agent) checkOutputsLocked(displays []Display) {
 }
 
 func (a *Agent) startOutputLocked(owner, peer, leaseID string, in outputRequest, display Display, pin string) error {
-	return a.startOutputWithFallbackLocked(owner, peer, leaseID, in, display, pin, false)
+	return a.startOutputWithFallbackLocked(owner, peer, leaseID, in, display, pin, false, 0)
 }
 
-var errOutputBudget = errors.New("output bitrate budget exhausted")
+type outputLimitError string
+
+func (e outputLimitError) Error() string { return string(e) }
 
 // The caller holds a.mu, so an additional stream cannot reserve the same remaining budget concurrently.
-func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profile, bool) {
-	if len(a.saved.Config.Layouts) > 0 {
-		return a.fitPublishedLocked(connector, profile)
+func (a *Agent) checkOutputLocked(connector string, profile Profile) (Profile, string) {
+	// Linux uses one decoder pool for whole panels and independent regions.
+	// Neither a saved layout for a disconnected display nor its removal changes
+	// that policy. Keep the v4 all-at-once player on its separate reservation path.
+	linux := a.androidPlayback == nil && a.platformPlayer == ""
+	if a.splitPlan == nil && (linux || len(a.publishedDisplaysLocked()) != 0) {
+		return a.checkPublishedLocked(connector, profile)
 	}
 	if a.platformPlayer != "" && a.splitPlan == nil {
-		return profile, true
+		return profile, ""
 	}
 	budget := a.effectiveHardwareProfile().MaxBitrateKbps
 	if a.androidPlayback != nil || a.splitPlan != nil {
 		_, _, budget, _ = a.splitLimits()
 	}
 	if budget <= 0 {
-		return profile, true
+		return profile, ""
 	}
 	active := 0
 	for conn, session := range a.outputs {
@@ -401,24 +408,24 @@ func (a *Agent) fitOutputBitrateLocked(connector string, profile Profile) (Profi
 				pixels += int64(s.Profile.Width) * int64(s.Profile.Height) * int64(s.Profile.FPS)
 			}
 		}
-		if active >= legacySplitLimit || pixels > pixelBudget {
-			return profile, false
+		if code := regionLimitError(active+1, legacySplitLimit, pixels, pixelBudget, budget < 8000); code != "" {
+			return profile, code
 		}
 	}
 	if budget < 8000 {
-		return profile, false
+		return profile, "OUTPUT_BUDGET_EXCEEDED"
 	}
 	profile.Bitrate = min(profile.Bitrate, budget)
-	return profile, true
+	return profile, ""
 }
 
-func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in outputRequest, display Display, pin string, fallbackCompat bool) error {
+func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in outputRequest, display Display, pin string, fallbackCompat bool, fpsLimit int) error {
 	if a.androidPlayback != nil {
 		if pin == "" {
-			var ok bool
-			in.Profile, ok = a.fitOutputBitrateLocked(in.Connector, in.Profile)
-			if !ok {
-				return errOutputBudget
+			var code string
+			in.Profile, code = a.checkOutputLocked(in.Connector, in.Profile)
+			if code != "" {
+				return outputLimitError(code)
 			}
 		}
 		return a.startAndroidOutputLocked(owner, peer, in, display, pin)
@@ -440,10 +447,13 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	}
 	effectiveProfile := in.Profile
 	if !pairing {
-		var ok bool
-		effectiveProfile, ok = a.fitOutputBitrateLocked(in.Connector, in.Profile)
-		if !ok {
-			return errOutputBudget
+		var code string
+		if fpsLimit == 0 && a.adaptivePlayback() {
+			fpsLimit = a.hintedRateLocked(display, in.Profile, time.Now())
+		}
+		effectiveProfile, code = a.checkOutputLocked(in.Connector, lowerStreamRate(in.Profile, fpsLimit))
+		if code != "" {
+			return outputLimitError(code)
 		}
 	}
 	config := filepath.Join(a.videoRootLocked(owner), strconv.Itoa(in.VideoPort))
@@ -487,6 +497,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	cmd := exec.CommandContext(ctx, player, args...)
 	cmd.Dir = filepath.Dir(player)
 	var receipt firstFrameReceipt
+	var monitor rateMonitor
 	if a.platformPlayer != "" {
 		cmd.Dir = config
 		if !pairing {
@@ -513,6 +524,11 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			if a.desktopFirstFramePlayer != "" && a.desktopFirstFramePlayer == a.outputPlayer() {
 				receipt = newFirstFrameReceipt(effectiveProfile.Width, effectiveProfile.Height)
 				cmd.Env = append(cmd.Env, receipt.environment)
+				if a.adaptivePlayback() && in.Profile.FPS > 30 {
+					id := strings.TrimPrefix(receipt.environment, firstFrameReceiptEnv)
+					cmd.Env = append(cmd.Env, "SCREENBRIDGE_STATS_ID="+id)
+					monitor = rateMonitor{marker: videoStatsPrefix + id + " ", fps: effectiveProfile.FPS, started: time.Now()}
+				}
 			}
 			output := placement
 			if placement.Parent != "" {
@@ -573,6 +589,9 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		ready, presented := false, false
 		for scanner.Scan() {
 			line := scanner.Text()
+			if strings.HasPrefix(line, videoStatsPrefix) {
+				continue // Never persist session-specific statistics receipts.
+			}
 			if receipt.matches(line) {
 				presented = true
 				line = "ScreenBridge first video frame submitted to the display window"
@@ -624,9 +643,24 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 				a.mu.Unlock()
 			}
 			if ready && (receipt.marker == "" || presented) {
-				// Keep draining the process pipe without inspecting subsequent frames or taking the agent lock.
+				// Process one stats window per second off-lock, not each video frame.
 				for scanner.Scan() {
-					a.appendPlayerLog(logPrefix + scanner.Text())
+					line := scanner.Text()
+					if !strings.HasPrefix(line, videoStatsPrefix) {
+						a.appendPlayerLog(logPrefix + line)
+						continue
+					}
+					now := time.Now()
+					reduce, stable := monitor.sample(line, now)
+					if reduce || stable {
+						a.mu.Lock()
+						if reduce {
+							a.reduceRateLocked(session, "sustained decoder or renderer overload")
+						} else {
+							a.rememberRateLocked(session, now)
+						}
+						a.mu.Unlock()
+					}
 				}
 				return
 			}
@@ -638,6 +672,9 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		a.mu.Lock()
 		defer a.mu.Unlock()
 		if a.outputs[in.Connector] != session || session.cancel == nil {
+			return
+		}
+		if session.retryFPS != 0 && a.restartAtLowerRateLocked(session) {
 			return
 		}
 		code := session.LastError
@@ -674,7 +711,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 					session.timer = nil
 				}
 				session.cancel = nil
-				if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true); err == nil {
+				if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true, 0); err == nil {
 					a.publishLocked()
 					return
 				}
@@ -708,7 +745,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 				if ok && in.Generation == a.status.Generation {
 					a.appendPlayerLog(logPrefix + "Win64 first-frame timeout; auto-fallback to H.264 4:2:0 hardware decode")
 					a.stopOutputLocked(session, "")
-					if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true); err == nil {
+					if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, in, actual, "", true, 0); err == nil {
 						a.publishLocked()
 						return
 					}
@@ -740,6 +777,9 @@ func (a *Agent) finishOutputPlacementLocked(session *outputSession) {
 			a.mu.Lock()
 			defer a.mu.Unlock()
 			if a.outputs[connector] == session && session.State == "rendering_unverified" && session.cancel != nil {
+				if a.reduceRateLocked(session, "decoded but no first frame") {
+					return
+				}
 				code := session.LastError
 				if code == "" {
 					code = "FIRST_FRAME_TIMEOUT"
@@ -1108,13 +1148,8 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		}
 	}
 	if !pair {
-		if len(a.saved.Config.Layouts) > 0 {
-			if _, code := a.checkPublishedLocked(in.Connector, in.Profile); code != "" {
-				fail(w, 409, code)
-				return
-			}
-		} else if _, ok := a.fitOutputBitrateLocked(in.Connector, in.Profile); !ok {
-			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
+		if _, code := a.checkOutputLocked(in.Connector, in.Profile); code != "" {
+			a.failAdmissionLocked(w, code)
 			return
 		}
 	}
@@ -1139,8 +1174,9 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		}
 	}
 	if err := a.startOutputLocked(owner, peer, leaseID, in, display, pin); err != nil {
-		if errors.Is(err, errOutputBudget) {
-			fail(w, 409, "OUTPUT_BUDGET_EXCEEDED")
+		var limit outputLimitError
+		if errors.As(err, &limit) {
+			a.failAdmissionLocked(w, string(limit))
 			return
 		}
 		fail(w, 503, "PLAYER_START_FAILED")
