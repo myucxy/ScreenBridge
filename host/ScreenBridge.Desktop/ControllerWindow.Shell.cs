@@ -86,43 +86,150 @@ sealed partial class ControllerWindow
         return mark;
     }
 
+    bool pseudoMaximized;
+    PixelPoint savedNormalPosition;
+    Size savedNormalSize;
+
     Control WindowFrame(Control content)
     {
-        ExtendClientAreaToDecorationsHint=true;
-        ExtendClientAreaChromeHints=ExtendClientAreaChromeHints.NoChrome;
-        ExtendClientAreaTitleBarHeightHint=34;
-        var root=new Grid{RowDefinitions=new RowDefinitions("34,Auto,*")};
-        var drag=new Border{Background=Brushes.Transparent,Padding=new Thickness(17,0),Child=Small(Title??"ScreenBridge")};
-        void Maximize()=>WindowState=WindowState==WindowState.Maximized?WindowState.Normal:WindowState.Maximized;
-        drag.PointerPressed+=(_,e)=>{
-            if(!e.GetCurrentPoint(drag).Properties.IsLeftButtonPressed)return;
-            if(e.ClickCount==2)Maximize();else BeginMoveDrag(e);
-        };
-        Button Caption(string key,string name,Action handler)
+        WindowChrome.ConfigureRoundedWindow(this);
+        var root=new Grid{RowDefinitions=new RowDefinitions($"{WindowChrome.TitleBarHeight},Auto,*")};
+        var drag=new Border{Background=Brushes.Transparent,Padding=new Thickness(14,0,8,0),Child=Small(Title??"ScreenBridge")};
+        Button zoom=null!;
+        Border shell=null!;
+        Grid resizeOverlay=null!;
+        Point? maximizedPressPoint=null;
+        PointerPressedEventArgs? maximizedPressArgs=null;
+        double maximizedPressRatio=0.5;
+
+        void UpdateFrameState()
         {
-            var button=new Button{Width=44,Height=32,Content=Symbol(key,14,MutedBrush),CornerRadius=new CornerRadius(4)};
-            button.Classes.Add("quiet");button.Click+=(_,_)=>handler();ToolTip.SetTip(button,name);AutomationProperties.SetName(button,name);return button;
-        }
-        var zoom=Caption("max",T("最大化","Maximize"),Maximize);
-        var closeTip=OperatingSystem.IsWindows() && !LayoutLab && !DashboardLab ? T("关闭到托盘","Hide to tray") : T("关闭","Close");
-        var controls=Line(Caption("min",T("最小化","Minimize"),()=>WindowState=WindowState.Minimized),zoom,
-            Caption("close",closeTip,Close));
-        controls.Spacing=0;
-        Place(root,Pair(drag,controls,0),0,0);
-        Place(root,new ScrollViewer{Content=changeBar,MaxHeight=144,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},0,1);
-        Place(root,content,0,2);
-        // Windows 10 DWM does not clip native window frames to rounded corners; Windows 11 rounds to 8 DIP.
-        var cornerRadius = OperatingSystem.IsWindows()
-            ? (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ? 8d : 0d)
-            : 12d;
-        var shell=new Border{BorderBrush=OutlineBrush,BorderThickness=new Thickness(1),Child=root,Background=BackgroundBrush,CornerRadius=new CornerRadius(cornerRadius),ClipToBounds=true};
-        PropertyChanged+=(_,e)=>{
-            if(e.Property!=WindowStateProperty)return;
-            var full=WindowState==WindowState.Maximized;
-            shell.CornerRadius=new CornerRadius(full?0:cornerRadius);
+            var full=pseudoMaximized||WindowState==WindowState.Maximized;
+            shell.CornerRadius=new CornerRadius(full?0:WindowChrome.CornerRadiusValue);
+            shell.BorderThickness=new Thickness(full?0:1);
+            resizeOverlay.IsVisible=!full&&CanResize;
             zoom.Content=Symbol(full?"restore":"max",14,MutedBrush);
             var name=full?T("还原","Restore"):T("最大化","Maximize");ToolTip.SetTip(zoom,name);AutomationProperties.SetName(zoom,name);
+        }
+
+        void RestoreFromPseudoMaximized(PixelPoint? anchorScreenPoint=null,double horizontalRatio=0.5)
+        {
+            if(!pseudoMaximized)return;
+            pseudoMaximized=false;
+            var targetWidth=savedNormalSize.Width>=MinWidth?savedNormalSize.Width:Math.Max(MinWidth,1120);
+            var targetHeight=savedNormalSize.Height>=MinHeight?savedNormalSize.Height:Math.Max(MinHeight,720);
+            Width=targetWidth;
+            Height=targetHeight;
+            if(anchorScreenPoint is { } cursor)
+            {
+                var scale=RenderScaling>0?RenderScaling:1d;
+                var x=(int)Math.Round(cursor.X-targetWidth*scale*horizontalRatio);
+                var y=(int)Math.Round(cursor.Y-WindowChrome.TitleBarHeight*scale*0.5);
+                Position=new PixelPoint(x,y);
+            }
+            else
+            {
+                Position=savedNormalPosition;
+            }
+            ClampToWorkingArea();
+            UpdateFrameState();
+        }
+
+        void ToggleMaximize()
+        {
+            maximizedPressPoint=null;
+            maximizedPressArgs=null;
+            if(WindowState==WindowState.Maximized)
+            {
+                WindowState=WindowState.Normal;
+                pseudoMaximized=false;
+                UpdateFrameState();
+                return;
+            }
+            if(pseudoMaximized)
+            {
+                RestoreFromPseudoMaximized();
+                return;
+            }
+            var screen=Screens.ScreenFromWindow(this);
+            if(screen is null||screen.Scaling<=0)
+            {
+                WindowState=WindowState.Maximized;
+                return;
+            }
+            savedNormalPosition=Position;
+            var rendered=ClientSize.Width>0&&ClientSize.Height>0?ClientSize:Bounds.Size;
+            savedNormalSize=new Size(
+                rendered.Width>0?rendered.Width:(double.IsFinite(Width)?Width:1120),
+                rendered.Height>0?rendered.Height:(double.IsFinite(Height)?Height:720));
+            pseudoMaximized=true;
+            Position=screen.WorkingArea.Position;
+            Width=Math.Max(MinWidth,screen.WorkingArea.Width/screen.Scaling);
+            Height=Math.Max(MinHeight,screen.WorkingArea.Height/screen.Scaling);
+            UpdateFrameState();
+        }
+
+        drag.PointerPressed+=(_,e)=>{
+            if(!e.GetCurrentPoint(drag).Properties.IsLeftButtonPressed)return;
+            if(e.ClickCount==2){ ToggleMaximize(); return; }
+            if(pseudoMaximized)
+            {
+                var pt=e.GetPosition(drag);
+                maximizedPressPoint=pt;
+                maximizedPressArgs=e;
+                maximizedPressRatio=drag.Bounds.Width>1?Math.Clamp(pt.X/drag.Bounds.Width,0.1,0.9):0.5;
+                return;
+            }
+            BeginMoveDrag(e);
         };
+        drag.PointerMoved+=(_,e)=>{
+            if(maximizedPressPoint is not { } start || maximizedPressArgs is not { } pressArgs)return;
+            if(!e.GetCurrentPoint(drag).Properties.IsLeftButtonPressed){ maximizedPressPoint=null; maximizedPressArgs=null; return; }
+            var current=e.GetPosition(drag);
+            if(Math.Abs(current.X-start.X)<5&&Math.Abs(current.Y-start.Y)<5)return;
+            maximizedPressPoint=null;
+            maximizedPressArgs=null;
+            var cursor=this.PointToScreen(e.GetPosition(this));
+            RestoreFromPseudoMaximized(cursor,maximizedPressRatio);
+            BeginMoveDrag(pressArgs);
+        };
+        drag.PointerReleased+=(_,_)=>{ maximizedPressPoint=null; maximizedPressArgs=null; };
+        drag.PointerCaptureLost+=(_,_)=>{ maximizedPressPoint=null; maximizedPressArgs=null; };
+        Button Caption(string key,string name,Action handler,bool isClose=false)
+        {
+            var icon=Symbol(key,14,MutedBrush);
+            var button=new Button{Width=42,VerticalAlignment=VerticalAlignment.Stretch,Content=icon,CornerRadius=new CornerRadius(0),
+                Padding=new Thickness(0),HorizontalContentAlignment=HorizontalAlignment.Center,VerticalContentAlignment=VerticalAlignment.Center};
+            button.Classes.Add("quiet");
+            if(isClose){ button.Classes.Add("caption-close"); WindowChrome.BindCloseHover(button,icon,MutedBrush); }
+            button.Click+=(_,_)=>handler();ToolTip.SetTip(button,name);AutomationProperties.SetName(button,name);return button;
+        }
+        zoom=Caption("max",T("最大化","Maximize"),ToggleMaximize);
+        var closeTip=OperatingSystem.IsWindows() && !LayoutLab && !DashboardLab ? T("关闭到托盘","Hide to tray") : T("关闭","Close");
+        var controls=Line(Caption("min",T("最小化","Minimize"),()=>WindowState=WindowState.Minimized),zoom,
+            Caption("close",closeTip,Close,isClose:true));
+        controls.Spacing=0;
+        controls.VerticalAlignment=VerticalAlignment.Stretch;
+        var titleBar=new Border
+        {
+            Background=WindowChrome.TitleBarBrush,
+            BorderBrush=WindowChrome.TitleBarDividerBrush,
+            BorderThickness=new Thickness(0,0,0,1),
+            Child=Pair(drag,controls,0)
+        };
+        Place(root,titleBar,0,0);
+        Place(root,new ScrollViewer{Content=changeBar,MaxHeight=144,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},0,1);
+        Place(root,content,0,2);
+        resizeOverlay=WindowChrome.CreateResizeOverlay(this,()=>CanResize&&!pseudoMaximized&&WindowState==WindowState.Normal);
+        var host=new Grid();
+        host.Children.Add(root);
+        host.Children.Add(resizeOverlay);
+        shell=new Border{BorderBrush=WindowChrome.WindowBorderBrush,BorderThickness=new Thickness(1),Child=host,Background=BackgroundBrush,
+            CornerRadius=new CornerRadius(WindowChrome.CornerRadiusValue),ClipToBounds=true};
+        PropertyChanged+=(_,e)=>{
+            if(e.Property==WindowStateProperty||e.Property==CanResizeProperty) UpdateFrameState();
+        };
+        UpdateFrameState();
         return shell;
     }
 

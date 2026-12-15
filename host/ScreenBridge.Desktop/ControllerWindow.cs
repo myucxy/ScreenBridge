@@ -465,7 +465,7 @@ sealed partial class ControllerWindow : Window
 
     void ClampToWorkingArea()
     {
-        if (DashboardLab || LayoutLab || WindowState == WindowState.Maximized) return;
+        if (DashboardLab || LayoutLab || pseudoMaximized || WindowState == WindowState.Maximized) return;
         var screen = Screens.ScreenFromWindow(this);
         if (screen is null || screen.Scaling <= 0) return;
         var workW = screen.WorkingArea.Width / screen.Scaling;

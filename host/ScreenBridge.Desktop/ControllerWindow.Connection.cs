@@ -274,7 +274,8 @@ sealed partial class ControllerWindow
     async Task<bool> ConfirmElevationAsync(DesktopElevationPrompt prompt)
     {
         if (!IsVisible || WindowState == WindowState.Minimized) ShowDesktopWindow();
-        var dialog = Dialog(prompt.Title, narrow ? 416 : 510);
+        var dialog = Dialog(prompt.Title, narrow ? 416 : 510,
+            headerTitle: T("屏桥 · 权限确认", "ScreenBridge · Authorization"), cancelResult: false);
         var cancel = Action(T("取消", "Cancel"), () => Close(false));
         var confirm = Action(prompt.ConfirmText, () => Close(true));
         Primary(confirm);
@@ -286,13 +287,13 @@ sealed partial class ControllerWindow
         body.FontSize = 14;
         var actions = Buttons(cancel, confirm);
         actions.HorizontalAlignment = HorizontalAlignment.Right;
-        dialog.Content = new StackPanel { Margin = new Thickness(20), Spacing = 16, Children =
+        dialog.SetBody(new StackPanel { Margin = new Thickness(20), Spacing = 16, Children =
         {
             title,
-            new ScrollViewer { MaxHeight = Math.Clamp(ClientSize.Height - 210, 160, 350), Content = body,
+            new ScrollViewer { MaxHeight = Math.Clamp(ClientSize.Height - 246, 160, 350), Content = body,
                 HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled },
             actions
-        } };
+        } });
         dialog.Opened += (_, _) => cancel.Focus();
         dialog.KeyDown += (_, e) =>
         {

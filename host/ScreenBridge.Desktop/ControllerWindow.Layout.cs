@@ -298,10 +298,10 @@ sealed partial class ControllerWindow
             else if (e.Key == Avalonia.Input.Key.Escape) { e.Handled = true; dialog.Close(null); }
         };
         dialog.KeyDown += (_, e) => { if (e.Key == Avalonia.Input.Key.Escape) { e.Handled = true; dialog.Close(null); } };
-        dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 10, Children =
+        dialog.SetBody(new StackPanel { Margin = new Thickness(18), Spacing = 10, Children =
         {
             Field(T("方案名称", "Profile name"), box), Buttons(Action(T("取消", "Cancel"), () => Close(null)), ok)
-        } };
+        } });
         dialog.Opened += (_, _) => { box.Focus(); box.SelectAll(); };
         if (await dialog.ShowDialog<string?>(this) is not { } name) return;
         await RunOperation(() => rename ? SendLayoutAsync("layout-rename", profile!.Id, name) :

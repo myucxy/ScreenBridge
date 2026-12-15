@@ -9,11 +9,8 @@ namespace ScreenBridge.Desktop;
 
 sealed partial class ControllerWindow
 {
-    Window Dialog(string title, double width = 520) => new()
-    {
-        Title = title, Width = width, MinWidth = Math.Min(width, 390), SizeToContent = SizeToContent.Height,
-        WindowStartupLocation = WindowStartupLocation.CenterOwner, Background = BackgroundBrush, CanResize = false
-    };
+    ChromeDialog Dialog(string title, double width = 520, string? headerTitle = null, object? cancelResult = null) =>
+        new(title, width, headerTitle, T("关闭", "Close"), Symbol("close", 13, MutedBrush), BackgroundBrush, TextBrush, MutedBrush, cancelResult);
 
     Task<bool> ConfirmAsync(string title, string description) => ConfirmSettingsAsync(title, description);
 
@@ -61,14 +58,14 @@ sealed partial class ControllerWindow
     {
         var dialog = Dialog(initialAddress is null ? T("添加接收端", "Add receiver") : T("重新配对接收端", "Re-pair receiver"), 505);
         dialog.SizeToContent = SizeToContent.Manual;
-        dialog.Height = 366;
+        dialog.Height = 366 + WindowChrome.TitleBarHeight;
         var root = new Grid { Margin = new Thickness(18), RowDefinitions = new RowDefinitions("*,Auto"), RowSpacing = 9 };
         var page = new ContentControl();
         Place(root, page, 0, 0);
         var cancel = new Button();
         cancel.HorizontalAlignment = HorizontalAlignment.Right;
         Place(root, cancel, 0, 1);
-        dialog.Content = root;
+        dialog.SetBody(root);
         var ip = new TextBox { Text = initialAddress, MaxLength = 15, Watermark = "192.168.9.18" };
         var results = new StackPanel { Spacing = 4 };
         var scanStatus = Hint("");

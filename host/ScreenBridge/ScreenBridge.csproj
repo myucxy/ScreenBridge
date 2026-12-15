@@ -11,7 +11,7 @@
     <ApplicationIcon>ScreenBridge.ico</ApplicationIcon>
     <Product>ScreenBridge</Product>
     <Description>ScreenBridge LAN Display</Description>
-    <Version>0.5.6-rc.2</Version>
+    <Version>0.5.6-rc.3</Version>
     <CetCompat>false</CetCompat>
   </PropertyGroup>
   <ItemGroup>

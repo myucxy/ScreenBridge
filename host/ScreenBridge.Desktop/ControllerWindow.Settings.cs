@@ -32,13 +32,13 @@ sealed partial class ControllerWindow
         var dialog = Dialog(T("设置与偏好", "Settings and preferences"), Math.Clamp(Math.Min(Bounds.Width - 35, workW - 40), 560, 830));
         dialog.MinWidth = Math.Min(640, Math.Max(500, workW - 40));
         dialog.SizeToContent = SizeToContent.Manual;
-        dialog.Height = Math.Clamp(Bounds.Height - 40, Math.Min(470, maxH), Math.Min(680, maxH));
+        dialog.Height = Math.Clamp(Bounds.Height - 40, Math.Min(506, maxH), Math.Min(716, maxH));
         dialog.CanResize = true;
-        dialog.MinHeight = Math.Min(470, maxH);
+        dialog.MinHeight = Math.Min(506, maxH);
         updateTarget=targetFingerprint;
         if (updateTarget!=null) settingsTab=2;
         settingsDialog = dialog;
-        dialog.Content = BuildSettingsPage(dialog.Close);
+        dialog.SetBody(BuildSettingsPage(dialog.Close));
         dialog.KeyDown += (_, e) => { if (e.Key == Avalonia.Input.Key.Escape && operation is null) { e.Handled = true; dialog.Close(); } };
         dialog.Closing += (_, e) => { if (operation is not null && !closing) e.Cancel = true; };
         await ChooseSettingsTab(settingsTab);
@@ -338,7 +338,7 @@ sealed partial class ControllerWindow
 
     async Task<bool> ConfirmSettingsAsync(string title, string description)
     {
-        var dialog = Dialog(title);
+        var dialog = Dialog(title, cancelResult: false);
         var confirm = Action(T("确定", "Confirm"), () => Close(true));
         Primary(confirm);
         dialog.KeyDown += (_, e) =>
@@ -346,8 +346,8 @@ sealed partial class ControllerWindow
             if (e.Key == Avalonia.Input.Key.Escape) { e.Handled = true; dialog.Close(false); }
             else if (e.Key == Avalonia.Input.Key.Enter) { e.Handled = true; dialog.Close(true); }
         };
-        dialog.Content = new StackPanel { Margin = new Thickness(18), Spacing = 10, Children = { Hint(description),
-            Buttons(Action(T("取消", "Cancel"), () => Close(false)), confirm) } };
+        dialog.SetBody(new StackPanel { Margin = new Thickness(18), Spacing = 10, Children = { Hint(description),
+            Buttons(Action(T("取消", "Cancel"), () => Close(false)), confirm) } });
         return await dialog.ShowDialog<bool>(settingsDialog ?? this);
 
         Task Close(bool value) { dialog.Close(value); return Task.CompletedTask; }
@@ -362,12 +362,12 @@ sealed partial class ControllerWindow
         var closeBtn = Action(T("关闭", "Close"), () => { dialog.Close(); return Task.CompletedTask; });
         Primary(closeBtn);
         closeBtn.HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right;
-        dialog.Content = new StackPanel { Margin = new Thickness(16), Spacing = 10, Children =
+        dialog.SetBody(new StackPanel { Margin = new Thickness(16), Spacing = 10, Children =
         {
-            new ScrollViewer { MaxHeight = Math.Clamp(workH - 150, 220, 440), Content = new TextBlock { Text = notes,
+            new ScrollViewer { MaxHeight = Math.Clamp(workH - 186, 220, 440), Content = new TextBlock { Text = notes,
                 TextWrapping = Avalonia.Media.TextWrapping.Wrap } },
             closeBtn
-        } };
+        } });
         return dialog.ShowDialog(settingsDialog ?? this);
     }
 

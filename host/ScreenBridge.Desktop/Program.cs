@@ -73,6 +73,8 @@ sealed class DesktopApp : Application
         {
             Styles.Add(new Style(s=>s.OfType<Button>().Class(state).Template().OfType<ContentPresenter>().Name("PART_ContentPresenter"))
             {Setters={new Setter(ContentPresenter.BackgroundProperty,Brush.Parse(state==":pressed"?"#264663":"#203D56"))}});
+            Styles.Add(new Style(s=>s.OfType<Button>().Class("caption-close").Class(state).Template().OfType<ContentPresenter>().Name("PART_ContentPresenter"))
+            {Setters={new Setter(ContentPresenter.BackgroundProperty,Brush.Parse(state==":pressed"?"#A52F3B":"#C43E4B"))}});
             Styles.Add(new Style(s=>s.OfType<Button>().Class("primary").Class(state).Template().OfType<ContentPresenter>().Name("PART_ContentPresenter"))
             {Setters={new Setter(ContentPresenter.BackgroundProperty,Brush.Parse(state==":pressed"?"#50C6B1":"#9CF2E1")),
                 new Setter(ContentPresenter.ForegroundProperty,Brush.Parse("#0A1425"))}});
