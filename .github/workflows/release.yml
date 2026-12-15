@@ -58,7 +58,7 @@ jobs:
           fi
 
           deb_version="$(awk -F': ' '/^Version:/ {print $2; exit}' receiver/control)"
-          [[ "$deb_version" == "${VERSION/-/~}-1" ]] || { echo 'Debian version does not match the release'; exit 1; }
+          [[ "$deb_version" == "${VERSION/-/\~}-1" ]] || { echo 'Debian version does not match the release'; exit 1; }
           [[ "$VERSION" == "$(tr -d '[:space:]' < VERSION)" ]] || { echo 'VERSION does not match the release'; exit 1; }
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
