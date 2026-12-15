@@ -19,6 +19,7 @@ sealed partial class ControllerWindow
     DisplayInfo? activeDisplay;
     Task? operation;
     bool closing, readyToClose, hostInitialized;
+    bool elevationOffered, elevationCancelled;
 
     void ConfigureOperations()
     {
@@ -200,6 +201,9 @@ sealed partial class ControllerWindow
     async Task RunOperation(Func<Task> action)
     {
         if (operation is not null || closing) return;
+        var priorFocus = connectingPlan ? null : FocusManager?.GetFocusedElement();
+        var priorStatus = connectionStatus.Text;
+        elevationOffered = elevationCancelled = false;
         desktopOperationVersion++;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         operation = completion.Task;
@@ -222,7 +226,81 @@ sealed partial class ControllerWindow
             connectionStatus.Text = error.Message;
             ShowOperationMessage(error.Message);
         }
-        finally { operation = null; completion.SetResult(); SetOperationsEnabled();RenderLayoutChanges(); }
+        finally
+        {
+            operation = null;
+            completion.SetResult();
+            SetOperationsEnabled();
+            RenderLayoutChanges();
+            if (elevationCancelled && !closing)
+            {
+                connectionStatus.Text = priorStatus;
+                priorFocus?.Focus();
+            }
+        }
+    }
+
+    // The dialog and the one permitted retry stay inside the original RunOperation.
+    async Task<DesktopReply?> SendConnectAsync(DesktopCommand command, Func<DesktopCommand, Task<DesktopReply>> send)
+    {
+        if (!command.IsInteractiveConnect || command.ConfirmElevation || operation == null)
+            throw new InvalidOperationException(T("连接指令无效。", "Invalid connection request."));
+        var reply = await send(command);
+        if (reply.ElevationPrompt is not { } prompt) return reply;
+        if (closing || cancelRequested) return null;
+        if (elevationOffered) throw new InvalidOperationException(T("其他输出需要单独授权，请重新点击连接。",
+            "Another output requires separate authorization. Select Connect again."));
+        elevationOffered = true;
+        if (!await ConfirmElevationAsync(prompt) || closing || cancelRequested)
+        {
+            elevationCancelled = true;
+            return null;
+        }
+        var progress = T("正在等待 Windows 授权并准备虚拟屏…", "Waiting for Windows approval and preparing virtual displays…");
+        var status = connectingPlan ? dashboardStatus : connectionStatus;
+        var previous = status.Text;
+        status.Text = progress;
+        try
+        {
+            reply = await send(command with { ConfirmElevation = true });
+            return reply.ElevationPrompt == null ? reply : throw PreparationChanged();
+        }
+        finally { if (status.Text == progress) status.Text = previous; }
+
+        InvalidOperationException PreparationChanged() => new(T("虚拟屏配置已变化，请重新点击连接。",
+            "Virtual display requirements changed. Select Connect again."));
+    }
+
+    async Task<bool> ConfirmElevationAsync(DesktopElevationPrompt prompt)
+    {
+        if (!IsVisible || WindowState == WindowState.Minimized) ShowDesktopWindow();
+        var dialog = Dialog(prompt.Title, narrow ? 416 : 510);
+        var cancel = Action(T("取消", "Cancel"), () => Close(false));
+        var confirm = Action(prompt.ConfirmText, () => Close(true));
+        Primary(confirm);
+        var title = Label(19, TextBrush, true);
+        title.Text = prompt.Title;
+        title.TextWrapping = Avalonia.Media.TextWrapping.Wrap;
+        title.TextTrimming = Avalonia.Media.TextTrimming.None;
+        var body = Hint(prompt.Message);
+        body.FontSize = 14;
+        var actions = Buttons(cancel, confirm);
+        actions.HorizontalAlignment = HorizontalAlignment.Right;
+        dialog.Content = new StackPanel { Margin = new Thickness(20), Spacing = 16, Children =
+        {
+            title,
+            new ScrollViewer { MaxHeight = Math.Clamp(ClientSize.Height - 210, 160, 350), Content = body,
+                HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled },
+            actions
+        } };
+        dialog.Opened += (_, _) => cancel.Focus();
+        dialog.KeyDown += (_, e) =>
+        {
+            if (e.Key == Avalonia.Input.Key.Escape) { e.Handled = true; dialog.Close(false); }
+        };
+        return await dialog.ShowDialog<bool>(this);
+
+        Task Close(bool value) { dialog.Close(value); return Task.CompletedTask; }
     }
 
     void ShowOperationMessage(string? message)
@@ -331,9 +409,9 @@ sealed partial class ControllerWindow
         if (split && (plan.Calculate(mode).Count(region => region.Selected) is < 1 or > 2))
             throw new InvalidOperationException(T("请选择一到两个分区。", "Select one or two regions."));
         connectionStatus.Text = T("正在启动 Windows 扩展屏…", "Starting Windows extended displays…");
-        var response = await session.SendAsync(new DesktopCommand("connect", entry.Address, entry.Fingerprint,
-            Connector: display.Connector, Edid: display.EdidSha256, Plan: split ? plan : null));
-        if (response.Receiver is { } receiver) UpdateInventory(entry, receiver);
+        var response = await SendConnectAsync(new DesktopCommand("connect", entry.Address, entry.Fingerprint,
+            Connector: display.Connector, Edid: display.EdidSha256, Plan: split ? plan : null), request => session.SendAsync(request));
+        if (response?.Receiver is { } receiver) UpdateInventory(entry, receiver);
     }
 
     async Task DisconnectAsync()

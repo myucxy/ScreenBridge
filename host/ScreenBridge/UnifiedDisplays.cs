@@ -715,7 +715,7 @@ sealed partial class MainWindow
         var isLegacy = _client == client && _desiredConnection;
         _temporaryRegions.Remove(address);
         _releasedRegions.Remove(address);
-        if (isLegacy) _desiredConnection = false;
+        if (isLegacy) ClearLegacyConnection();
         _resumePending.Remove(address);
         _powerDelivery.Forget(address);
         _unifiedConnectErrors.Remove(address);
@@ -792,26 +792,28 @@ sealed partial class MainWindow
         SetStatus(() => Text("已断开全部扩展连接，默认方案已保留。", "Disconnected all extended displays. Default plan kept."));
     }
 
-    async Task ApplyUnifiedPlanAsync(CancellationToken cancellation,bool useDrafts=true)
+    async Task ApplyUnifiedPlanAsync(CancellationToken cancellation,bool allowElevation,bool useDrafts=true,bool confirmElevation=false)
     {
         // Legacy single-display or mirror mode on a single focused receiver keeps the existing single-receiver path.
         if (IsSingleLegacyOrMirrorMode())
         {
-            await Connect(cancellation, useDraft: useDrafts);
+            await Connect(cancellation, useDrafts, allowElevation, confirmElevation);
             return;
         }
 
-        using var planCleanup = _reservations.DeferCleanup();
-        if (_legacyDisplay is null) TrackSavedVirtualDisplays();
-        if(useDrafts)SaveAllDrafts();
-        _unifiedConnectErrors.Clear();
+        var errors = new Dictionary<string,string>(StringComparer.Ordinal);
+        ReceiverPreferences Proposed(BoxClient client)
+        {
+            var prefs = SafeReadPreferences(client);
+            return useDrafts && _drafts.TryGetValue(client.Fingerprint, out var draft) ? prefs with { Selected = draft } : prefs;
+        }
         SetStatus(() => Text("正在检查所有已选接收端和显示器…", "Checking selected receivers and displays…"));
 
         // Ensure fresh inventory for receivers that have selections or active sessions.
         var toProbe = _pairedReceivers.Keys.Where(addr =>
         {
             var client = _pairedReceivers[addr];
-            var pref = SafeReadPreferences(client);
+            var pref = Proposed(client);
             return _outputControllers[addr].Requested || (pref.Selected is { Length: > 0 });
         }).ToArray();
 
@@ -838,11 +840,9 @@ sealed partial class MainWindow
         {
             var client = _pairedReceivers[address];
             var ctrl = _outputControllers[address];
-            var prefs = SafeReadPreferences(client);
-            // Explicit user Apply/Connect plan clears temporary region releases on targeted receivers.
-            _releasedRegions.Remove(address);
+            var prefs = Proposed(client);
             if(useDrafts && _desktopSession && _temporaryRegions.ContainsKey(address))
-                prefs=prefs with {Selected=SessionSelection(address,prefs.Selected??[])};
+                prefs=prefs with {Selected=SessionSelection(prefs.Selected??[],null,_temporaryRegions[address],ctrl.LivePreferences?.Selected)};
             var selected = prefs.Selected ?? [];
             var status = _inventories.GetValueOrDefault(address);
             var info = _receiverInfo.GetValueOrDefault(address);
@@ -857,12 +857,12 @@ sealed partial class MainWindow
             }
             if (status.Usage == "busy")
             {
-                if (selected.Length > 0) _unifiedConnectErrors[address] = Error("RECEIVER_IN_USE");
+                if (selected.Length > 0) errors[address] = Error("RECEIVER_IN_USE");
                 continue;
             }
             if (status.PlaybackSupported == false)
             {
-                if (selected.Length > 0) _unifiedConnectErrors[address] = PlaybackExplanation(status);
+                if (selected.Length > 0) errors[address] = PlaybackExplanation(status);
                 continue;
             }
             if (info is null || !info.OutputStreaming)
@@ -874,7 +874,7 @@ sealed partial class MainWindow
             var eligible = prefs.Eligible(status);
             if(status.UsesPublishedLayout && status.Config is {RegionCapacity:>0} capacity && eligible.Length>capacity.RegionCapacity)
             {
-                _unifiedConnectErrors[address]=Text($"最多同时连接 {capacity.RegionCapacity} 路，请减少勾选。",$"Select at most {capacity.RegionCapacity} concurrent streams.");
+                errors[address]=Text($"最多同时连接 {capacity.RegionCapacity} 路，请减少勾选。",$"Select at most {capacity.RegionCapacity} concurrent streams.");
                 continue;
             }
             if (eligible.Length == 0)
@@ -895,7 +895,33 @@ sealed partial class MainWindow
             toRun.Add((address, client, status, info, effective, eligible, !alreadyHealthy));
         }
 
-        // 1. Stop unchecked receivers first to immediately release their virtual displays.
+        // Preflight the entire plan before saving edits, stopping anything or acquiring the first lease.
+        using var planCleanup = _reservations.DeferCleanup();
+        var existingVirtuals = WindowsDisplay.FindVirtualDisplays(false).Select(d => d.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        if (toRun.Count > 0)
+        {
+            var preferredPaths = toRun.SelectMany(item => MultiDisplay.ReadSavedBindings(_settingsFolder, item.Status.DeviceId))
+                .Select(b => b.MonitorPath).Where(p => !string.IsNullOrWhiteSpace(p)).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var desired = toRun.SelectMany(item => ModesForConnection(item.Status, item.Prefs, item.Info.ExactOutputModes, item.Eligible))
+                .Distinct().ToArray();
+            // Failed probes can leave a receiver running outside both lists. Its slots remain reserved.
+            var retained = _pairedReceivers.Keys.Except(toRun.Select(item => item.Address)).Except(toStop)
+                .Select(KnownReceiverId).OfType<string>().Distinct(StringComparer.Ordinal)
+                .Sum(id => _reservations.Snapshot(id).Length);
+            try
+            {
+                await PrepareConnectDisplays(retained + toRun.Sum(item => item.Eligible.Length), desired, preferredPaths,
+                    allowElevation, confirmElevation, cancellation);
+            }
+            finally { _reservations.TrackEnabled(existingVirtuals); }
+        }
+        if(useDrafts)SaveAllDrafts();
+        if (_legacyDisplay is null) TrackSavedVirtualDisplays();
+        foreach(var address in _pairedReceivers.Keys) _releasedRegions.Remove(address);
+        _unifiedConnectErrors.Clear();
+        foreach (var error in errors) _unifiedConnectErrors[error.Key] = error.Value;
+
+        // Stop unchecked receivers only once the requested displays are ready.
         if (toStop.Count > 0)
         {
             await Task.WhenAll(toStop.Select(DisconnectSingleReceiverAsync));
@@ -919,7 +945,6 @@ sealed partial class MainWindow
 
         var reservationsBefore=new Dictionary<BoxClient,(bool Held,string[] Claims)>();
         var completed=new HashSet<BoxClient>();
-        var existingVirtuals = WindowsDisplay.FindVirtualDisplays(false).Select(d => d.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
         try
         {
         foreach(var item in toRun.Where(target=>target.NeedsWork && target.Eligible.Any(display=>display.RegionId!=null)).ToArray())
@@ -938,53 +963,10 @@ sealed partial class MainWindow
         }
         if(toRun.Count==0)throw new InvalidOperationException(string.Join("\n",_unifiedConnectErrors.Values));
 
-        // 2. Single unified virtual display + custom exact mode pre-allocation across all target receivers!
-        var totalNeeded = toRun.Sum(item => item.Eligible.Length);
-        var preferredPaths = toRun
-            .SelectMany(item => MultiDisplay.ReadSavedBindings(_settingsFolder, item.Status.DeviceId))
-            .Select(b => b.MonitorPath)
-            .Where(p => !string.IsNullOrWhiteSpace(p))
-            .Distinct(StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
         if (SetupPayload.Bundled) await _setup.EnsureCapture();
         cancellation.ThrowIfCancellationRequested();
-        await WindowsDisplay.EnsurePhysicalPrimary();
-        var desiredExactModes = ExactVirtualModes(toRun
-            .Where(item => item.Info.ExactOutputModes || item.Eligible.Any(output => output.RegionId != null))
-            .SelectMany(item => item.Eligible));
 
-        if (WindowsDisplay.FindVirtualDisplays().Count < totalNeeded)
-        {
-            SetStatus(() => Text($"正在统一分配 {totalNeeded} 块虚拟屏…", $"Allocating {totalNeeded} virtual displays…"));
-            if (!WindowsDisplay.HasInstalledDriver()) await _setup.Prepare(extend: false, installDriver: true, cancellation: cancellation);
-            cancellation.ThrowIfCancellationRequested();
-            await ConfigureVirtualDisplays(totalNeeded, cancellation, preferredPaths, desiredExactModes);
-        }
-        _reservations.TrackEnabled(existingVirtuals);
-
-        // Pre-check exact custom resolutions across ALL target receivers in one single driver call.
-        if (desiredExactModes.Length > 0)
-        {
-            var modeSets = WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
-            var missing = desiredExactModes.Where(mode => !modeSets.Any(modes =>
-                modes.Any(candidate => Profiles.Supports(candidate, new Profile(mode.Width, mode.Height, (int)Math.Round(mode.Rate), 0))))).ToArray();
-            if (missing.Length > 0)
-            {
-                SetStatus(() => Text("正在为所选显示器统一准备分辨率，虚拟屏会短暂重连…", "Preparing resolutions for selected displays. Virtual displays will reconnect briefly…"));
-                await DriverSetup.RequestVirtualDisplays(totalNeeded, missing, cancellation: cancellation);
-                cancellation.ThrowIfCancellationRequested();
-                var deadline = Stopwatch.StartNew();
-                do
-                {
-                    WindowsDisplay.TryEnableVirtualDisplays(totalNeeded, preferredPaths);
-                    if (WindowsDisplay.FindVirtualDisplays().Count >= totalNeeded) break;
-                    await Task.Delay(400, cancellation);
-                } while (deadline.Elapsed < TimeSpan.FromSeconds(12));
-            }
-        }
-
-        // 3. Connect target receivers with bounded concurrency (2 receivers in parallel) after upfront
+        // Connect target receivers with bounded concurrency (2 receivers in parallel) after upfront
         // parallel probe + single unified virtual-display/mode allocation, keeping _reservations.Trim() deferred
         // until all target receivers finish so concurrent routes never reclaim each other's displays.
         var toConnect = toRun.Where(item => item.NeedsWork).ToArray();
@@ -1009,7 +991,7 @@ sealed partial class MainWindow
                         cancellation.ThrowIfCancellationRequested();
                         await WithReceiverLease(item.Client, item.Info, cancellation, async () =>
                         {
-                            await ConnectOutputs(item.Client, item.Status, item.Prefs, item.Info.ExactOutputModes, allowElevation: true, cancellation, skipTrim: true);
+                            await ConnectOutputs(item.Client, item.Status, item.Prefs, item.Info.ExactOutputModes, cancellation, skipTrim: true);
                         });
                         completed.Add(item.Client);
                         if(!useDrafts){_releasedRegions.Remove(item.Address);_temporaryRegions.Remove(item.Address);}
@@ -1047,7 +1029,7 @@ sealed partial class MainWindow
 
         if (_desiredConnection)
         {
-            _desiredConnection = false;
+            ClearLegacyConnection();
             if (_desiredVideoPort != 0) _capture.Stop();
             ReleaseLegacyDisplay();
             if (_client is { } legacyClient && !toStop.Contains(legacyClient.Address.ToString(), StringComparer.Ordinal))

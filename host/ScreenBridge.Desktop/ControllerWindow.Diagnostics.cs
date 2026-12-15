@@ -27,6 +27,7 @@ sealed partial class ControllerWindow
         var report = arguments[option + 1];
         if (arguments[option] == "--smoke")
         {
+            if (arguments.Contains("--narrow")) { Width = 760; Height = 570; }
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(120) };
             timer.Tick += (_, _) =>
             {
@@ -143,6 +144,83 @@ sealed partial class ControllerWindow
         finally { dialog.Close(); await closed; }
     }
 
+    async Task CheckConnectAuthorizationAsync(DesktopReceiver receiver, DesktopDashboard model, DisplaySplitPlan split)
+    {
+        var edited = model with { Dirty = true, MainActionDisconnect = false };
+        ApplyDashboardReply(new DesktopReply(Dashboard: edited));
+        var entry = selected;
+        var filter = receiverFilter;
+        var command = new DesktopCommand("connect",receiver.Address,receiver.Fingerprint,receiver.DeviceId,
+            Connector:receiver.Displays[0].Connector,Plan:split,Generation:receiver.Generation,Epoch:receiver.Config?.Epoch);
+        var prompt = DesktopElevationPrompt.Create("modes",2,[new(960,1080,60),new(1280,1440,45)],chinese);
+        var priorDrafts = drafts.ToArray();
+        var focus = narrow ? compactAction : connectPlan;
+        var originalStatus = (dashboardStatus.Text,connectionStatus.Text);
+        foreach (var outcome in new[] { "cancel", "escape", "confirm", "repeat" })
+        {
+            dashboardStatus.Text = "Previous selection";
+            connectionStatus.Text = "Previous connection";
+            if (!focus.Focus(NavigationMethod.Tab)) throw new InvalidOperationException("Connect button is not focusable");
+            var sent = new List<DesktopCommand>();
+            DesktopReply? result = null;
+            Task<DesktopReply> Send(DesktopCommand request)
+            {
+                if (operation == null || !connectingPlan) throw new Exception("Connect escaped RunOperation");
+                sent.Add(request);
+                return Task.FromResult(new DesktopReply(ElevationPrompt: sent.Count == 1 || outcome == "repeat" ? prompt : null));
+            }
+            var pending = RunConnectionAsync(async () => result = await SendConnectAsync(command, Send));
+            var dialog = OwnedWindows.Single();
+            try
+            {
+                await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                var visible = dialog.GetVisualDescendants().OfType<Control>().Where(c => c.IsEffectivelyVisible).ToArray();
+                var confirm = visible.OfType<Button>().Single(b => Equals(b.Content, prompt.ConfirmText));
+                var cancel = visible.OfType<Button>().Single(b => Equals(b.Content, T("取消","Cancel")));
+                var body = visible.OfType<TextBlock>().Single(b => b.Text == prompt.Message);
+                var title = visible.OfType<TextBlock>().Single(b => b.Text == prompt.Title);
+                if (!cancel.IsFocused || dialog.Title != prompt.Title || body.TextWrapping != Avalonia.Media.TextWrapping.Wrap ||
+                    body.TextLayout.TextLines.Count < 5 || !body.Text!.Contains("960 × 1080 @ 60 Hz") ||
+                    visible.OfType<ScrollViewer>().Any(scroll => scroll.Extent.Height > scroll.Viewport.Height + 1) ||
+                    sent.Count != 1 || sent[0] != command || pending.IsCompleted)
+                    throw new InvalidOperationException("Unexpected authorization content, clipping or early replay");
+                foreach (Control control in new Control[] { title, body, cancel, confirm })
+                {
+                    var origin = control.TranslatePoint(default, dialog) ?? throw new InvalidOperationException("Detached prompt control");
+                    if (origin.X < 0 || origin.Y < 0 || control.Bounds.Height < 16 || control.Bounds.Width < 30 ||
+                        origin.X + control.Bounds.Width > dialog.ClientSize.Width + 1 || origin.Y + control.Bounds.Height > dialog.ClientSize.Height + 1 ||
+                        control is TextBlock text && (text.TextLayout.Height > text.Bounds.Height + 1 || text.TextLayout.Width > text.Bounds.Width + 1))
+                        throw new InvalidOperationException($"Clipped authorization control {control.Bounds} in {dialog.ClientSize}");
+                }
+                if (outcome == "cancel" && Array.IndexOf(arguments,"--snapshot") is var index && index >= 0 && index+1 < arguments.Length)
+                {
+                    var path = arguments[index+1];
+                    using var image = new Avalonia.Media.Imaging.RenderTargetBitmap(PixelSize.FromSize(dialog.ClientSize,dialog.RenderScaling),
+                        new Vector(96*dialog.RenderScaling,96*dialog.RenderScaling));
+                    image.Render(dialog);
+                    image.Save(Path.Combine(Path.GetDirectoryName(path)??"",Path.GetFileNameWithoutExtension(path)+"-authorization.png"));
+                }
+                if (outcome == "escape") dialog.RaiseEvent(new KeyEventArgs { RoutedEvent=InputElement.KeyDownEvent, Key=Key.Escape });
+                else (outcome == "cancel" ? cancel : confirm).RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                await pending.WaitAsync(TimeSpan.FromSeconds(3));
+            }
+            finally { foreach (var owned in OwnedWindows.ToArray()) owned.Close(); }
+            if (outcome is "cancel" or "escape")
+            {
+                if (result != null || sent.Count != 1 || !focus.IsFocused || selected != entry || receiverFilter != filter ||
+                    dashboardStatus.Text != "Previous selection" || connectionStatus.Text != "Previous connection" ||
+                    dashboard != edited || !drafts.SequenceEqual(priorDrafts) || !displayedRows[model.Rows[0].Key].Box.IsChecked.GetValueOrDefault())
+                    throw new InvalidOperationException("Cancelling authorization lost focus, selection or draft");
+            }
+            else if (sent.Count != 2 || sent[1] != command with { ConfirmElevation = true } || (outcome == "confirm") != (result != null) ||
+                (outcome == "confirm" && dashboardStatus.Text != edited.Message) ||
+                (outcome == "repeat" && dashboardStatus.Text != T("虚拟屏配置已变化，请重新点击连接。","Virtual display requirements changed. Select Connect again.")))
+                throw new InvalidOperationException("Connect must retry the unchanged command once and reject repeated prompts");
+        }
+        ApplyDashboardReply(new DesktopReply(Dashboard:model));
+        (dashboardStatus.Text,connectionStatus.Text) = originalStatus;
+    }
+
     async Task RunDashboardSmokeAsync()
     {
         var report=arguments[Array.IndexOf(arguments,"--dashboard-smoke")+1];
@@ -194,6 +272,7 @@ sealed partial class ControllerWindow
                 image.Render(this);var path=arguments[capture+1];image.Save(Path.Combine(Path.GetDirectoryName(path)??"",Path.GetFileNameWithoutExtension(path)+suffix+".png"));
             }
             await Snapshot("-device");
+            await CheckConnectAuthorizationAsync(receiver,model,split);
             await VerifyConnectionToolsAsync(receiver,model,Snapshot);
             if(narrow!=arguments.Contains("--narrow"))throw new InvalidOperationException("Unexpected responsive layout");
             await VerifyDisplayLayoutAsync(Snapshot);
@@ -211,6 +290,20 @@ sealed partial class ControllerWindow
             var waiting=receiver with {Outputs=[receiver.Outputs[0] with{State="rendering_unverified"},receiver.Outputs[1]]};
             ApplyDashboardReply(new DesktopReply([waiting],Dashboard:model));
             if(groups.Single().Live!=0||liveNumber.Text!="0"||retries.Length!=0)throw new InvalidOperationException("Unconfirmed decoding counted as playback");
+            var legacyCapture = new HostCaptureDiagnostics("libx264", "Radeon (TM) 535", true, "RAM");
+            var single = receiver with { Displays=[], Outputs=[], Published=null, CaptureMirror=true,
+                LegacyOutput=new DesktopOutput("primary", "streaming", null, false, HostCapture:legacyCapture) };
+            var singleRow = rows[0] with { Display=null, DisplayLabel="primary", Details="1920 × 1080" };
+            ApplyDashboardReply(new DesktopReply([single], Dashboard:model with { Rows=[singleRow] }));
+            detailKey = groups.Single().Id;
+            RenderDashboard();
+            var primarySummary = legacyCapture.Summary(chinese, true);
+            if (groupsShown[detailKey].Detail.Text?.Split('\n').Count(line => line == primarySummary) != 1)
+                throw new InvalidOperationException("Missing legacy mirror diagnostics without a route display");
+            ApplyDashboardReply(new DesktopReply([single], Dashboard:model with { Rows=[singleRow with { Details=singleRow.Details+"\n"+primarySummary }] }));
+            if (groupsShown[detailKey].Detail.Text?.Split('\n').Count(line => line == primarySummary) != 1)
+                throw new InvalidOperationException("Legacy host diagnostics were duplicated in display details");
+            detailKey = null;
             var legacyRegions=regions.Select(item=>item with {RegionId=null}).ToArray();
             var legacy=receiver with {Config=config with {Name=T("小米 6","Mi 6"),Layouts=[]},Published=null,SplitDisplays=legacyRegions,SavedSplit=split,SavedCount=2,
                 Outputs=legacyRegions.Select(item=>new DesktopOutput(item.Connector,"streaming",null,false,WindowsMode:item.Current,StreamMode:item.Current)).ToArray()};
@@ -263,7 +356,11 @@ sealed partial class ControllerWindow
             await Task.Delay(50);
             if(!narrow && (listScroll.Bounds.Width<250 || planScroll.Bounds.X<listScroll.Bounds.Right-1))
                 throw new InvalidOperationException($"Display list overlapped by plan panel (list={listScroll.Bounds}, plan={planScroll.Bounds})");
-            desktopSettings=new DesktopSettings(chinese?"zh-CN":"en",false,true,true,"ScreenBridge",testAddress,testIdentity,false,"balanced",false,120,true,false,true,"","",true,false,"0.4.3-desktop.7","",false,null,false,null,[],null);
+            const string intel = "Intel(R) UHD Graphics 620", radeon = "Radeon (TM) 535";
+            var gpuSummary = $"DISPLAY43 → {intel} · {T("驱动偏好", "Driver preference")} {intel}";
+            desktopSettings=new DesktopSettings(chinese?"zh-CN":"en",false,true,true,"ScreenBridge",testAddress,testIdentity,false,"balanced",false,120,true,false,true,"","",true,false,"0.4.3-desktop.7","",false,null,false,null,[],null,GpuSummary:gpuSummary,
+                GpuOptions:[new(intel, false, true, true, "integrated"), new(radeon, true, false, true, "discrete")],
+                CurrentGpuPreference:intel, RecommendedGpu:intel, CanChangeGpu:true);
             workspace.Content=BuildSettingsPage(()=>{});
             foreach(var index in new[]{0,3,1,2})
             {
@@ -286,6 +383,62 @@ sealed partial class ControllerWindow
                 }
                 if(index==1 && settingsPage.GetLogicalDescendants().OfType<ComboBox>().Any())
                     throw new InvalidOperationException("PC diagnostics must not ask for a receiver");
+                if(index==1)
+                {
+                    var populated = desktopSettings;
+                    desktopSettings = populated with { GpuSummary = "" };
+                    RenderSettings();
+                    UpdateLayout();
+                    if (!settingsPage.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.IsEffectivelyVisible &&
+                        t.Text == T("主机显卡与虚拟屏归属 · 未读取", "Host GPU & virtual display adapter · Unavailable")))
+                        throw new InvalidOperationException("Empty GPU summary did not show the unavailable label");
+                    desktopSettings = populated;
+                    RenderSettings();
+                    UpdateLayout();
+                    var gpu = settingsPage.GetLogicalDescendants().OfType<TextBlock>().SingleOrDefault(t => t.Text?.Contains(gpuSummary) == true);
+                    if (gpu is not { IsEffectivelyVisible:true, Focusable:false, TextWrapping:Avalonia.Media.TextWrapping.Wrap } ||
+                        gpu.Bounds.Width <= 0 || settingsScroll == null || gpu.Bounds.Width > settingsScroll.Bounds.Width ||
+                        gpu.TextLayout.Width > gpu.Bounds.Width + 1 || gpu.TextLayout.Height > gpu.Bounds.Height + 1)
+                        throw new InvalidOperationException("Missing or clipped read-only GPU and virtual display summary");
+                    void VerifyGpuControls(bool enabled)
+                    {
+                        UpdateLayout();
+                        var buttons = settingsPage.GetLogicalDescendants().OfType<Button>().Where(b => b.Tag is string tag && tag.StartsWith("gpu-", StringComparison.Ordinal)).ToArray();
+                        string[] expected = [T("自动（优先有硬编的独显） → ", "Auto (prefer discrete HW encoder) → ") + intel,
+                            T($"切换核显 ({intel})", $"Use integrated ({intel})"), T($"切换独显 ({radeon})", $"Use discrete ({radeon})"), T("恢复驱动默认", "Driver default")];
+                        if (!buttons.Select(b => b.Tag).SequenceEqual(["gpu-auto", "gpu-integrated", "gpu-discrete", "gpu-default"]) ||
+                            buttons.Where((b,i) => b.IsEffectivelyEnabled != enabled || !b.IsEffectivelyVisible || b.Bounds.Width > settingsScroll.Bounds.Width ||
+                                b.Content is not TextBlock label || label.Text != expected[i] || label.Bounds.Width <= 0 || label.TextLayout.Width > label.Bounds.Width + 1 ||
+                                label.TextLayout.Height > label.Bounds.Height + 1 || label.Bounds.Height > b.Bounds.Height).Any())
+                            throw new InvalidOperationException("Wrong, clipped or unavailable render GPU actions");
+                        var labels = settingsPage.GetLogicalDescendants().OfType<TextBlock>().Select(t => t.Text).ToArray();
+                        if (!labels.Contains(intel + T(" · 核显 · 硬编可用", " · Integrated · HW encode")) ||
+                            !labels.Contains(radeon + T(" · 独显 · 无硬编", " · Discrete · No HW encode")) ||
+                            labels.Contains(T("请先断开全部串流后再切换虚拟屏渲染显卡。", "Disconnect all streams before changing the virtual display render GPU.")) == enabled ||
+                            settingsPage.GetLogicalDescendants().OfType<ComboBox>().Any())
+                            throw new InvalidOperationException("GPU capabilities, idle warning or PC-local scope incorrect");
+                    }
+                    VerifyGpuControls(true);
+                    if (OperatingSystem.IsWindows())
+                    {
+                        var select = settingsPage.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Tag,"gpu-integrated"));
+                        select.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                        var confirm = OwnedWindows.Single();
+                        if (confirm.Title != T("应用渲染显卡", "Apply render GPU") ||
+                            !confirm.GetLogicalDescendants().OfType<TextBlock>().Any(t => t.Text?.Contains(intel) == true &&
+                                t.Text.Contains("UAC") && t.Text.Contains(T("重新连接", "reconnect"))))
+                            throw new InvalidOperationException("Render GPU confirmation omitted target, UAC or virtual display reconnection");
+                        confirm.GetLogicalDescendants().OfType<Button>().Single(b => Equals(b.Content, T("取消", "Cancel")))
+                            .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                        await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+                        if (OwnedWindows.Count != 0 || operation != null) throw new InvalidOperationException("Cancelling GPU maintenance started a command");
+                    }
+                    ApplyDashboardReply(new DesktopReply(Dashboard:model with { CanChangeGpu=false }));
+                    VerifyGpuControls(false);
+                    await Snapshot("-gpu-busy");
+                    ApplyDashboardReply(new DesktopReply(Dashboard:model with { CanChangeGpu=true, Active=false }));
+                    VerifyGpuControls(true);
+                }
                 await Snapshot("-settings-"+index);
             }
             await VerifyUpdateButtonsAsync(Snapshot);
@@ -323,7 +476,7 @@ sealed partial class ControllerWindow
             if(visibleRows.Count!=3||receiver.Config?.Layouts?[0].Plan.Slots.Length!=2)throw new InvalidOperationException("Local draft modified the published layout");
             ApplyDashboardReply(new DesktopReply([receiver with {Config=config with {Revision=2,Name="Remote edit"}}],Dashboard:model));
             if(string.IsNullOrEmpty(sharedNotice.Text)||applySplitPlan.IsEnabled)throw new InvalidOperationException("Stale editor did not block publishing");
-            File.WriteAllText(report,"PASS: dashboard, pairing, retry isolation, filters, update button sizing and spacing, receiver tools, scoped touch, draft preservation, display layout canvas and dropdown keyboard controls, receiver editor, region access radios and help, approval, rotation, same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
+            File.WriteAllText(report,"PASS: dashboard, connect authorization layout, cancel and single retry, pairing, retry isolation, filters, update button sizing and spacing, receiver tools, host encoder and fallback, GPU summary and PC-only render GPU actions (idle, busy, idle), scoped touch, draft preservation, display layout canvas and dropdown keyboard controls, receiver editor, region access radios and help, approval, rotation, same-EDID displays, draft isolation, occupancy, offline and unplug, 3x2 grid, legacy limit, stale revision and shared regions.");
         }
         catch(Exception error){File.WriteAllText(report,error.ToString());Environment.ExitCode=1;}
         finally {Close();}
@@ -356,6 +509,46 @@ sealed partial class ControllerWindow
         if(!button.Focus(NavigationMethod.Tab) || !button.IsFocused)
             throw new InvalidOperationException("Could not establish keyboard focus before the telemetry test");
         var block=liveStats[0];
+        var host=liveCaptures[0];
+        var hardware=new HostCaptureDiagnostics("h264_qsv","Intel(R) UHD Graphics 620",false,"VRAM");
+        var fallback=new HostCaptureDiagnostics("libx264","Radeon (TM) 535",true,"RAM");
+        void ShowCapture(HostCaptureDiagnostics capture, bool mirror = false, bool? captureMirror = null) => ApplyDashboardReply(new DesktopReply(
+            [d with { CaptureMirror=captureMirror, Outputs=[d.Outputs[0] with { HostCapture=capture }, d.Outputs[1] with { HostCapture=hardware }] }],
+            Dashboard:model with { Mirror=mirror }));
+        ShowCapture(hardware);
+        if (host.Text != T("主机编码 QSV (VRAM) · Intel(R) UHD Graphics 620", "Host QSV (VRAM) · Intel(R) UHD Graphics 620") ||
+            !host.IsVisible || liveCaptures[1].IsVisible || !button.IsFocused || host != liveCaptures[0] || first != toolsBody.Children[0])
+            throw new InvalidOperationException("Hardware encoder lost focus, rebuilt controls or leaked onto an occupied route");
+        await snapshot("-tools-hardware");
+        ShowCapture(fallback);
+        UpdateLayout();
+        if (!button.IsFocused || host != liveCaptures[0] || !host.IsEffectivelyVisible || host.Focusable || host.Foreground != WarningBrush ||
+            host.Text?.Contains(T("libx264（软件回退）", "libx264 (software fallback)")) != true || !host.Text.Contains("(RAM) · Radeon (TM) 535") ||
+            !host.Text.Contains(T("虚拟屏所在显卡未启用硬件编码", "hardware encoding inactive on the virtual display GPU")) ||
+            host.Bounds.Width <= 0 || host.Bounds.Width > toolsScroll.Bounds.Width || host.TextLayout.Height > host.Bounds.Height+1 ||
+            host.TextWrapping != Avalonia.Media.TextWrapping.Wrap || host.TextLayout.Width > host.Bounds.Width+1)
+            throw new InvalidOperationException("Software fallback warning clipped, missing or disruptive");
+        await snapshot("-tools-fallback");
+        ShowCapture(hardware);
+        if (host != liveCaptures[0] || host.Foreground != MutedBrush || !host.IsVisible || !button.IsFocused ||
+            host.Text != hardware.Summary(chinese, false))
+            throw new InvalidOperationException("Returning to hardware encoding retained the fallback warning or lost focus");
+        ShowCapture(fallback, mirror:true);
+        var mirrorHost = liveCaptures[0];
+        if (!mirrorHost.IsVisible || mirrorHost.Foreground != WarningBrush ||
+            mirrorHost.Text?.Contains(T("主屏所在显卡未启用硬件编码", "hardware encoding inactive on the primary display GPU")) != true ||
+            mirrorHost.Text.Contains(T("虚拟屏", "virtual display")))
+            throw new InvalidOperationException("Mirror fallback must identify the primary display GPU");
+        ShowCapture(fallback, mirror:true, captureMirror:false);
+        if (liveCaptures[0].Text != fallback.Summary(chinese, false))
+            throw new InvalidOperationException("Selected mirror mode overrode an active extended display");
+        Apply(d with { Outputs=[d.Outputs[0] with { HostCapture=hardware, Local=false }, d.Outputs[1]] });
+        if (liveCaptures.Any(t => t.IsVisible)) throw new InvalidOperationException("Foreign host diagnostics were visible");
+        Apply(d);
+        // Ownership changes can alter structural route state, unlike encoder samples.
+        first=toolsBody.Children[0]; block=liveStats[0];
+        button=toolsBody.GetLogicalDescendants().OfType<Button>().First(b=>b.IsEnabled);
+        if (!button.Focus(NavigationMethod.Tab)) throw new InvalidOperationException("Could not restore telemetry test focus");
         foreach(var (fps,mbps) in new[]{(57,10),(48,12)})
         {
             Apply(d with { Outputs=[d.Outputs[0] with { Stats=new OutputStats(60,59,fps,null,1,3.2,1.2,2),
@@ -374,6 +567,9 @@ sealed partial class ControllerWindow
         await RequestTouchAsync();
         if(!toolsReview.IsVisible || TouchTargets(d).Length!=1)throw new InvalidOperationException("Wrong touch confirmation scope");
         var review=toolsReview.Content;
+        ShowCapture(fallback);
+        if (!toolsReview.IsVisible || toolsReview.Content != review || liveCaptures[0].Text?.Contains("libx264") != true)
+            throw new InvalidOperationException("Host encoder update disrupted a pending confirmation");
         Apply(d with { Outputs=[d.Outputs[0] with { Stats=new OutputStats(60,59,51,null,1,double.NaN,-1,2) },d.Outputs[1]] });
         if(!toolsReview.IsVisible || toolsReview.Content!=review || block.Text?.Contains("51.0 FPS")!=true ||
             !block.Text.Contains(T("解码 — · 渲染 —", "Decode — · Render —")))

@@ -50,7 +50,7 @@ sealed partial class MainWindow
         if (!await controller.VerifyTouchCapturesAsync(targets,cancellation)) throw new BoxRequestException("DISPLAY_CHANGED");
         var current = await client.Status(cancellation);
         cancellation.ThrowIfCancellationRequested();
-        if (_touchRun is { IsCancellationRequested:false } || SelectedLayout=="mirror" || _windowsPower.Locked || _windowsPower.Asleep ||
+        if (_touchRun is { IsCancellationRequested:false } || SelectedLayout=="mirror" || _windowsPower.Covered || _windowsPower.Asleep ||
             current.HostDisplay is "locked" or "off" or "suspended" || _outputControllers.GetValueOrDefault(address)!=controller ||
             current.DisplayGeneration != generation || client.TouchLeaseId != lease || _pairedReceivers.GetValueOrDefault(address) != client ||
             !ReceiverTouchPolicy.Mapped(receiverInfo.Platform,current.Displays??[current.Display],expected) ||
@@ -95,6 +95,7 @@ sealed partial class MainWindow
     async Task ToggleReceiverTouch(bool confirmed = false)
     {
         if (_touchRun is { } active) { active.Cancel(); return; }
+        if (_windowsPower.Covered || _windowsPower.Asleep) return;
         var controller = _multi;
         var targets = controller.TouchOutputs();
         if (_client is not { } client || client.TouchLeaseId is not { } lease || targets.Length == 0)
@@ -218,7 +219,7 @@ sealed partial class MainWindow
             }
         }
 
-        bool StillAuthorized() => !IsDisposed && !stop.IsCancellationRequested && !_windowsPower.Locked && !_windowsPower.Asleep && SelectedLayout!="mirror" &&
+        bool StillAuthorized() => !IsDisposed && !stop.IsCancellationRequested && !_windowsPower.Covered && !_windowsPower.Asleep && SelectedLayout!="mirror" &&
             _touchOwner == client && ReferenceEquals(_touchRun, stop) && _pairedReceivers.GetValueOrDefault(client.Address.ToString()) == client &&
             client.TouchLeaseId == lease && controller.TouchOutputs().SequenceEqual(targets) && ReceiverTouchInjector.OnDefaultDesktop();
     }

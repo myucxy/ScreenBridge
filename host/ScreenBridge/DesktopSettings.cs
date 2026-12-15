@@ -36,6 +36,13 @@ sealed partial class MainWindow
                 StreamingPerformanceStore.SaveOverlay(_settingsFolder, enabled);
                 _settingsStatus.Text = Text("性能叠加设置已保存，下次连接或重连时生效。", "Overlay preference saved. Applies on the next connection or reconnect.");
                 break;
+            case "settings-privacy-screen-cover" when command.Value is bool enabled:
+                StreamingPerformanceStore.SavePrivacyScreenCover(_settingsFolder, enabled);
+                if (RefreshPrivacyCoverState(applyImmediately: false))
+                    await ApplyWindowsPower();
+                SyncPrivacyMonitorTimer();
+                _settingsStatus.Text = Text("远控隐私屏联动设置已保存并立即生效。", "Remote privacy screen cover preference saved and applied.");
+                break;
             case "settings-performance" when command.Name is "balanced" or "low_latency" or "sharp_text":
                 StreamingPerformanceStore.Save(_settingsFolder, StreamingPerformanceStore.Parse(command.Name));
                 _settingsStatus.Text = Text("性能与画质档位已保存，将在下次连接时生效。", "Performance mode saved. Applies on the next connection.");
@@ -62,6 +69,14 @@ sealed partial class MainWindow
                 break;
             case "settings-prepare":
                 await PrepareWindows(SelectedLayout, installDriver: true, cancellation);
+                break;
+            case "settings-apply-gpu" when address == null && command.Fingerprint == null && command.Value == true &&
+                command.Name is "auto" or "integrated" or "discrete" or "default":
+                RequireDisplayIdle();
+                _gpuSummary = null;
+                var targetGpu = ResolveConfirmedGpu(command.Name, command.ExpectedGpu, HostGpuPolicy.Read());
+                await DriverSetup.RequestVirtualDisplayGpuPreference(targetGpu, cancellation);
+                _settingsStatus.Text = Text("已应用虚拟屏渲染显卡设置。", "Virtual display GPU preference applied.");
                 break;
             case "settings-pair-video":
                 var video = Receiver();
@@ -145,6 +160,27 @@ sealed partial class MainWindow
         });
     }
 
+    // Settings only. A regular dashboard poll never opens the XML or enumerates adapters.
+    internal static string? ResolveConfirmedGpu(string mode, string? expected, IReadOnlyList<HostGpuAdapter> adapters)
+    {
+        var name = HostGpuPolicy.Resolve(mode, adapters);
+        if (name != expected || name == null && mode is "integrated" or "discrete")
+            throw new InvalidOperationException(Text("显卡列表已更改，请重新确认。", "The GPU list changed. Review the selection again."));
+        return name;
+    }
+
+    (long Epoch, long Tick, string Language, WindowsDisplay.GpuDiagnostics Summary)? _gpuSummary;
+    WindowsDisplay.GpuDiagnostics ReadGpuSummary()
+    {
+        var epoch = MultiDisplay.TopologyEpoch;
+        var now = Environment.TickCount64;
+        if (_gpuSummary is { } cached && cached.Epoch == epoch && cached.Language == Current && now - cached.Tick < 5000)
+            return cached.Summary;
+        var summary = WindowsDisplay.ReadGpuDiagnostics();
+        _gpuSummary = (epoch, now, Current, summary);
+        return summary;
+    }
+
     DesktopSettings ReadDesktopSettings(BoxClient? target=null)
     {
         RefreshUpdateUi(reloadPending: true);
@@ -167,12 +203,14 @@ sealed partial class MainWindow
         }).OrderBy(receiver => receiver.Address, StringComparer.Ordinal).ToArray();
         var wakeSupported = info?.DisplayWake ?? (info?.Platform == "linux" && info?.HostDisplayPower == true);
         var message = !string.IsNullOrEmpty(_settingsStatus.Text) ? _settingsStatus.Text : target == _touchErrorOwner ? _touchError ?? "" : "";
+        var gpu = ReadGpuSummary();
         return new DesktopSettings(Current, DesktopIntegration.ReadStartupAlways(_settingsFolder), DesktopIntegration.HasDesktopShortcut(),
             DesktopIntegration.HasStartMenuShortcut(), DesktopFrontendPath ?? AppContext.BaseDirectory, address, target?.Fingerprint, SelectedLayout == "mirror",
             StreamingPerformanceStore.ToWireValue(StreamingPerformanceStore.Read(_settingsFolder)), preferences.Experimental, box?.IdleSeconds,
             info?.HostDisplayPower == true, target != null && target == _touchOwner && _touchRun is { IsCancellationRequested: false }, info?.TouchReturn == true,
             _hostStatus.Text, target==_client?_dpi.Text:"", updates.AutoCheckUpdates, updates.IncludePrereleases, _clientVersionBadge.Text, _clientUpdateStatus.Text,
             HasNewerClientRelease(), _pendingClientUpdate?.Version, _pendingClientUpdate?.ApplyOnExit == true, _latestRelease?.Body, receivers, message, wakeSupported, _latestRelease is not null,
-            StreamingPerformanceStore.ReadOverlay(_settingsFolder));
+            StreamingPerformanceStore.ReadOverlay(_settingsFolder), gpu.Summary, gpu.Options, gpu.Preference, gpu.Recommended, CanMaintainDisplays,
+            StreamingPerformanceStore.ReadPrivacyScreenCover(_settingsFolder));
     }
 }

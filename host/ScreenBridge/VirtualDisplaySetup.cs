@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Principal;
+using System.Xml;
 using System.Xml.Linq;
 using Microsoft.Win32;
 
@@ -8,6 +9,9 @@ namespace ScreenBridge;
 static class VirtualDisplaySetup
 {
     internal const string Switch = "--configure-screenbridge-virtual-display-count";
+    internal const string GpuSwitch = "--configure-screenbridge-virtual-display-gpu";
+    internal const int GpuFailed = 7105, GpuRestoreFailed = 7106;
+    internal const string SetupMutex = @"Global\ScreenBridgeVirtualDisplaySetup";
     internal const string EnableSwitch = "--enable-screenbridge-virtual-display";
     internal const int ActivationFailed = 7101, RestoreFailed = 7102, DeviceChanged = 7103;
 
@@ -21,7 +25,7 @@ static class VirtualDisplaySetup
         return true;
     }
 
-    static string ConfigurationDirectory()
+    internal static string ConfigurationDirectory()
     {
         using var registry = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\MikeTheTech\VirtualDisplayDriver");
         return registry?.GetValue("VDDPATH") as string ?? Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "VirtualDisplayDriver");
@@ -31,57 +35,143 @@ static class VirtualDisplaySetup
     {
         try
         {
-            var file=Path.Combine(ConfigurationDirectory(),"vdd_settings.xml");
-            return File.Exists(file)?(int?)XDocument.Load(file).Root?.Element("monitors")?.Element("count")??0:0;
+            var file=CheckedSettingsPath(ConfigurationDirectory());
+            return file != null && File.Exists(file)?(int?)LoadSettings(file).Root?.Element("monitors")?.Element("count")??0:0;
         }
-        catch(Exception error) when(error is IOException or UnauthorizedAccessException or System.Xml.XmlException or FormatException or OverflowException) { return 0; }
+        catch(Exception error) when(error is IOException or UnauthorizedAccessException or XmlException or FormatException or OverflowException or ArgumentException or NotSupportedException) { return 0; }
+    }
+
+    internal static bool NeedsPreparation(int count, Mode[]? modes)
+    {
+        var file = CheckedSettingsPath(ConfigurationDirectory());
+        if (file == null || !File.Exists(file)) return true;
+        var document = LoadSettings(file);
+        var previous = new XDocument(document);
+        Apply(document, count, modes);
+        return !XNode.DeepEquals(previous, document);
+    }
+
+    internal static string? CheckedSettingsPath(string directory, bool createDirectory = false)
+    {
+        if (!Path.IsPathFullyQualified(directory) || directory.StartsWith(@"\\", StringComparison.Ordinal)) return null;
+        directory = Path.GetFullPath(directory);
+        if (directory.StartsWith(@"\\", StringComparison.Ordinal) || new DriveInfo(directory).DriveType != DriveType.Fixed) return null;
+        for (var folder = new DirectoryInfo(directory); folder != null; folder = folder.Parent)
+            if ((folder.Exists || folder.LinkTarget != null) && (folder.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+        if (createDirectory) Directory.CreateDirectory(directory);
+        for (var folder = new DirectoryInfo(directory); folder != null; folder = folder.Parent)
+            if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+        var path = Path.Combine(directory, "vdd_settings.xml");
+        var file = new FileInfo(path);
+        return file.LinkTarget != null || file.Exists && (file.Attributes & FileAttributes.ReparsePoint) != 0 ? null : path;
+    }
+
+    internal static XDocument LoadSettings(string settings, bool diagnostic = false)
+    {
+        using var input = new FileStream(settings, FileMode.Open, FileAccess.Read,
+            (diagnostic ? FileShare.ReadWrite : FileShare.Read) | FileShare.Delete);
+        using var reader = XmlReader.Create(input, new XmlReaderSettings {
+            DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 1024 * 1024
+        });
+        return XDocument.Load(reader, LoadOptions.PreserveWhitespace);
     }
 
     internal static int Configure(int count, IReadOnlyList<Mode>? modes=null, bool enable=false)
     {
         if (count is < 1 or >= DisplayLayoutPlan.MaximumOutputs) return 87;
-        using var identity = WindowsIdentity.GetCurrent();
-        if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)) return 5;
-        using var handle = new Mutex(false, @"Global\ScreenBridgeVirtualDisplaySetup");
-        try
+        return Maintain(enable, gpuOnly:false, (settings, instance, primary) =>
         {
-            if (!handle.WaitOne(TimeSpan.FromSeconds(8))) return 1618;
-        }
-        catch (AbandonedMutexException) { }
+            var document = File.Exists(settings) ? LoadSettings(settings) : new XDocument(new XElement("vdd_settings",
+                new XElement("monitors", new XElement("count", 1)), new XElement("resolutions",
+                new XElement("resolution", new XElement("width", 1920), new XElement("height", 1080), new XElement("refresh_rate", 60)))));
+            var previous = new XDocument(document);
+            Apply(document, count, modes);
+            if (!enable && File.Exists(settings) && XNode.DeepEquals(previous, document)) return 0;
+            return ReplaceAndApply(settings, document,
+                () => enable ? EnableForDesktop(instance, primary, count) : RestartAndVerify(instance, primary, 0, null),
+                () => enable ? WindowsDisplay.DriverStatus(instance) == WindowsDisplay.DriverState.Disabled
+                    : RestartAndVerify(instance, primary, 0, null) == 0, gpuOnly:false);
+        });
+    }
 
+    internal static int ConfigureGpuPreference(string? friendlyName)
+    {
+        if (friendlyName != null && !HostGpuPolicy.ValidName(friendlyName)) return 87;
+        return Maintain(false, gpuOnly:true, (settings, instance, primary) =>
+        {
+            if (friendlyName != null && !HostGpuPolicy.Read().Any(a => a.Selectable && a.Name == friendlyName)) return DeviceChanged;
+            if (CheckedSettingsPath(ConfigurationDirectory()) != settings) return 13;
+            var document = LoadSettings(settings);
+            ApplyGpuPreference(document, friendlyName);
+            var active = WindowsDisplay.FindVirtualDisplays(false).Count;
+            if (!WindowsDisplay.ValidateCurrentPaths()) return GpuFailed;
+            WindowsDisplay.VerifyPhysicalAnchor(primary).GetAwaiter().GetResult();
+            return ReplaceAndApply(settings, document,
+                () => RestartAndVerify(instance, primary, active, friendlyName),
+                () => RestartAndVerify(instance, primary, active, null) == 0, gpuOnly:true);
+        });
+    }
+
+    static int Maintain(bool enable, bool gpuOnly, Func<string,string,string,int> update)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator) ||
+            !Environment.UserInteractive || Process.GetCurrentProcess().SessionId == 0) return 5;
+        using var handle = new Mutex(false, SetupMutex);
+        try { if (!handle.WaitOne(TimeSpan.FromSeconds(8))) return 1618; }
+        catch (AbandonedMutexException) { }
         try
         {
+            using var maintenance = DisplayMaintenance.TryEnterMaintenance();
+            if (maintenance == null) return DisplayMaintenance.Busy;
             var instances = WindowsDisplay.InstalledDriverDevices().ToArray();
             if (instances.Length != 1 || !IsBundledVersion(instances[0])) return 1168;
-            var state=WindowsDisplay.DriverStatus(instances[0]);
-            if(state != (enable ? WindowsDisplay.DriverState.Disabled : WindowsDisplay.DriverState.Ready)) return DeviceChanged;
-            string? primary=null;
-            if(enable)
-            {
-                if(!Environment.UserInteractive || Process.GetCurrentProcess().SessionId==0)return 5;
-                primary=WindowsDisplay.FindPhysicalDisplays(false).FirstOrDefault(p=>p.Primary)?.MonitorId;
-                if(primary is null || !WindowsDisplay.ValidateCurrentPaths())return ActivationFailed;
-            }
-            var directory = Path.GetFullPath(ConfigurationDirectory());
-            if (!Path.IsPathFullyQualified(directory) || directory.StartsWith(@"\\", StringComparison.Ordinal)) return 13;
-            for (var folder = new DirectoryInfo(directory); folder != null; folder = folder.Parent)
-            {
-                if (folder.Exists && (folder.Attributes & FileAttributes.ReparsePoint) != 0) return 13;
-            }
-            Directory.CreateDirectory(directory);
-            var settings = Path.Combine(directory, "vdd_settings.xml");
-            for (var folder = new DirectoryInfo(Path.GetDirectoryName(settings)!); folder != null; folder = folder.Parent)
-            {
-                if (!folder.Exists || (folder.Attributes & FileAttributes.ReparsePoint) != 0) return 13;
-            }
-            if (File.Exists(settings) && (File.GetAttributes(settings) & FileAttributes.ReparsePoint) != 0) return 13;
-            return UpdateAndRestart(settings, instances[0], count, modes, primary);
+            if (WindowsDisplay.DriverStatus(instances[0]) != (enable ? WindowsDisplay.DriverState.Disabled : WindowsDisplay.DriverState.Ready)) return DeviceChanged;
+            var primary = WindowsDisplay.FindPhysicalDisplays(false).SingleOrDefault(p => p.Primary && p.Bounds.Location == Point.Empty)?.MonitorId;
+            if (string.IsNullOrWhiteSpace(primary) || !WindowsDisplay.ValidateCurrentPaths()) return gpuOnly ? GpuFailed : ActivationFailed;
+            WindowsDisplay.VerifyPhysicalAnchor(primary).GetAwaiter().GetResult();
+            var settings = CheckedSettingsPath(ConfigurationDirectory(), createDirectory:!gpuOnly);
+            if (settings == null || gpuOnly && !File.Exists(settings)) return 13;
+            return update(settings, instances[0], primary);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Xml.XmlException or InvalidDataException or System.ComponentModel.Win32Exception)
+        catch (InvalidOperationException) { return gpuOnly ? GpuFailed : ActivationFailed; }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or XmlException or InvalidDataException or
+            System.ComponentModel.Win32Exception or ArgumentException or FormatException or OverflowException or NotSupportedException)
         {
             return 13;
         }
         finally { handle.ReleaseMutex(); }
+    }
+
+    static int RestartAndVerify(string instance, string primary, int active, string? expectedGpu)
+    {
+        int result;
+        try { result = ChangeDevice(instance, "/restart-device"); }
+        finally
+        {
+            // Even a timeout or nonzero PnP exit can leave a changed display topology.
+            MultiDisplay.InvalidateTopologyCache();
+            WindowsDisplay.EnsurePhysicalPrimary(primary, afterDriverChange:true).GetAwaiter().GetResult();
+        }
+        if (result != 0) return result;
+        var wait = Stopwatch.StartNew();
+        do
+        {
+            try
+            {
+                WindowsDisplay.VerifyPhysicalAnchor(primary).GetAwaiter().GetResult();
+                var displays = WindowsDisplay.FindVirtualDisplays(false);
+                if (WindowsDisplay.DriverStatus(instance) == WindowsDisplay.DriverState.Ready && displays.Count >= active && WindowsDisplay.ValidateCurrentPaths())
+                {
+                    if (expectedGpu == null || displays.Count == 0) return 0;
+                    var hardware = DxgiInventory.Read();
+                    if (displays.All(d => WindowsDisplay.OutputOwner(hardware, d.Name) == expectedGpu)) return 0;
+                }
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.ExternalException) { }
+            Thread.Sleep(200);
+        } while (wait.Elapsed < TimeSpan.FromSeconds(6));
+        return DeviceChanged;
     }
 
     static bool IsBundledVersion(string instance)
@@ -92,40 +182,53 @@ static class VirtualDisplaySetup
         return Equals(package?.GetValue("DriverVersion"), "11.30.4.434");
     }
 
-    static int UpdateAndRestart(string settings, string instance, int count,IReadOnlyList<Mode>? modes,string? primary)
+    internal static int ReplaceAndApply(string settings, XDocument document, Func<int> apply, Func<bool> restore, bool gpuOnly)
     {
         var existing = File.Exists(settings);
-        var document = existing ? XDocument.Load(settings) : new XDocument(new XElement("vdd_settings",
-            new XElement("monitors", new XElement("count", 1)), new XElement("resolutions",
-            new XElement("resolution", new XElement("width", 1920), new XElement("height", 1080), new XElement("refresh_rate", 60)))));
-        Apply(document, count, modes);
+        if (gpuOnly && !existing) return 13;
         var temporary = settings + "." + Guid.NewGuid().ToString("N") + ".tmp";
-        var backup = settings + "." + DateTime.UtcNow.ToString("yyyyMMddHHmmssfff", System.Globalization.CultureInfo.InvariantCulture) + ".bak";
+        var backup = settings + "." + Guid.NewGuid().ToString("N") + ".bak";
         try
         {
             using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                document.Save(output);
+                document.Save(output, SaveOptions.DisableFormatting);
             if (existing) File.Replace(temporary, settings, backup);
             else File.Move(temporary, settings);
-            var result = primary is null ? ChangeDevice(instance,"/restart-device") : EnableForDesktop(instance,primary,count);
-            if (result is 0 or 3010)
+            int result;
+            try { result = apply(); }
+            catch (Exception) { result = DeviceChanged; }
+            if (result == 0 || !gpuOnly && result == 3010)
             {
-                PruneBackups(settings, keep: 5);
+                PruneBackups(settings, keep: 5, backup);
                 return result;
             }
-            if (existing)
+            try
             {
-                File.Copy(backup, temporary);
-                File.Replace(temporary, settings, null);
+                if (existing)
+                {
+                    File.Copy(backup, temporary);
+                    File.Replace(temporary, settings, null);
+                }
+                else File.Delete(settings);
+                if (restore()) return gpuOnly ? GpuFailed : result;
             }
-            else File.Delete(settings);
-            if(primary is null)ChangeDevice(instance,"/restart-device");
-            return result;
+            catch (Exception) { }
+            return gpuOnly ? GpuRestoreFailed : RestoreFailed;
         }
-        finally { if (File.Exists(temporary)) try { File.Delete(temporary); } catch (IOException) { } }
+        finally { try { File.Delete(temporary); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { } }
     }
 
-    static void PruneBackups(string settings, int keep)
+    internal static void ApplyGpuPreference(XDocument document, string? friendlyName)
+    {
+        if (friendlyName != null && !HostGpuPolicy.ValidName(friendlyName)) throw new ArgumentException("Invalid DXGI adapter name.", nameof(friendlyName));
+        var root = document.Element("vdd_settings");
+        if (root?.Element("monitors")?.Element("count") == null || root.Element("resolutions") == null)
+            throw new InvalidDataException("Unexpected virtual display driver configuration.");
+        root.Elements("gpu").Remove();
+        if (friendlyName != null) root.Element("monitors")!.AddAfterSelf(new XElement("gpu", new XElement("friendlyname", friendlyName)));
+    }
+
+    static void PruneBackups(string settings, int keep, string latest)
     {
         try
         {
@@ -133,11 +236,11 @@ static class VirtualDisplaySetup
             var prefix = Path.GetFileName(settings) + ".";
             if (dir is null || !Directory.Exists(dir)) return;
             var backups = Directory.EnumerateFiles(dir, prefix + "*.bak")
-                .OrderByDescending(File.GetLastWriteTimeUtc)
-                .Skip(keep);
+                .Where(path => path != latest).OrderByDescending(File.GetLastWriteTimeUtc)
+                .Skip(keep - 1);
             foreach (var old in backups) try { File.Delete(old); } catch (IOException) { }
         }
-        catch (IOException) { }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
     internal static void Apply(XDocument document, int count, IReadOnlyList<Mode>? modes=null)
@@ -208,7 +311,7 @@ static class VirtualDisplaySetup
             if(result==3010)return result;
             if(result==0 && verify())return 0;
         }
-        catch(Exception error) when(error is InvalidOperationException or IOException or System.ComponentModel.Win32Exception) { }
+        catch(Exception) { /* Any verification failure requires restoring the disabled state. */ }
         try { if(!restore())return RestoreFailed; }
         catch(Exception error) when(error is InvalidOperationException or IOException or System.ComponentModel.Win32Exception) { return RestoreFailed; }
         return result==0 ? ActivationFailed : result;

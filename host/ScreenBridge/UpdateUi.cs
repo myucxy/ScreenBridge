@@ -451,7 +451,7 @@ sealed partial class MainWindow
             else
             {
                 SelectReceiver(resumeAddr);
-                _ = Act(DashboardConnect, userAction: false);
+                _ = Act(() => ApplyUnifiedPlanAsync(_configurationLifetime.Token, allowElevation:false, useDrafts:false), userAction:false);
             }
         }
         var prefs = _updates.ReadPreferences();
@@ -1276,7 +1276,7 @@ sealed partial class MainWindow
             {
                 await WithReceiverLease(client, info, cancellation, async () =>
                 {
-                    await ConnectOutputs(client, latest, effective, info.ExactOutputModes, allowElevation: true, cancellation);
+                    await ConnectOutputs(client, latest, effective, info.ExactOutputModes, cancellation);
                     await ReadInventory(client, cancellation);
                 }, shared: UseSharedLease(info, latest));
                 UpdateOutputList();
@@ -1308,7 +1308,7 @@ sealed partial class MainWindow
 
     async Task PauseLocalCaptureWithoutClearingSelectionAsync(string address, BoxClient client)
     {
-        if (_client == client) _desiredConnection = false;
+        if (_client == client) ClearLegacyConnection();
         if (_outputControllers.TryGetValue(address, out var controller) && controller.Requested)
         {
             await controller.StopAsync();

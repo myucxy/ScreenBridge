@@ -251,7 +251,7 @@ sealed partial class MainWindow
         if (_deferredUpdateResumeAddress is not { } address || !_pairedReceivers.ContainsKey(address)) return;
         _deferredUpdateResumeAddress = null;
         SelectReceiver(address);
-        try { await DashboardConnect(); }
+        try { await ApplyUnifiedPlanAsync(cancellation, allowElevation:false, useDrafts:false); }
         catch (Exception error) when (error is InvalidOperationException or HttpRequestException or BoxRequestException) { }
     }
 
@@ -309,6 +309,7 @@ sealed partial class MainWindow
     internal async Task FinishDesktopSessionAsync()
     {
         _timer.Stop();
+        _privacyTimer.Stop();
         try { _configurationLifetime.Cancel(); } catch (ObjectDisposedException) { }
         try { _connectCancellation?.Cancel(); } catch (ObjectDisposedException) { }
         try { _idleReceiverPoll?.Cancel(); } catch (ObjectDisposedException) { }
@@ -351,6 +352,9 @@ sealed partial class MainWindow
         var selection = preferences.Selected?.FirstOrDefault();
         var online=inventory is not null && ReceiverOnline(address);
         var reported=(inventory?.Outputs??[]).GroupBy(output=>output.Connector).ToDictionary(group=>group.Key,group=>group.First());
+        var captureAllowed = online && !ReceiverLeaseLost(client, inventory!);
+        var legacy = captureAllowed && _desiredConnection && _desiredVideoPort != 0 && _legacyCaptureOwner == client && client == _client &&
+            inventory?.Layout != "outputs" ? _capture.Diagnostics : null;
         var connectors=reported.Keys.Concat(controller?.Errors.Keys??[]).Distinct(StringComparer.Ordinal);
         var outputs=connectors.Select(connector=>{
             var output=reported.GetValueOrDefault(connector);
@@ -363,8 +367,18 @@ sealed partial class MainWindow
                 online && controller?.CanRetry(inventory!,connector)==true,controller?.ReadWindowsMode(connector,useCache:true),
                 metrics?.StreamProfile is {} stream?new Mode(stream.Width,stream.Height,stream.Fps):null,
                 metrics?.Decoder, owned, metrics?.Codec, metrics?.ConnectMs ?? 0, metrics?.StreamProfile?.BitrateKbps ?? 0,
-                metrics?.Stats);
+                metrics?.Stats).WithCapture(captureAllowed, controller?.HasRoute(connector) == true
+                    ? controller.CaptureFor(connector) : connector == inventory?.Display?.Connector ? legacy : null);
         }).ToArray();
+        DesktopOutput? legacyOutput = null;
+        if (legacy != null && inventory?.Display?.Connector is { Length: > 0 } connector && OwnsOutput(address, connector))
+        {
+            // A reported route's state takes precedence over the receiver-wide state.
+            var primary = outputs.Length == 0
+                ? new DesktopOutput(connector, inventory.State, null, false).WithCapture(captureAllowed, legacy)
+                : outputs.FirstOrDefault(item => item.Connector == connector);
+            if (primary?.HostCapture != null) legacyOutput = primary;
+        }
         var split=inventory?.SplitDisplays;
         var savedCount=preferences.Selected?.Length??0;
         if(inventory is not null && preferences.RequestedSplit(inventory) is not null)
@@ -395,7 +409,8 @@ sealed partial class MainWindow
             preferences.UseSplit ? preferences.ActiveSplitPlan : null, selection?.Connector, selection?.Edid, preferences.SplitPlans,
             inventory?.SplitWidthLimit ?? 3840, inventory?.SplitHeightLimit ?? 2160, inventory?.SplitBudgetKbps ?? 0,
             online,inventory?.Config,inventory?.DisplayGeneration??0,inventory?.IdleSeconds,inventory?.Published,
-            split,savedCount,info?.Hardware?.Model,inventory?.HostDisplay is "off" or "suspended",tools);
+            split,savedCount,info?.Hardware?.Model,inventory?.HostDisplay is "off" or "suspended",tools,legacyOutput,
+            CaptureMirror: string.IsNullOrEmpty(inventory?.Layout) ? null : inventory.Layout == "mirror");
     }
 
     internal async Task<DesktopReply> ExecuteDesktopCommand(DesktopCommand command, CancellationToken cancellation)
@@ -418,9 +433,24 @@ sealed partial class MainWindow
         finally { _desktopActionWaiting = false; }
         cancellation.ThrowIfCancellationRequested();
         _busy = true;
+        var previousStatus = (_statusMessage, _status.Text);
         try
         {
             ApplyPendingDesktopFocus();
+            var reply = await DispatchDesktopAction(command, Execute);
+            if (reply.ElevationPrompt != null) (_statusMessage, _status.Text) = previousStatus;
+            return reply;
+        }
+        finally
+        {
+            ReleaseIdleDisplaySession();
+            _busy = false;
+            SyncPrivacyMonitorTimer();
+            ScheduleWakePoll();
+        }
+
+        async Task<DesktopReply> Execute(DesktopCommand command)
+        {
             switch (command.Action)
             {
                 case "pair":
@@ -458,9 +488,17 @@ sealed partial class MainWindow
                     return await ExecuteDesktopDashboardCommand(command, cancellation);
             }
         }
-        finally { _busy = false; ScheduleWakePoll(); }
-
         static bool Hex(string? value, int length) => value?.Length == length && value.All(Uri.IsHexDigit);
+    }
+
+    internal static async Task<DesktopReply> DispatchDesktopAction(DesktopCommand command, Func<DesktopCommand,Task<DesktopReply>> execute)
+    {
+        if (!command.IsInteractiveConnect && command.ConfirmElevation) command = command with { ConfirmElevation = false };
+        try { return await execute(command); }
+        catch (ElevationConfirmationRequiredException ex) when (command.IsInteractiveConnect)
+        {
+            return new DesktopReply(ElevationPrompt: ex.Prompt);
+        }
     }
 
     bool ApplyPendingDesktopFocus()
@@ -485,28 +523,31 @@ sealed partial class MainWindow
         if (inventory.Usage == "busy") throw new BoxRequestException("RECEIVER_IN_USE");
         var info = _receiverInfo[client.Address.ToString()];
         if (!info.OutputStreaming || inventory.PlaybackSupported == false) throw new InvalidOperationException(PlaybackExplanation(inventory));
-        await WithReceiverLease(client, info, cancellation, async () =>
+        var display = SplitParents(inventory).SingleOrDefault(item => item.Connector == command.Connector &&
+            StringComparer.OrdinalIgnoreCase.Equals(item.EdidSha256, command.Edid)) ?? throw new BoxRequestException("DISPLAY_CHANGED");
+        var split = command.Plan;
+        if (split is not null)
+        {
+            if (!inventory.SplitPlayback || !split.Matches(display)) throw new BoxRequestException("DISPLAY_CHANGED");
+            var preview = await client.PreviewSplit(inventory.DisplayGeneration, split, cancellation);
+            var selected = preview.Regions.Where(region => region.Selected).ToArray();
+            if (!preview.BudgetFits || selected.Length is < 1 or > 2) throw new BoxRequestException("OUTPUT_BUDGET_EXCEEDED");
+            if (selected.Any(region => !region.ModeSupported)) throw new BoxRequestException("MODE_UNSUPPORTED");
+        }
+        var preferences = _preferences.ReadForExplicitConnection(client) with
+        {
+            Selected = [OutputSelection.From(display)], UseSplit = split is not null, ActiveSplitPlan = split, ResumeRequested = true
+        };
+        await ConnectWithPreparation(client, inventory, info, preferences, command.ConfirmElevation, cancellation, async () =>
         {
             var current = await ReadInventory(client, cancellation);
-            var display = SplitParents(current).SingleOrDefault(item => item.Connector == command.Connector &&
-                StringComparer.OrdinalIgnoreCase.Equals(item.EdidSha256, command.Edid)) ?? throw new BoxRequestException("DISPLAY_CHANGED");
-            var split = command.Plan;
-            if (split is not null)
-            {
-                if (!current.SplitPlayback || !split.Matches(display)) throw new BoxRequestException("DISPLAY_CHANGED");
-                var preview = await client.PreviewSplit(current.DisplayGeneration, split, cancellation);
-                var selected = preview.Regions.Where(region => region.Selected).ToArray();
-                if (!preview.BudgetFits || selected.Length is < 1 or > 2) throw new BoxRequestException("OUTPUT_BUDGET_EXCEEDED");
-                if (selected.Any(region => !region.ModeSupported)) throw new BoxRequestException("MODE_UNSUPPORTED");
-            }
-            var preferences = _preferences.ReadForExplicitConnection(client) with
-            {
-                Selected = [OutputSelection.From(display)], UseSplit = split is not null, ActiveSplitPlan = split, ResumeRequested = true
-            };
+            if (current.DisplayGeneration != inventory.DisplayGeneration || !SplitParents(current).Any(item =>
+                item.Connector == command.Connector && StringComparer.OrdinalIgnoreCase.Equals(item.EdidSha256, command.Edid)) ||
+                split != null && preferences.RequestedSplit(current) == null) throw new BoxRequestException("DISPLAY_CHANGED");
             SelectReceiver(client.Address.ToString());
-            await ConnectOutputs(client, current, preferences, info.ExactOutputModes, allowElevation: true, cancellation);
+            await ConnectOutputs(client, current, preferences, info.ExactOutputModes, cancellation);
             _preferences.Save(client, preferences);
             await ReadInventory(client, cancellation);
-        }, shared: UseSharedLease(info, inventory));
+        });
     }
 }

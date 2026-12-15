@@ -20,8 +20,8 @@ sealed partial class ControllerWindow
         var targetName=entry is not null?DisplayName(entry):row.Address;
         if(row.Action=="region-release"&&!await ConfirmAsync(T("释放此分区","Release region"),
             T($"释放 {targetName} · {row.DisplayLabel} 供其他电脑连接？本机默认方案和其他画面不变。",$"Release {targetName} · {row.DisplayLabel} for another PC? Other streams and the default plan are unchanged.")))return;
-        async Task Change()=>ApplyDashboardReply(await session.SendAsync(new DesktopCommand(row.Action,row.Address,row.Fingerprint,
-            Connector:row.Display.Connector,RowKey:regionId,Generation:receiver.Generation)));
+        Task Change()=>SendDashboardCommandAsync(session,new DesktopCommand(row.Action,row.Address,row.Fingerprint,
+            Connector:row.Display.Connector,RowKey:regionId,Generation:receiver.Generation));
         if(row.Action=="region-connect")await RunConnectionAsync(Change);else await RunOperation(Change);
     }
 

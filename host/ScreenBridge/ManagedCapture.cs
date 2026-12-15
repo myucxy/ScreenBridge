@@ -4,6 +4,7 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using static ScreenBridge.UiLanguage;
 
 namespace ScreenBridge;
@@ -21,6 +22,9 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
     Process? _process;
     int _servicePort;
     long _captureGeneration;
+    readonly object _startupGate = new();
+    HostCaptureDiagnostics? _diagnostics;
+    internal HostCaptureDiagnostics? Diagnostics => Volatile.Read(ref _diagnostics);
     volatile bool _serviceRunning;
     long _serviceRunningCheckedTick;
     int _serviceProbeInFlight;
@@ -152,6 +156,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             throw new InvalidOperationException(Text("Sunshine 已变化，请重新验收采集。", "The Sunshine executable changed. Verify capture again."));
 
         await StopAsync(throwOnTimeout: true, cancellation).ConfigureAwait(false);
+        var generation = Volatile.Read(ref _captureGeneration);
         var config = Path.Combine(root, "config");
         Directory.CreateDirectory(config);
         var apps = Path.Combine(config, "wyse-apps.json");
@@ -177,7 +182,9 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
             Process? process = null;
             if (startedByService)
             {
+                // Invalidate service status probes started while the previous slot was stopping.
                 Interlocked.Increment(ref _captureGeneration);
+                generation++;
                 Volatile.Write(ref _servicePort, videoPort);
                 _serviceRunning = true;
                 Volatile.Write(ref _serviceRunningCheckedTick, Environment.TickCount64);
@@ -198,7 +205,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
                 if(verifySecondary is not null && WindowsDisplay.VirtualPrimary())await verifySecondary();
                 if (await HostComponents.SunshineResponds(address, videoPort, name, cancellation) && (startedByService || !process!.HasExited))
                 {
-                    if (CheckVideoStartup(log, name) == VideoStartup.Ready)
+                    if (CheckVideoStartup(log, name, generation) == VideoStartup.Ready)
                     {
                         if(verifySecondary is not null)await verifySecondary();
                         return;
@@ -207,7 +214,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
                 await Task.Delay(delayMs, cancellation);
                 delayMs = Math.Min(200, delayMs * 2);
             } while ((startedByService || !process!.HasExited) && timer.Elapsed < TimeSpan.FromSeconds(18));
-            CheckVideoStartup(log, name, timedOut:true);
+            CheckVideoStartup(log, name, generation, timedOut:true);
             throw new InvalidOperationException(Text("串流组件未就绪，请查看 Sunshine 日志。", "The streaming component did not become ready. Check the Sunshine log."));
         }
         catch
@@ -223,32 +230,111 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
         "Sunshine 启动时找不到指定的 Windows 采集屏，请重新连接该输出。",
         "Sunshine lost the selected Windows capture display during startup. Reconnect this output."));
 
-    internal static VideoStartup ReadVideoStartup(TextReader reader, string name, bool timedOut = false)
+    internal static VideoStartup ReadVideoStartup(TextReader reader, string name, bool timedOut = false) =>
+        ReadVideoStartup(reader, name, out _, timedOut);
+
+    internal static VideoStartup ReadVideoStartup(TextReader reader, string name, out HostCaptureDiagnostics? diagnostics, bool timedOut = false)
     {
         var ours = false;
         var targetMissing = false;
         var dxgiUnavailable = false;
         var identity = $"config: 'sunshine_name' = {name}";
+        var state = VideoStartup.Pending;
+        string? adapter = null, vendor = null, backend = null;
+        diagnostics = null;
         while (reader.ReadLine() is { } line)
         {
-            if (!ours) { ours = line.EndsWith(identity, StringComparison.Ordinal); continue; }
+            // The timestamp and severity prefix are absent on continuation lines of the DXGI dump.
+            var message = line.Trim();
+            var end = message.StartsWith('[') ? message.IndexOf("]: ", StringComparison.Ordinal) : -1;
+            if (end >= 0) message = message[(end+3)..];
+            if (message.StartsWith("Info: ", StringComparison.Ordinal)) message = message[6..];
+            if (message.StartsWith("config: 'sunshine_name'", StringComparison.Ordinal) || message.StartsWith("Sunshine version:", StringComparison.Ordinal))
+            {
+                // Only the last section is current, including when a log has been appended or reused.
+                ours = name.Length > 0 && message == identity;
+                targetMissing = dxgiUnavailable = false;
+                adapter = vendor = backend = null;
+                diagnostics = null;
+                state = VideoStartup.Pending;
+                continue;
+            }
+            if (!ours) continue;
+            if (message.StartsWith("Trying encoder [", StringComparison.Ordinal))
+            {
+                adapter = vendor = backend = null;
+                continue;
+            }
+            const string deviceLabel = "Device Description";
+            if (message.StartsWith(deviceLabel, StringComparison.Ordinal))
+            {
+                var description = message[deviceLabel.Length..].TrimStart();
+                var value = description.StartsWith(':') ? description[1..].Trim() : "";
+                adapter = value.Length is > 0 and <= 128 && !value.Any(char.IsControl) ? value : null;
+                vendor = null;
+                continue;
+            }
+            if (adapter != null && message.StartsWith("Device Vendor ID", StringComparison.Ordinal) &&
+                Regex.Match(message, @"^Device Vendor ID\s*:\s*(0x[0-9A-Fa-f]{4,8})$") is { Success:true } id)
+                vendor = id.Groups[1].Value;
+
+            // video.cpp reports the selected backend after all candidates have been tried. The
+            // Windows display factory maps its base device to VRAM/RAM; neither word is logged.
+            if (message.StartsWith("Found ", StringComparison.Ordinal) &&
+                Regex.Match(message, @"^Found (H\.264|HEVC|AV1) encoder: ([A-Za-z0-9_][A-Za-z0-9_.+-]*) \[([A-Za-z0-9_][A-Za-z0-9_.+-]*)\]$") is { Success:true } found)
+            {
+                var (codec, encoder, driver) = (found.Groups[1].Value, found.Groups[2].Value, found.Groups[3].Value);
+                var suffix = driver switch
+                {
+                    "quicksync" => "qsv", "nvenc" => "nvenc", "amdvce" or "amf" => "amf", "mediafoundation" => "mf",
+                    _ => null
+                };
+                var software = driver == "software";
+                var expected = codec switch
+                {
+                    "H.264" => software ? "libx264" : $"h264_{suffix}",
+                    "HEVC" => software ? "libx265" : $"hevc_{suffix}",
+                    _ => software ? "libsvtav1" : $"av1_{suffix}"
+                };
+                var recognized = (software || suffix != null) && encoder == expected;
+                if (codec == "H.264")
+                {
+                    // A complete selection confirms startup even for a backend we cannot describe.
+                    state = VideoStartup.Ready;
+                    backend = recognized ? driver : null;
+                    diagnostics = recognized ? new(encoder, adapter, software, software ? "RAM" : "VRAM", vendor) : null;
+                }
+                else if (recognized && diagnostics != null && driver == backend)
+                    diagnostics = codec == "HEVC" ? diagnostics with { HevcEncoder = encoder } : diagnostics with { Av1Encoder = encoder };
+                continue;
+            }
             if (line.Contains("Configured capture target unavailable; skipping encoder probe", StringComparison.Ordinal)) targetMissing = true;
             if (line.Contains("DuplicateOutput", StringComparison.OrdinalIgnoreCase) && line.Contains("0x887A0022", StringComparison.OrdinalIgnoreCase)) dxgiUnavailable = true;
-            if (line.Contains("Found H.264 encoder:", StringComparison.Ordinal)) return VideoStartup.Ready;
             if (line.Contains("Unable to find display or encoder during startup", StringComparison.Ordinal) || line.Contains("Video failed to find working encoder", StringComparison.Ordinal))
-                return targetMissing ? VideoStartup.TargetUnavailable : dxgiUnavailable ? VideoStartup.DxgiUnavailable : VideoStartup.EncoderUnavailable;
+            {
+                state = targetMissing ? VideoStartup.TargetUnavailable : dxgiUnavailable ? VideoStartup.DxgiUnavailable : VideoStartup.EncoderUnavailable;
+                diagnostics = null;
+            }
         }
-        return timedOut && dxgiUnavailable ? VideoStartup.DxgiUnavailable : VideoStartup.Pending;
+        return state == VideoStartup.Pending && timedOut && dxgiUnavailable ? VideoStartup.DxgiUnavailable : state;
     }
 
-    static VideoStartup CheckVideoStartup(string path, string name, bool timedOut = false)
+    internal VideoStartup CheckVideoStartup(string path, string name, long generation, bool timedOut = false)
     {
         VideoStartup state;
         try
         {
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var reader = new StreamReader(file);
-            state = ReadVideoStartup(reader,name,timedOut);
+            state = ReadVideoStartup(reader,name,out var diagnostics,timedOut);
+            if (state == VideoStartup.Ready && !timedOut)
+            {
+                lock (_startupGate)
+                {
+                    if (generation != Volatile.Read(ref _captureGeneration)) return VideoStartup.Pending;
+                    Volatile.Write(ref _diagnostics, diagnostics);
+                }
+            }
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return VideoStartup.Pending; }
         return state switch
@@ -273,9 +359,18 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
     internal Task StopAsync(CancellationToken cancellation = default) =>
         StopAsync(throwOnTimeout: false, cancellation);
 
+    void ClearStartup()
+    {
+        lock (_startupGate)
+        {
+            Interlocked.Increment(ref _captureGeneration);
+            Volatile.Write(ref _diagnostics, null);
+        }
+    }
+
     async Task StopAsync(bool throwOnTimeout, CancellationToken cancellation)
     {
-        Interlocked.Increment(ref _captureGeneration);
+        ClearStartup();
         var port = Interlocked.Exchange(ref _servicePort, 0);
         _serviceRunning = false;
         Volatile.Write(ref _serviceRunningCheckedTick, 0);
@@ -289,7 +384,7 @@ sealed class ManagedCapture(string settingsFolder) : IDisposable
 
     void Stop(bool throwOnTimeout)
     {
-        Interlocked.Increment(ref _captureGeneration);
+        ClearStartup();
         var port = Interlocked.Exchange(ref _servicePort, 0);
         _serviceRunning = false;
         Volatile.Write(ref _serviceRunningCheckedTick, 0);

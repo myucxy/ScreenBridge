@@ -138,15 +138,21 @@ sealed partial class ControllerWindow
             new StackPanel { Spacing = 4, Children = {
                 Preference(T("在接收端画面显示性能叠加信息", "Show performance overlay on receiver"), settings.PerformanceOverlay, "settings-performance-overlay"),
                 Hint(T("支持此功能的接收端将在下次连接或重连时应用设置。", "Applies on the next connection or reconnect to a supported receiver."))
+            }},
+            new StackPanel { Spacing = 4, Children = {
+                Preference(T("检测到其他远控隐私屏时自动遮蔽扩展屏", "Auto-hide extended displays on remote privacy screen"), settings.PrivacyScreenCover, "settings-privacy-screen-cover"),
+                Hint(T("检测到 UU 远程等全屏防截屏隐私遮罩时，自动隐藏接收端画面并在关闭后恢复，不断开连接。", "Automatically hides receiver video when another remote tool enables a fullscreen anti-capture privacy screen, and resumes when it closes."))
             }}));
     }
 
     void BuildDiagnostics(StackPanel panel,DesktopSettings settings)
     {
+        var prepare = SettingButton(T("一键准备 Windows", "Prepare Windows"), "settings-prepare");
+        prepare.IsEnabled = settings.CanChangeGpu;
         panel.Children.Add(SettingsCard(T("Windows 环境", "Windows environment"),
             Hint(string.IsNullOrWhiteSpace(settings.Readiness) ? T("检查虚拟显示驱动和采集服务。", "Check the virtual display driver and capture service.") : settings.Readiness),
-            Buttons(SettingButton(T("一键准备 Windows", "Prepare Windows"), "settings-prepare"),
-                SettingButton(T("允许专用网络连接", "Allow private LAN"), "settings-network"))));
+            Buttons(prepare, SettingButton(T("允许专用网络连接", "Allow private LAN"), "settings-network"))));
+        panel.Children.Add(RenderGpuCard(settings));
         panel.Children.Add(SettingsCard(T("显示与窗口", "Displays and windows"),
             Hint(T("召回会将本机所有虚拟屏上的窗口移回实体屏。", "Recall moves windows from all virtual displays back to a physical display.")),
             Buttons(SettingButton(T("Windows 显示设置", "Windows display settings"), "settings-display"),
@@ -154,6 +160,53 @@ sealed partial class ControllerWindow
         panel.Children.Add(SettingsCard(T("本机串流日志", "PC streaming log"),
             Hint(T("打开这台电脑最近一次串流的日志，可能来自其他接收端。", "Opens the most recent stream log across all receivers on this PC.")),
             SettingButton(T("打开日志", "Open log"), "settings-log")));
+    }
+
+    Border RenderGpuCard(DesktopSettings settings)
+    {
+        var controls = new StackPanel { Spacing = 6 };
+        var options = settings.GpuOptions ?? [];
+        foreach (var gpu in options)
+        {
+            var kind = gpu.Discrete ? T("独显", "Discrete") : T("核显", "Integrated");
+            var capability = gpu.HasHardwareEncoder ? T("硬编可用", "HW encode") : T("无硬编", "No HW encode");
+            var line = Hint($"{gpu.Name} · {kind} · {capability}" + (gpu.Selectable ? "" : T(" · 名称无法唯一指定", " · Cannot select by name")));
+            if (gpu.Name == settings.CurrentGpuPreference) line.Foreground = AccentBrush;
+            controls.Children.Add(line);
+        }
+        var driverDefault = T("恢复驱动默认", "Driver default");
+        var resolved = settings.RecommendedGpu ?? T("驱动默认", "Driver default");
+        if (!settings.CanChangeGpu)
+            controls.Children.Add(new TextBlock { Text = T("请先断开全部串流后再切换虚拟屏渲染显卡。",
+                "Disconnect all streams before changing the virtual display render GPU."), Foreground = WarningBrush, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        AddAction("auto", T($"自动（优先有硬编的独显） → {resolved}", $"Auto (prefer discrete HW encoder) → {resolved}"), settings.RecommendedGpu);
+        foreach (var gpu in options.Where(g => g.Selectable && g.ManualMode != null).OrderBy(g => g.Discrete))
+            AddAction(gpu.ManualMode!, gpu.Discrete ? T($"切换独显 ({gpu.Name})", $"Use discrete ({gpu.Name})") :
+                T($"切换核显 ({gpu.Name})", $"Use integrated ({gpu.Name})"), gpu.Name);
+        AddAction("default", driverDefault, null);
+        controls.Children.Add(Hint(T("按厂商检测 H.264 硬编。实际编码器请在连接后查看。",
+            "H.264 support is detected by vendor. Check the active encoder after connecting.")));
+        return SettingsCard(T("虚拟屏渲染显卡", "Virtual display render GPU"),
+            Hint(T("主机显卡与虚拟屏归属 · ", "Host GPU & virtual display adapter · ") +
+                (string.IsNullOrWhiteSpace(settings.GpuSummary) ? T("未读取", "Unavailable") : settings.GpuSummary)), controls);
+
+        void AddAction(string mode, string label, string? target)
+        {
+            var button = Action(label, async () =>
+            {
+                if (operation != null || desktopSettings?.CanChangeGpu != true) return;
+                if (!await ConfirmSettingsAsync(T("应用渲染显卡", "Apply render GPU"), label + "\n\n" +
+                    T("虚拟屏会短暂断开并重新连接。需要通过 Windows 管理员授权（UAC）。确定继续？",
+                      "Virtual displays will briefly disconnect and reconnect. Windows administrator approval (UAC) is required. Continue?"))) return;
+                await RunOperation(() => SettingsAsync("settings-apply-gpu", name:mode, value:true, expectedGpu:target));
+            });
+            button.Tag = "gpu-" + mode;
+            button.IsEnabled = settings.CanChangeGpu;
+            button.HorizontalAlignment = HorizontalAlignment.Stretch;
+            button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            button.Content = new TextBlock { Text = label, TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+            controls.Children.Add(button);
+        }
     }
 
     WrapPanel UpdateButtons(IEnumerable<Button> buttons)
@@ -324,12 +377,13 @@ sealed partial class ControllerWindow
         "settings-update-download" => T("正在下载并校验更新…", "Downloading and verifying update…"),
         "settings-receiver-stage" or "settings-receiver-install" or "settings-receiver-apply" or "settings-receiver-upload" => T("正在处理接收端更新，请稍候…", "Processing receiver update…"),
         "settings-prepare" => T("正在准备 Windows 串流环境…", "Preparing Windows environment…"),
+        "settings-apply-gpu" => T("正在切换渲染显卡并验证实体主屏…", "Applying render GPU and checking the physical primary…"),
         "settings-pair-video" => T("正在执行视频配对…", "Pairing video stream…"),
         "settings-network" => T("正在配置防火墙规则…", "Configuring firewall rules…"),
         _ => T("正在应用设置…", "Applying settings…")
     };
 
-    async Task SettingsAsync(string action, string? address = null, string? fingerprint = null, string? name = null, bool? value = null, int? number = null)
+    async Task SettingsAsync(string action, string? address = null, string? fingerprint = null, string? name = null, bool? value = null, int? number = null, string? expectedGpu = null)
     {
         if (windowsSession is not { } session) return;
         if (settingsPage is not null) settingsPage.IsEnabled = false;
@@ -337,7 +391,7 @@ sealed partial class ControllerWindow
         if (action != "settings-read") settingsStatus.Text = SettingsProgressText(action);
         try
         {
-            var reply = await session.SendAsync(new DesktopCommand(action, address, fingerprint, Value: value, Name: name, Number: number));
+            var reply = await session.SendAsync(new DesktopCommand(action, address, fingerprint, Value: value, Name: name, Number: number, ExpectedGpu: expectedGpu));
             if (reply.Settings is { } updated) desktopSettings = updated;
             ApplyDashboardReply(reply);
             RenderSettings();
@@ -348,6 +402,16 @@ sealed partial class ControllerWindow
         }
         catch (Exception error)
         {
+            if (action == "settings-apply-gpu" && error is DesktopCommandException)
+            {
+                try
+                {
+                    var refreshed = await session.SendAsync(new DesktopCommand("settings-read"));
+                    if (refreshed.Settings != null) desktopSettings = refreshed.Settings;
+                    ApplyDashboardReply(refreshed);
+                }
+                catch (Exception) { /* Keep the original maintenance error visible. */ }
+            }
             RenderSettings();
             settingsStatus.Text = error.Message;
             if (error is not InvalidOperationException) throw;

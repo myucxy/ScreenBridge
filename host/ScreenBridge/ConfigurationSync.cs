@@ -394,13 +394,19 @@ sealed partial class MainWindow
         return ReadDesktopDashboard();
     }
 
-    async Task ResumeReceiverStreams(BoxClient client,ReceiverPreferences preferences,CancellationToken cancellation)
+    async Task ResumeReceiverStreams(BoxClient client,ReceiverPreferences preferences,CancellationToken cancellation,DesktopCommand? interactive=null)
     {
         var address=client.Address.ToString();
         var latest=await ReadInventory(client,cancellation);
         var info=_receiverInfo[address];
         if(preferences.Eligible(latest).Length==0)throw new BoxRequestException("DISPLAY_CHANGED");
-        await WithReceiverLease(client,info,cancellation,()=>ConnectOutputs(client,latest,preferences,info.ExactOutputModes,true,cancellation),shared:UseSharedLease(info,latest));
+        Task Start() => ConnectOutputs(client,latest,preferences,info.ExactOutputModes,cancellation);
+        if(interactive is { Action: "region-connect" })
+        {
+            if(latest.DisplayGeneration!=interactive.Generation)throw new BoxRequestException("DISPLAY_CHANGED");
+            await ConnectWithPreparation(client,latest,info,preferences,interactive.ConfirmElevation,cancellation,Start);
+        }
+        else await WithReceiverLease(client,info,cancellation,Start,shared:UseSharedLease(info,latest));
         await ReadInventory(client,cancellation);
     }
 
@@ -426,7 +432,7 @@ sealed partial class MainWindow
             if(status.Outputs?.Any(item=>item.Connector==region.Connector && item.Occupied)==true)throw new BoxRequestException("OUTPUT_IN_USE");
             var preferences=controller.LivePreferences??SafeReadPreferences(client) with {Selected=[]};
             var active=preferences.Eligible(status).Select(OutputSelection.From).Append(OutputSelection.From(region)).Distinct().ToArray();
-            await ResumeReceiverStreams(client,preferences with {Selected=active,UseSplit=false,ActiveSplitPlan=null},cancellation);
+            await ResumeReceiverStreams(client,preferences with {Selected=active,UseSplit=false,ActiveSplitPlan=null},cancellation,command);
             _releasedRegions.GetValueOrDefault(address)?.Remove(region.RegionId!);
             if(SafeReadPreferences(client).Selected?.Contains(OutputSelection.From(region))!=true)
             {

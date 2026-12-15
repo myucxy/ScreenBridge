@@ -1327,11 +1327,21 @@ sealed partial class MainWindow
         if(_connectCancellation is not null)return;
         using var run=new CancellationTokenSource();
         _connectCancellation=run;
+        var previousStatus=(_statusMessage,_status.Text);
         try
         {
             UpdateDashboard();
-            if(useDraft) await ApplyUnifiedPlanAsync(run.Token);
-            else await ApplyUnifiedPlanAsync(run.Token);
+            try { await ApplyUnifiedPlanAsync(run.Token,allowElevation:true,useDrafts:useDraft); }
+            catch(ElevationConfirmationRequiredException ex)
+            {
+                if(MessageBox.Show(this,ex.Prompt.Message,ex.Prompt.Title,MessageBoxButtons.OKCancel,
+                    MessageBoxIcon.Information,MessageBoxDefaultButton.Button2)!=DialogResult.OK)
+                {
+                    (_statusMessage,_status.Text)=previousStatus;
+                    return;
+                }
+                await ApplyUnifiedPlanAsync(run.Token,allowElevation:true,useDrafts:useDraft,confirmElevation:true);
+            }
         }
         catch(OperationCanceledException) when(run.IsCancellationRequested)
         {
@@ -1565,7 +1575,7 @@ sealed partial class MainWindow
             {
                 if(existing==_client&&_desiredConnection)
                 {
-                    _desiredConnection=false;
+                    ClearLegacyConnection();
                     if(_desiredVideoPort!=0)_capture.Stop();
                     ReleaseLegacyDisplay();
                 }

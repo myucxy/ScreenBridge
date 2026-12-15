@@ -38,19 +38,26 @@ sealed partial class MainWindow
         var updates=_receiverInfo.Values.Count(info=>info.StagedUpdate is not null||HasNewerReceiverRelease(info));
         var clientUpdate=_pendingClientUpdate is not null||HasNewerClientRelease();
         var hint=unavailable.Count==0?_planHint.Text:string.Join("\n",unavailable);
-        return new(Receivers: ReadDesktopReceivers(preferences), Dashboard: new DesktopDashboard(
+        var receivers = ReadDesktopReceivers(preferences);
+        var byAddress = receivers.ToDictionary(item => item.Address, StringComparer.Ordinal);
+        // Project the cover into each snapshot so it clears without replacing an action or error message.
+        var message = _status.Text;
+        if (_windowsPower.PrivacyCovered && !_windowsPower.Locked && receivers.Any(receiver => receiver.Requested) &&
+            !message.Contains(PrivacyCoverMessage, StringComparison.Ordinal))
+            message = string.IsNullOrWhiteSpace(message) ? PrivacyCoverMessage : $"{PrivacyCoverMessage}\n{message}";
+        return new(Receivers: receivers, Dashboard: new DesktopDashboard(
             CollectUnifiedRows(prefCache: preferences).Select(row => new DesktopDisplayRow(row.RowKey, row.Address, row.Fingerprint, row.PlatformTag,
-                row.Display, row.DisplayLabel, row.OutputText, DesktopDisplayDetails(row), row.StatusText,
+                row.Display, row.DisplayLabel, row.OutputText, DesktopDisplayDetails(row, byAddress.GetValueOrDefault(row.Address)), row.StatusText,
                 $"#{row.StatusColor.R:X2}{row.StatusColor.G:X2}{row.StatusColor.B:X2}", row.ActionText, row.ActionKind,
                 row.Checked, row.Checkable, CanSelectDesktopRow(row),
                 row.Running, !row.Online || row.NeedsRepair || row.Busy || row.PlaybackBlocked || row.Display?.LinkBad==true || row.ErrorText is not null,RegionOverride(row),row.ScalingHint)).ToArray(),
-            _drafts.Count > 0, AnyReceiverActive(), _signIn.Checked, _followPower.Checked, _status.Text, SelectedLayout == "mirror",
+            _drafts.Count > 0, AnyReceiverActive(), _signIn.Checked, _followPower.Checked, message, SelectedLayout == "mirror",
             _primaryAction.Text, _primaryAction.Enabled, _primaryDisconnect, IsSingleLegacyOrMirrorMode(),
             _profiles.Items.Cast<string>().ToArray(), _profiles.SelectedIndex, _planScreens.Text, hint,
             clientUpdate||updates>0,_planSummary.Text,added,retained,removed.ToArray(),
             selectedPreferences.Select(item=>item.ResumeAtSignIn).Distinct().Count()>1,
             selectedPreferences.Select(item=>item.FollowWindows).Distinct().Count()>1,updates,clientUpdate,
-            IsSingleLegacyOrMirrorMode()?_client?.Address.ToString():null));
+            IsSingleLegacyOrMirrorMode()?_client?.Address.ToString():null, CanMaintainDisplays));
     }
 
     static string RegionLabel(DisplayInfo display,BoxStatus status)
@@ -63,6 +70,14 @@ sealed partial class MainWindow
             siblings.Length==2 && siblings[0].Y==siblings[1].Y ? (display.X==siblings.Min(item=>item.X)?Text("左区","Left"):Text("右区","Right")):
             Text($"分区 {number}",$"Region {number}");
         return $"{display.Parent} · {region}";
+    }
+
+    string DesktopDisplayDetails(UnifiedDisplayRow row, DesktopReceiver? receiver)
+    {
+        var details = DesktopDisplayDetails(row);
+        if (receiver?.CaptureFor(row.Display?.Connector) is not { } capture) return details;
+        var mirror = receiver.CaptureMirror ?? SelectedLayout == "mirror";
+        return details + "\n" + capture.Summary(Current == "zh-CN", mirror);
     }
 
     string DesktopDisplayDetails(UnifiedDisplayRow row)
@@ -140,7 +155,7 @@ sealed partial class MainWindow
                 ApplyUnifiedPreferenceToggle(prefs => prefs with { ResumeAtSignIn = command.Value == true }, updateStartup: true);
                 break;
             case "connect-plan":
-                await ApplyUnifiedPlanAsync(cancellation);
+                await ApplyUnifiedPlanAsync(cancellation, allowElevation: true, confirmElevation: command.ConfirmElevation);
                 break;
             case "connect-device":
             case "retry-output":
@@ -156,7 +171,8 @@ sealed partial class MainWindow
                 {
                     if(!controller.Requested || info.ExclusiveSession && !client.HasLease)throw new BoxRequestException("SESSION_EXPIRED");
                     var status=await ReadInventory(client,cancellation);
-                    await controller.RetryOutput(client,status,command,cancellation);
+                    await controller.RetryOutput(client,status,command,cancellation,(needed,modes,paths) =>
+                        PrepareConnectDisplays(needed,modes,paths,allowElevation:true,command.ConfirmElevation,cancellation));
                 }
                 else
                 {
@@ -164,18 +180,18 @@ sealed partial class MainWindow
                         throw new BoxRequestException("DISPLAY_CHANGED");
                     var preStatus=await ReadInventory(client,cancellation);
                     if(preStatus.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(preStatus));
-                    _releasedRegions.Remove(address);
                     var saved=SafeReadPreferences(client);
-                    saved=saved with{Selected=SessionSelection(address,saved.Selected??[])};
+                    saved=saved with{Selected=SessionSelection(saved.Selected??[],null,_temporaryRegions.GetValueOrDefault(address),controller.LivePreferences?.Selected)};
                     if(preStatus.DisplayGeneration!=command.Generation || saved.Selected is not {Length:>0} || saved.Eligible(preStatus).Length==0)
                         throw new BoxRequestException("DISPLAY_CHANGED");
-                    await WithReceiverLease(client,info,cancellation,async()=>{
+                    await ConnectWithPreparation(client,preStatus,info,saved,command.ConfirmElevation,cancellation,async()=>{
                         var status=await ReadInventory(client,cancellation);
                         if(status.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(status));
                         if(status.DisplayGeneration!=command.Generation || saved.Selected is not {Length:>0} || saved.Eligible(status).Length==0)
                             throw new BoxRequestException("DISPLAY_CHANGED");
-                        await ConnectOutputs(client,status,saved,info.ExactOutputModes,true,cancellation);
-                    },shared:UseSharedLease(info,preStatus));
+                        await ConnectOutputs(client,status,saved,info.ExactOutputModes,cancellation);
+                    });
+                    _releasedRegions.Remove(address);
                     _resumePending.Remove(address);
                     _unifiedConnectErrors.Remove(address);
                     if(TryReadPreferences(client,out var latest))_preferences.Save(client,latest with{ResumeRequested=true});
@@ -185,7 +201,7 @@ sealed partial class MainWindow
                 UpdateOutputList();
                 break;
             case "connect-default":
-                await ApplyUnifiedPlanAsync(cancellation,useDrafts:false);
+                await ApplyUnifiedPlanAsync(cancellation,allowElevation:true,useDrafts:false,confirmElevation:command.ConfirmElevation);
                 break;
             case "disconnect-all":
                 await DisconnectAllAsync();

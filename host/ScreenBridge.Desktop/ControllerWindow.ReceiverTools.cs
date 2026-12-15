@@ -27,6 +27,7 @@ sealed partial class ControllerWindow
     sealed record ToolRoute(string Label, string State, IBrush Color, string Mode);
     ToolRoute[] renderedRoutes=[];
     readonly List<TextBlock> liveStats = [];
+    readonly List<TextBlock> liveCaptures = [];
     sealed record ToolReview(string Action,string Identity,string Address,long Generation,bool Online,string Routes);
     ToolReview? pendingTool;
 
@@ -77,7 +78,7 @@ sealed partial class ControllerWindow
         if(!managingReceiver)return;
         toolsDevice=null;renderedTools=null;renderedRoutes=[];CancelToolReview();
         toolsWorkspace.IsVisible=false;displayPage.IsVisible=true;
-        toolsBody.Children.Clear();liveStats.Clear();resizeReceiverNavigation?.Invoke();
+        toolsBody.Children.Clear();liveStats.Clear();liveCaptures.Clear();resizeReceiverNavigation?.Invoke();
     }
 
     async Task ReturnFromToolsAsync()
@@ -132,7 +133,7 @@ sealed partial class ControllerWindow
         var ownerName=touchOwner==null?null:DisplayName(touchOwner);
         var snapshot=new ToolSnapshot(entry.Id,d.Generation,d.Online,d.Sleeping,d.Requested,d.Issue,info,ownerName,dashboard?.Mirror==true,DeviceRetries(d).Length);
         var routes=new List<ToolRoute>();
-        var samples=new List<string>();
+        var samples=new List<(string Details, HostCaptureDiagnostics? Capture)>();
         if(d.Online && !info.Standby && !d.Sleeping)foreach(var group in groups.Where(g=>g.Entry?.Id==entry.Id))
         {
             foreach(var route in group.Routes)
@@ -159,7 +160,7 @@ sealed partial class ControllerWindow
                 routes.Add(new(label,state,color,mode));
                 if (output is {Local:true, Occupied:false, Error:null or "", State:"streaming" or "rendering_unverified", Stats:{} stats})
                     details = string.IsNullOrEmpty(details) ? Telemetry(stats) : details + "\n" + Telemetry(stats);
-                samples.Add(details ?? "");
+                samples.Add((details ?? "", d.CaptureFor(route.Display?.Connector)));
             }
         }
         toolsTitle.Text=DisplayName(entry);ToolTip.SetTip(toolsTitle,toolsTitle.Text);
@@ -178,8 +179,14 @@ sealed partial class ControllerWindow
             var count = Math.Min(liveStats.Count, samples.Count);
             for (var i=0; i<count; i++)
             {
-                if (liveStats[i].Text != samples[i]) liveStats[i].Text=samples[i];
-                liveStats[i].IsVisible=samples[i].Length!=0;
+                var (details, capture) = samples[i];
+                if (liveStats[i].Text != details) liveStats[i].Text=details;
+                liveStats[i].IsVisible=details.Length!=0;
+                var summary = capture?.Summary(chinese, d.CaptureMirror ?? snapshot.Mirror);
+                var host = liveCaptures[i];
+                if (host.Text != summary) host.Text = summary;
+                host.Foreground = capture?.SoftwareFallback == true ? WarningBrush : MutedBrush;
+                host.IsVisible = !string.IsNullOrWhiteSpace(summary);
             }
         }
         if(renderedTools==snapshot && liveStats.Count == samples.Count && routes.SequenceEqual(renderedRoutes))
@@ -188,6 +195,7 @@ sealed partial class ControllerWindow
             return;
         }
         liveStats.Clear();
+        liveCaptures.Clear();
         renderedTools=snapshot;renderedRoutes=routes.ToArray();
         toolsBody.Children.Clear();
         var rows=new List<Control>();
@@ -211,6 +219,9 @@ sealed partial class ControllerWindow
                     var sample=Hint("");
                     liveStats.Add(sample);
                     routeLine.Children.Add(sample);
+                    var host = Hint("");
+                    liveCaptures.Add(host);
+                    routeLine.Children.Add(host);
                     list.Children.Add(routeLine);
                 }
                 UpdateSamples();

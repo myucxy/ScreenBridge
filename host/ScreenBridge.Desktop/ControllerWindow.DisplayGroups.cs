@@ -261,12 +261,15 @@ sealed partial class ControllerWindow
                     details.Add($"{route.Label}   ·   {T("虚拟屏","Windows")} {(output.WindowsMode is {} mode?Metric(mode):notConnected)}   ·   {T("串流","Stream")} {(output.StreamMode is {} stream?Metric(stream):notConnected)}");
                 var codec = string.Join(" · ", new[] { output?.Codec, output?.Decoder }.Where(s => !string.IsNullOrWhiteSpace(s)));
                 if (codec.Length != 0) details.Add(codec);
+                if (group.Receiver?.CaptureFor(route.Display?.Connector) is { } capture &&
+                    capture.Summary(chinese, group.Receiver.CaptureMirror ?? dashboard?.Mirror == true) is { Length: > 0 } captureSummary)
+                    details.Add((group.Split ? route.Label + " · " : "") + captureSummary);
                 if(output?.State=="rendering_unverified")details.Add(T("已开始解码，接收端尚未确认首帧。","Decoding started. The first frame is unconfirmed."));
             }
         }
         if(opened && !group.Split)
         {
-            if(group.Panel==null)details.Add(primary.Details);
+            if(group.Panel==null)details.AddRange(primary.Details.Split('\n'));
             else if(!string.IsNullOrEmpty(primary.ScalingHint))details.Add(primary.ScalingHint);
         }
         if(opened && group.Split && group.Routes.All(item=>item.Display?.RegionId==null))details.Add(T("本机分屏按整屏勾选。发布共享分区后可单独选区。","Private regions are selected together. Publish shared regions for individual selection."));

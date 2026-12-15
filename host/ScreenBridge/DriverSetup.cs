@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
+using System.Xml.Linq;
 using static ScreenBridge.UiLanguage;
 
 namespace ScreenBridge;
@@ -24,9 +25,16 @@ static class DriverSetup
         => await Request(enable?VirtualDisplaySetup.EnableSwitch:VirtualDisplaySetup.Switch, cancellation, [count.ToString(System.Globalization.CultureInfo.InvariantCulture),
             ..(modes??[]).Select(mode=>FormattableString.Invariant($"{mode.Width}x{mode.Height}@{mode.Rate:0}"))]);
 
+    internal static Task RequestVirtualDisplayGpuPreference(string? friendlyName, CancellationToken cancellation) =>
+        Request(VirtualDisplaySetup.GpuSwitch, cancellation, friendlyName is null ? ["default"] : ["name", friendlyName]);
+
+    internal static InvalidOperationException PreparationRequired() => new(Text(
+        "请先断开全部串流，勾选要使用的屏幕，然后在本机诊断中点击「一键准备 Windows」。",
+        "Disconnect all streams, select the displays you want to use, then choose Prepare Windows in PC diagnostics."));
+
     internal static string? DriverNotice(WindowsDisplay.DriverState state) => state switch
     {
-        WindowsDisplay.DriverState.Disabled => Text("虚拟显示适配器已禁用。点击「连接」后会请求 Windows 授权并自动启用。", "Virtual display adapter disabled. Select Connect to authorize and enable it."),
+        WindowsDisplay.DriverState.Disabled => Text("虚拟显示适配器已禁用。点击「连接」可授权启用，也可在本机诊断中选择「一键准备 Windows」。", "Virtual display adapter disabled. Select Connect to authorize enabling it, or choose Prepare Windows in PC diagnostics."),
         WindowsDisplay.DriverState.Fault => Text("虚拟显示适配器未正常启动。请在设备管理器中检查设备状态。", "The virtual display adapter did not start. Check its status in Device Manager."),
         WindowsDisplay.DriverState.Ambiguous => Text("检测到多个虚拟显示驱动实例，无法确定要启用的设备。", "Multiple virtual display driver instances were found. The adapter cannot be identified safely."),
         _ => null
@@ -54,8 +62,16 @@ static class DriverSetup
         foreach(var value in values)start.ArgumentList.Add(value);
         try
         {
+            // Recheck immediately before each UAC request, including a second step after installation.
+            // The elevated process independently acquires the writer guard before touching the driver.
+            using var reservation = changingDisplays || command == VirtualDisplaySetup.GpuSwitch ? DisplayMaintenance.ReserveSetup() : null;
             using var child=await Task.Run(()=>Process.Start(start),cancellation)??throw new InvalidOperationException();
-            await child.WaitForExitAsync(cancellation);
+            // Never release the host's busy gate in the middle of a driver transaction or its rollback.
+            await child.WaitForExitAsync(changingDisplays || command == VirtualDisplaySetup.GpuSwitch ? CancellationToken.None : cancellation);
+            if (command == VirtualDisplaySetup.GpuSwitch) MultiDisplay.InvalidateTopologyCache();
+            if (child.ExitCode == DisplayMaintenance.Busy) throw new InvalidOperationException(DisplayMaintenance.DisconnectMessage);
+            if (child.ExitCode == VirtualDisplaySetup.GpuFailed) throw new InvalidOperationException(Text("显卡切换未通过验证，已保留或恢复原配置。请检查实体主屏和显卡驱动。", "GPU verification failed. The original configuration was kept or restored. Check the physical primary and graphics driver."));
+            if (child.ExitCode == VirtualDisplaySetup.GpuRestoreFailed) throw new InvalidOperationException(Text("显卡切换失败，无法确认回滚成功。请检查实体主屏、驱动和 .bak 备份。", "GPU switch failed and rollback could not be verified. Check the physical primary, driver and .bak backup."));
             if(child.ExitCode==VirtualDisplaySetup.RestoreFailed)throw new InvalidOperationException(Text("无法恢复虚拟适配器的停用状态。请检查 Windows 设备管理器。", "Could not return the virtual adapter to its disabled state. Check Windows Device Manager."));
             if(child.ExitCode==VirtualDisplaySetup.ActivationFailed)throw new InvalidOperationException(Text("未能安全启用虚拟副屏，已保持适配器停用。请检查实体主屏与显卡驱动。", "Could not safely activate a virtual secondary display. The adapter remains disabled. Check the physical primary and graphics driver."));
             if(child.ExitCode==VirtualDisplaySetup.DeviceChanged)throw new InvalidOperationException(Text("虚拟显示适配器状态已变化。请刷新后重试。", "The virtual adapter state changed. Refresh and retry."));
@@ -69,17 +85,17 @@ static class DriverSetup
             if(child.ExitCode==3010)throw new InvalidOperationException(Text("驱动已安装。请重启 Windows 后再连接。", "The driver is installed. Restart Windows, then connect again."));
             if(child.ExitCode==1260)throw new InvalidOperationException(Text("Windows 防火墙策略阻止添加局域网规则。请在高级设置检查网络。", "Windows Firewall policy blocked the local network rules. Check the network under Advanced."));
             if(child.ExitCode==5)throw new InvalidOperationException(Text("需要管理员权限才能完成此操作。", "Administrator permission is required for this operation."));
-            if(child.ExitCode==1223)throw new InvalidOperationException(Text("已取消 Windows 授权，可重新点「一键准备 Windows」。", "Windows authorization was canceled. Select Prepare Windows to try again."));
+            if(child.ExitCode==1223)throw new InvalidOperationException(Text("已取消 Windows 授权。", "Windows authorization was canceled."));
             if(child.ExitCode==unchecked((int)0xE0000242))throw new InvalidOperationException(Text("请在弹出的 Windows 安全窗口中点击「安装」以信任虚拟显示驱动（发布者：SignPath Foundation），然后重试。", "Select Install in the Windows Security prompt to trust the virtual display driver (Publisher: SignPath Foundation), then try again."));
             if(child.ExitCode==1150)throw new InvalidOperationException(Text("当前系统版本不受支持，需要 Windows 10 22H2 或 Windows 11 x64。", "Unsupported Windows version. Windows 10 22H2 or Windows 11 x64 is required."));
-            if(child.ExitCode==1168)throw new InvalidOperationException(Text("未找到匹配的虚拟显示驱动（25.7.23），请先在高级设置中准备 Windows 驱动。", "The expected virtual display driver (25.7.23) was not found. Run Prepare Windows under Advanced."));
+            if(child.ExitCode==1168)throw new InvalidOperationException(Text("未找到匹配的虚拟显示驱动（25.7.23），请先在本机诊断中准备 Windows 驱动。", "The expected virtual display driver (25.7.23) was not found. Run Prepare Windows in PC diagnostics."));
             if(child.ExitCode==1460)throw new InvalidOperationException(Text("重启虚拟显示驱动超时，请稍后重试。", "Timed out restarting the virtual display driver. Try again."));
             if(child.ExitCode==1618)throw new InvalidOperationException(Text("另一项 Windows 驱动配置正在进行中，请稍候重试。", "Another Windows driver setup is already in progress. Try again shortly."));
             if(child.ExitCode!=0)throw new InvalidOperationException(Text($"Windows 配置失败（错误码 {child.ExitCode}）。", $"Windows setup failed (code {child.ExitCode})."));
         }
         catch(Win32Exception error) when(error.NativeErrorCode==1223)
         {
-            throw new InvalidOperationException(Text("已取消 Windows 授权，可重新点「一键准备 Windows」。", "Windows authorization was canceled. Select Prepare Windows to try again."));
+            throw new InvalidOperationException(Text("已取消 Windows 授权。", "Windows authorization was canceled."));
         }
     }
 
@@ -87,7 +103,7 @@ static class DriverSetup
     {
         using var identity=WindowsIdentity.GetCurrent();
         if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))return 5;
-        using var installLock=new Mutex(false,@"Global\ScreenBridgeVirtualDisplaySetup");
+        using var installLock=new Mutex(false,VirtualDisplaySetup.SetupMutex);
         try
         {
             if(!installLock.WaitOne(TimeSpan.FromSeconds(8)))return 1618;
@@ -97,6 +113,8 @@ static class DriverSetup
         {
             capture=Path.GetFullPath(capture);
             if(!CapturePathExpected(capture)||!SetupPayload.Matches(capture,SetupPayload.CaptureHash))return 13;
+            using var maintenance = installDriver ? DisplayMaintenance.TryEnterMaintenance() : null;
+            if (installDriver && maintenance == null) return DisplayMaintenance.Busy;
             var result=installDriver&&!WindowsDisplay.HasInstalledDriver()?InstallDriver():0;
             if(Environment.ProcessPath is { } hostExe)CaptureService.InstallOrUpdate(hostExe);
             if(result==3010){ConfigureFirewall(capture);return result;}
@@ -127,17 +145,21 @@ static class DriverSetup
                 entry.ExtractToFile(Path.Combine(staging,file));
             }
             // Seed default vdd_settings.xml on a fresh PC before driver start so MttVDD brings up 1 virtual display immediately.
-            var configDir=Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!,"VirtualDisplayDriver");
-            var configFile=Path.Combine(configDir,"vdd_settings.xml");
+            var configFile=VirtualDisplaySetup.CheckedSettingsPath(VirtualDisplaySetup.ConfigurationDirectory(), createDirectory:true);
+            if (configFile == null) return 13;
             if(!File.Exists(configFile)&&archive.Entries.FirstOrDefault(candidate=>candidate.Name.Equals("vdd_settings.xml",StringComparison.OrdinalIgnoreCase)) is { } settingsEntry)
             {
+                using var input = settingsEntry.Open();
+                var seed = XDocument.Load(input, LoadOptions.PreserveWhitespace);
+                VirtualDisplaySetup.ApplyGpuPreference(seed, HostGpuPolicy.FreshInstallPreference(HostGpuPolicy.Read()));
+                var temp = configFile + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    var dirInfo=Directory.CreateDirectory(configDir);
-                    if((dirInfo.Attributes&FileAttributes.ReparsePoint)==0)
-                        settingsEntry.ExtractToFile(configFile,overwrite:false);
+                    using (var output = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                        seed.Save(output, SaveOptions.DisableFormatting);
+                    File.Move(temp, configFile, overwrite:false);
                 }
-                catch(Exception error) when(error is IOException or UnauthorizedAccessException) { }
+                finally { if (File.Exists(temp)) File.Delete(temp); }
             }
             return AddDevice(Path.Combine(staging,"MttVDD.inf"));
         }

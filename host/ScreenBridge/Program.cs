@@ -39,6 +39,13 @@ static partial class Program
         }
         if(args.Length==2&&args[0] is DriverSetup.InstallSwitch or DriverSetup.NetworkSwitch)
             return DriverSetup.InstallElevated(args[1],args[0]==DriverSetup.InstallSwitch);
+        if (args.FirstOrDefault() == VirtualDisplaySetup.GpuSwitch)
+            return args switch
+            {
+                [_, "default"] => VirtualDisplaySetup.ConfigureGpuPreference(null),
+                [_, "name", var name] => VirtualDisplaySetup.ConfigureGpuPreference(name),
+                _ => 87
+            };
         if(args.Length>=2&&args[0] is VirtualDisplaySetup.Switch or VirtualDisplaySetup.EnableSwitch)
         {
             if(!int.TryParse(args[1],out var count)||args.Length>34)return 87;
@@ -174,6 +181,7 @@ sealed partial class MainWindow : Form
     bool _loadingIdle;
     readonly NotifyIcon _tray=new(){Icon=BrandIcon,Visible=true};
     readonly System.Windows.Forms.Timer _timer=new(){Interval=2000};
+    readonly System.Windows.Forms.Timer _privacyTimer=new(){Interval=500};
     readonly List<Action> _translate=[];
     readonly List<Button> _actionButtons=[];
     readonly StreamRecovery _recovery=new();
@@ -226,9 +234,11 @@ sealed partial class MainWindow : Form
     bool _busy;
     bool _waitingForAction;
     bool _desiredConnection;
+    bool _legacyPlaybackPending;
     Profile? _desiredProfile;
     string? _desiredLayout;
     int _desiredVideoPort;
+    BoxClient? _legacyCaptureOwner;
     string? _legacyDisplay;
     readonly string _settingsFolder;
     readonly string _path;
@@ -293,6 +303,7 @@ sealed partial class MainWindow : Form
             ScheduleStartupUpdateCheck();
         });
         _timer.Tick+=async (_,_)=>{if(!_busy&&!_waitingForAction&&!_desktopActionWaiting&&(_pairedReceivers.Count>0||_resumePending.Count>0||_outputControllers.Values.Any(controller=>controller.Requested)))await Act(Poll);};
+        _privacyTimer.Tick+=(_,_)=>{if(RefreshPrivacyCoverState())SyncPrivacyMonitorTimer();};
         if(!SystemInformation.HighContrast)
         {
             _actionStatus.ForeColor=ScreenBridgeTheme.Warning;
@@ -354,6 +365,7 @@ sealed partial class MainWindow : Form
         try { _touchRun?.Cancel(); } catch (ObjectDisposedException) { }
         _activateRegistration?.Unregister(null);_activateRegistration=null;
         _timer.Stop();_timer.Dispose();
+        _privacyTimer.Stop();_privacyTimer.Dispose();
         Task.WhenAll(_pairedReceivers.Values.Select(client=>ReleaseReceiverLease(client,TimeSpan.FromSeconds(1))))
             .GetAwaiter().GetResult();
         _windowsPower.Dispose();
@@ -374,6 +386,7 @@ sealed partial class MainWindow : Form
         _updates?.Dispose();
         _topologyLock.Dispose();
         _virtualDisplaySetupLock.Dispose();
+        _displaySession?.Dispose();
         _powerSync.Dispose();
     }
 
@@ -398,13 +411,53 @@ sealed partial class MainWindow : Form
         }
     }
 
+    bool HasActivePrivacyTarget() => _desiredConnection ||
+        _pairedReceivers.Values.Any(client => client.TouchLeaseId != null || ReceiverSessionActive(client));
+
+    bool ShouldMonitorPrivacyScreen() => !_cleanedUp && !IsDisposed &&
+        StreamingPerformanceStore.ReadPrivacyScreenCover(_settingsFolder) &&
+        (_windowsPower.PrivacyCovered || HasActivePrivacyTarget());
+
+    void SyncPrivacyMonitorTimer()
+    {
+        _privacyTimer.Enabled = ShouldMonitorPrivacyScreen();
+    }
+
+    static string PrivacyCoverMessage => Text("检测到远控隐私屏，接收画面已自动遮蔽。", "Remote privacy screen detected. Remote video is hidden.");
+
+    bool RefreshPrivacyCoverState(bool applyImmediately = true, bool forceProbe = false)
+    {
+        if (_cleanedUp || IsDisposed) return false;
+        var enabled = StreamingPerformanceStore.ReadPrivacyScreenCover(_settingsFolder);
+        // Gate on Suspended rather than Asleep so physical display-off does not uncover FollowWindows=false receivers.
+        var active = enabled && !_windowsPower.Locked && !_windowsPower.Suspended &&
+            (forceProbe || HasActivePrivacyTarget()) && RemotePrivacyDetector.DetectActive();
+        if (!_windowsPower.SetPrivacyCovered(active)) return false;
+
+        if (active) try { _touchRun?.Cancel(); } catch (ObjectDisposedException) { }
+        try { _idleReceiverPoll?.Cancel(); } catch (ObjectDisposedException) { }
+        if (applyImmediately && IsHandleCreated && !IsDisposed) _ = ApplyWindowsPowerNotification();
+        if (_statusMessage != null) _status.Text = _statusMessage();
+        return true;
+    }
+
+    // A locked receiver also refuses pairing and split setup. Probe before starting playback,
+    // after those steps, and keep the requested routes for the unlock poll.
+    async Task<bool> DeferPlaybackForPrivacy()
+    {
+        SyncPrivacyMonitorTimer();
+        if (RefreshPrivacyCoverState(applyImmediately: false, forceProbe: true) || _windowsPower.PrivacyCovered)
+            await ApplyWindowsPower(forcePrivacyProbe: true);
+        return _windowsPower.PrivacyCovered;
+    }
+
     async Task ApplyWindowsPowerNotification()
     {
         try { await ApplyWindowsPower(); }
         catch(ObjectDisposedException) { }
     }
 
-    async Task ApplyWindowsPower()
+    async Task ApplyWindowsPower(bool forcePrivacyProbe = false)
     {
         if(_cleanedUp||IsDisposed)return;
         try { await _powerSync.WaitAsync(); }
@@ -413,13 +466,13 @@ sealed partial class MainWindow : Form
         {
             if(_cleanedUp||IsDisposed)return;
             if(IsHandleCreated)_windowsPower.EnsureSessionNotification(Handle);
+            RefreshPrivacyCoverState(applyImmediately: false, forceProbe: forcePrivacyProbe);
             var windowsAsleep=_windowsPower.Asleep;
-            var windowsLocked=_windowsPower.Locked;
             var wakeSequence=_windowsPower.WakeSequence;
             var unlockSequence=_windowsPower.UnlockSequence;
             var wokeUp=wakeSequence!=_handledWakeSequence;
             var unlocked=unlockSequence!=_handledUnlockSequence;
-            if((wokeUp||unlocked)&&!windowsLocked&&!windowsAsleep)
+            if((wokeUp||unlocked)&&!_windowsPower.Covered&&!windowsAsleep)
             {
                 _handledWakeSequence=wakeSequence;
                 _handledUnlockSequence=unlockSequence;
@@ -450,10 +503,10 @@ sealed partial class MainWindow : Form
 
     void ScheduleWakePoll()
     {
-        if(!_wakePollPending||_windowsPower.Locked||_windowsPower.Asleep||_busy||_waitingForAction||_desktopActionWaiting||
+        if(!_wakePollPending||_windowsPower.Covered||_windowsPower.Asleep||_busy||_waitingForAction||_desktopActionWaiting||
             _cleanedUp||!IsHandleCreated||IsDisposed)return;
         BeginInvoke(new Action(async()=>{
-            if(!_wakePollPending||_windowsPower.Locked||_windowsPower.Asleep||_busy||_waitingForAction||_desktopActionWaiting||_cleanedUp||IsDisposed)return;
+            if(!_wakePollPending||_windowsPower.Covered||_windowsPower.Asleep||_busy||_waitingForAction||_desktopActionWaiting||_cleanedUp||IsDisposed)return;
             _wakePollPending=false;
             await Act(PollConnected);
         }));
@@ -639,7 +692,7 @@ sealed partial class MainWindow : Form
         {
             _hostStatus.Text=status.Display is not null?Text("虚拟副屏已就绪。", "The virtual secondary display is ready."):
                 status.DriverPresent?Text("已检测到驱动，连接时会尝试启用副屏。", "The driver is installed. Connect to activate the secondary display."):
-                Text("复制主屏可直接使用。首次使用扩展桌面时，Windows 会询问是否允许安装驱动。", "Mirroring is available immediately. Windows asks for permission to install the driver the first time you extend.");
+                Text("复制主屏可直接使用。首次扩展时可点击「连接」授权安装驱动。", "Mirroring is available immediately. Select Connect to authorize driver installation when first extending.");
             return;
         }
         _hostStatus.Text=_readiness?.Describe()??Text("正在检查 Windows…", "Checking Windows…");
@@ -649,7 +702,23 @@ sealed partial class MainWindow : Form
     {
         SetStatus(()=>UiLanguage.Text("正在检查 Windows 串流环境…", "Checking the Windows streaming setup…"));
         var extend=layout=="extend"&&!installDriver;
-        if(SetupPayload.Bundled)await _setup.Prepare(extend,installDriver,cancellation);
+        if (installDriver) RequireDisplayIdle();
+        if (SetupPayload.Bundled)
+        {
+            var selected = new List<DisplayInfo>();
+            if (installDriver)
+            {
+                foreach (var (address, client) in _pairedReceivers)
+                {
+                    if (!_inventories.TryGetValue(address, out var status)) continue;
+                    var preferences = SafeReadPreferences(client);
+                    if (_drafts.TryGetValue(client.Fingerprint, out var draft)) preferences = preferences with { Selected = draft };
+                    selected.AddRange(preferences.Eligible(status));
+                }
+                _gpuSummary = null;
+            }
+            await _setup.Prepare(extend, installDriver, cancellation, Math.Max(1, selected.Count), ExactVirtualModes(selected));
+        }
         if(VideoPort==0)
             _readiness=await HostComponents.StartAndCheckAsync(ReceiverAddress(),extend);
         else
@@ -706,13 +775,20 @@ sealed partial class MainWindow : Form
         MessageBox.Show(this,UiLanguage.Text($"在 Windows 的 Sunshine 网页打开 PIN 页面并输入 {pairing.VideoPin}。",$"Open the PIN page in Sunshine on Windows and enter {pairing.VideoPin}."),UiLanguage.Text("视频配对","Video pairing"),MessageBoxButtons.OK,MessageBoxIcon.Information);
     }
 
+    void ClearLegacyConnection()
+    {
+        _desiredConnection = false;
+        _legacyPlaybackPending = false;
+        _legacyCaptureOwner = null;
+    }
+
     Task Pause()=>Pause(releaseLease:true);
 
     async Task Pause(bool releaseLease)
     {
         var client=Client;
         var legacy=_desiredConnection;
-        _desiredConnection=false;
+        ClearLegacyConnection();
         _resumePending.Remove(client.Address.ToString());
         _powerDelivery.Forget(client.Address.ToString());
         ChangePreferences(p=>p with {ResumeRequested=false},updateStartup:true);
@@ -775,7 +851,7 @@ sealed partial class MainWindow : Form
 
         if (hadLegacy)
         {
-            _desiredConnection = false;
+            ClearLegacyConnection();
             if (_capture.Available && _capture.Pairing.Configured && knownDeviceId is { Length: 32 } && _capture.Running)
             {
                 try { await _capture.Pairing.Revoke(knownDeviceId); }
@@ -903,8 +979,10 @@ sealed partial class MainWindow : Form
         }
         finally
         {
+            ReleaseIdleDisplaySession();
             _busy=false;
             _userBusy=false;
+            SyncPrivacyMonitorTimer();
             if(userAction&&!IsDisposed)
             {
                 foreach(var button in _actionButtons)button.Enabled=true;
@@ -1007,7 +1085,8 @@ sealed partial class MainWindow : Form
         var box=_box;var screen=_screen;
         var connectors=box.Displays is {Length:>0} ? string.Join(", ",box.Displays.Select(display=>display.Connector)) : box.Display.Connector;
         SetStatus(()=>UiLanguage.Text($"接收端：{State(box.State)}  屏幕：{connectors}\n",$"Receiver: {State(box.State)}  Displays: {connectors}\n")+
-            (box.HostDisplay=="locked"?Text("Windows 已锁定，接收画面已隐藏。\n", "Windows is locked. Remote video is hidden.\n"):
+            (_windowsPower.PrivacyCovered&&!_windowsPower.Locked&&HasActivePrivacyTarget()?PrivacyCoverMessage+"\n":
+                box.HostDisplay=="locked"&&_windowsPower.Locked?Text("Windows 已锁定，接收画面已隐藏。\n", "Windows is locked. Remote video is hidden.\n"):
                 box.PowerState=="standby"?Text("接收端显示器待机。\n", "Receiver displays are in standby.\n"):
                 box.HostDisplay is "off" or "suspended"?Text("接收端已响应 Windows 熄屏。\n", "The receiver followed Windows display-off.\n"):"")+
             (_multi.Requested?Text("扩展桌面 · 各屏独立连接", "Extended desktop · independent displays"):
@@ -1078,10 +1157,10 @@ sealed partial class MainWindow : Form
 
     async Task PollConnected()
     {
+        SyncPrivacyMonitorTimer();
         await ApplyWindowsPower();
-        // While Windows is on the Winlogon lock screen, keep exclusive receiver leases alive and
-        // keep virtual displays attached without reconciling against the inaccessible secure desktop.
-        if(_windowsPower.Locked)return;
+        // Keep leases and display routes intact while the receiver cannot start playback.
+        if(_windowsPower.Covered)return;
         if(_pendingLayoutApply&&!_windowsPower.Asleep)
         {
             try { await ApplyUnifiedTopologyAsync(null,[],CancellationToken.None); }
@@ -1157,7 +1236,7 @@ sealed partial class MainWindow : Form
             await HandleReceiverLeaseLost(Client,_multi,_box);
             if(_desiredConnection)
             {
-                _desiredConnection=false;
+                ClearLegacyConnection();
                 _capture.Stop();
                 ReleaseLegacyDisplay();
             }
@@ -1196,13 +1275,13 @@ sealed partial class MainWindow : Form
         catch(InvalidOperationException)
         {
             if(_windowsPower.Locked||Environment.TickCount64<_unlockGraceUntil)return;
-            _desiredConnection=false;
+            ClearLegacyConnection();
             if(_desiredVideoPort!=0)_capture.Stop();
             await Client.Stop();
             await ReleaseReceiverLease(Client);
             throw;
         }
-        if(!_recovery.ShouldRetry(_box,Environment.TickCount64)||!ModesFor(_desiredLayout).Contains(_desiredProfile))return;
+        if((!_legacyPlaybackPending&&!_recovery.ShouldRetry(_box,Environment.TickCount64))||!ModesFor(_desiredLayout).Contains(_desiredProfile))return;
         _recovery.RecordAttempt(Environment.TickCount64);
         SetStatus(()=>UiLanguage.Text("正在重新连接接收端…", "Reconnecting to receiver…"));
         if(_desiredLayout=="extend")WindowsDisplay.Apply(_screen!,_desiredProfile);
@@ -1212,7 +1291,10 @@ sealed partial class MainWindow : Form
         await retryClient.Presence("online", cancellation);
         var overlay = StreamingPerformanceStore.ReadOverlay(_settingsFolder);
         var info = overlay ? await retryClient.Info(cancellation) : null;
+        if(await DeferPlaybackForPrivacy()){_legacyPlaybackPending=true;return;}
         await retryClient.Apply(_box.DisplayGeneration, _desiredProfile, _desiredLayout, _desiredVideoPort, cancellation, overlay, info);
+        _legacyPlaybackPending=false;
+        _legacyCaptureOwner = _desiredVideoPort != 0 ? retryClient : null;
     }
 
     async Task PollIdleReceivers()
@@ -1307,7 +1389,7 @@ sealed partial class MainWindow : Form
                 if(status.PlaybackSupported==false||!capability.OutputStreaming){_resumePending.Remove(address);_pendingRotationResumes.Remove(address);continue;}
                 using var connectDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(18));
                 await WithReceiverLease(client,capability,connectDeadline.Token,
-                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,allowElevation:false,connectDeadline.Token),shared:UseSharedLease(capability,status));
+                    ()=>ConnectOutputs(client,status,preferences,capability.ExactOutputModes,connectDeadline.Token),shared:UseSharedLease(capability,status));
                 _resumePending.Remove(address);
                 _pendingRotationResumes.Remove(address);
             }
@@ -1392,7 +1474,7 @@ sealed partial class MainWindow : Form
         if(_connectCancellation is null)await RunConnect(useDraft:false);
     }
 
-    async Task Connect(CancellationToken cancellation,bool useDraft=true)
+    async Task Connect(CancellationToken cancellation,bool useDraft,bool allowElevation,bool confirmElevation)
     {
         var client=Client;
         SetStatus(()=>Text("正在检查接收端和显示器…","Checking the receiver and its displays…"));
@@ -1400,8 +1482,39 @@ sealed partial class MainWindow : Form
         if(initial.Usage=="busy")throw new BoxRequestException("RECEIVER_IN_USE");
         if(initial.PlaybackSupported==false)throw new InvalidOperationException(PlaybackExplanation(initial));
         var info=_receiverInfo[client.Address.ToString()];
-        var useShared=SelectedLayout=="extend"&&VideoPort!=0&&info.AlternateStreaming&&info.OutputStreaming&&(info.PerOutputSharing||initial.UsesPublishedLayout);
-        await WithReceiverLease(client,info,cancellation,()=>ConnectPrepared(client,initial,info,cancellation,useDraft),shared:useShared);
+        Task Start() => ConnectPrepared(client,initial,info,cancellation,useDraft);
+        if(allowElevation && SelectedLayout=="extend")
+        {
+            if(VideoPort!=0 && info.AlternateStreaming && info.OutputStreaming)
+            {
+                var prefs=_preferences.Read(client);
+                if(useDraft && _drafts.TryGetValue(client.Fingerprint,out var draft))prefs=prefs with {Selected=draft};
+                if(prefs.Selected is {Length:>0})
+                {
+                    await ConnectWithPreparation(client,initial,info,prefs,confirmElevation,cancellation,Start);
+                    return;
+                }
+            }
+            else if(VideoPort==0 || info.AlternateStreaming)
+            {
+                var before=WindowsDisplay.FindVirtualDisplays(false).Select(d=>d.MonitorId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                using var allocation=_reservations.DeferCleanup();
+                try
+                {
+                    await PrepareConnectDisplays(1,[],PreferredMonitorPathsFor(initial.DeviceId),allowElevation:true,confirmElevation,cancellation);
+                    await WithReceiverLease(client,info,cancellation,Start,shared:false);
+                }
+                finally
+                {
+                    // Legacy displays are owned by ReleaseLegacyDisplay, not by the multi-output allocator.
+                    if (_legacyDisplay != null) before.Add(_legacyDisplay);
+                    _reservations.TrackEnabled(before);
+                }
+                return;
+            }
+        }
+        var shared=SelectedLayout=="extend"&&VideoPort!=0&&info.AlternateStreaming&&info.OutputStreaming&&UseSharedLease(info,initial);
+        await WithReceiverLease(client,info,cancellation,Start,shared:shared);
     }
 
     bool ReceiverLeaseLost(BoxClient client,BoxStatus status)=>
@@ -1410,6 +1523,7 @@ sealed partial class MainWindow : Form
     async Task WithReceiverLease(BoxClient client,BoxInfo info,CancellationToken cancellation,Func<Task> action,bool retain=true,bool? shared=null)
     {
         if(_cleanedUp)return;
+        _displaySession ??= DisplayMaintenance.EnterSession();
         if(!info.ExclusiveSession){await action();return;}
         var acquired=false;
         var hadLease=client.HasLease;
@@ -1434,6 +1548,7 @@ sealed partial class MainWindow : Form
                 catch(Exception error) when(error is HttpRequestException or OperationCanceledException or IOException or InvalidOperationException){}
             }
             if(acquired&&(!retain||!hadLease&&!success||!active))await ReleaseReceiverLease(client);
+            SyncPrivacyMonitorTimer();
         }
     }
 
@@ -1467,8 +1582,8 @@ sealed partial class MainWindow : Form
                     }
                     throw new InvalidOperationException(Text("请至少勾选一块已接入的显示器。", "Select at least one connected display."));
                 }
-                await ConnectOutputs(client,initial,prefs,capability.ExactOutputModes,allowElevation:true,cancellation);
-                _desiredConnection=false;
+                await ConnectOutputs(client,initial,prefs,capability.ExactOutputModes,cancellation);
+                ClearLegacyConnection();
                 if(draft is not null)SaveAllDrafts();
                 ChangePreferences(p=>p with {ResumeRequested=true},updateStartup:true);
                 _resumePending.Remove(client.Address.ToString());
@@ -1482,7 +1597,7 @@ sealed partial class MainWindow : Form
             throw new InvalidOperationException(Text("此接收端需要升级后，才能与其他接收端同时扩展。", "Update this receiver to extend alongside other receivers."));
         if(_desiredConnection&&_desiredLayout!=layout)
         {
-            _desiredConnection=false;
+            ClearLegacyConnection();
             await client.Stop(cancellation);
         }
         await PrepareWindows(layout, cancellation: cancellation);
@@ -1506,7 +1621,7 @@ sealed partial class MainWindow : Form
         var modes=ModesFor(layout);
         var selected=preferred??modes.FirstOrDefault();
         if(_box==null||selected==null||!modes.Contains(selected))throw new InvalidOperationException(UiLanguage.Text("所选档位目前无法在双端使用。","The selected mode is no longer available on both displays."));
-        _desiredConnection=false;
+        ClearLegacyConnection();
         if(_box.StreamProfile is not null&&(_box.Layout!=layout||_box.StreamProfile!=selected.ForReceiver(applyInfo,overlay)||port!=0&&!_capture.IsReady(layout)))await client.Stop(cancellation);
         try
         {
@@ -1522,13 +1637,14 @@ sealed partial class MainWindow : Form
                     try { await ApplyUnifiedTopologyAsync(null,[],cancellation); }
                     catch(InvalidOperationException) { }
                 }
-                _desiredConnection=false;
+                ClearLegacyConnection();
             }
             if(receiver is not null)await _capture.EnsureStarted(layout,client.Address,cancellation);
             await client.Presence("online",cancellation);
             if(receiver is not null)await _capture.Pairing.Ensure(client,client.Address,receiver.DeviceId,cancellation);
             _box=await client.Status(cancellation);
-            await client.Apply(_box.DisplayGeneration,selected,layout,port,cancellation,overlay,applyInfo);
+            _legacyPlaybackPending=await DeferPlaybackForPrivacy();
+            if(!_legacyPlaybackPending)await client.Apply(_box.DisplayGeneration,selected,layout,port,cancellation,overlay,applyInfo);
         }
         catch
         {
@@ -1540,12 +1656,14 @@ sealed partial class MainWindow : Form
             throw;
         }
         _recovery.Reset();
-        _desiredProfile=selected;_desiredLayout=layout;_desiredVideoPort=port;_desiredConnection=true;await RefreshBox();
+        _legacyCaptureOwner = port != 0 ? client : null;
+        _desiredProfile=selected;_desiredLayout=layout;_desiredVideoPort=port;_desiredConnection=true;SyncPrivacyMonitorTimer();await RefreshBox();
     }
 
     readonly SemaphoreSlim _virtualDisplaySetupLock=new(1,1);
 
-    async Task ConnectOutputs(BoxClient client,BoxStatus initial,ReceiverPreferences preferences,bool exact,bool allowElevation,CancellationToken cancellation=default,bool skipTrim=false)
+    // Already inside a session. This includes sign-in, wake, update and layout recovery.
+    async Task ConnectOutputs(BoxClient client,BoxStatus initial,ReceiverPreferences preferences,bool exact,CancellationToken cancellation=default,bool skipTrim=false)
     {
         var selected=preferences.Eligible(initial);
         var local=selected.Length;
@@ -1558,32 +1676,13 @@ sealed partial class MainWindow : Form
         try
         {
             cancellation.ThrowIfCancellationRequested();
-            if(!allowElevation && existing.Count<needed)DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),false);
             await client.ClaimRegions(initial,selected,cancellation);
             if(SetupPayload.Bundled)await _setup.EnsureCapture();
             cancellation.ThrowIfCancellationRequested();
             await _virtualDisplaySetupLock.WaitAsync(cancellation);
             try
             {
-                if(allowElevation)await WindowsDisplay.EnsurePhysicalPrimary();
-                else if(WindowsDisplay.VirtualPrimary())throw WindowsDisplay.PrimaryUnavailable();
-                if(WindowsDisplay.FindVirtualDisplays().Count<needed)
-                {
-                    if(!allowElevation)
-                    {
-                        WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
-                        MultiDisplay.InvalidateTopologyCache();
-                        if(WindowsDisplay.FindVirtualDisplays().Count<needed)
-                            throw new InvalidOperationException(Text("正在等待 Windows 启用虚拟屏。", "Waiting for Windows to activate the virtual displays."));
-                    }
-                    else
-                    {
-                        SetStatus(()=>Text($"正在分配 {needed} 块虚拟屏。", $"Allocating {needed} virtual displays."));
-                        if(!WindowsDisplay.HasInstalledDriver())await _setup.Prepare(extend:false,installDriver:true);
-                        cancellation.ThrowIfCancellationRequested();
-                        await ConfigureVirtualDisplays(needed,cancellation,preferredPaths,ExactVirtualModes(selected));
-                    }
-                }
+                await PrepareConnectDisplays(needed,[],preferredPaths,allowElevation:false,confirmElevation:false,cancellation);
                 _reservations.TrackEnabled(existing);
             }
             finally { _virtualDisplaySetupLock.Release(); }
@@ -1600,43 +1699,7 @@ sealed partial class MainWindow : Form
             if(split is not null && preferences.RequestedSplit(ready) is null)throw new BoxRequestException("DISPLAY_CHANGED");
             var requiresRegionMode=split is not null || preferences.Eligible(ready).Any(item=>item.RegionId!=null);
             exact|=requiresRegionMode;
-            if(exact)
-            {
-                await _virtualDisplaySetupLock.WaitAsync(cancellation);
-                var reconfigured=false;
-                try
-                {
-                    var current=preferences.Eligible(ready);
-                    var desired=ExactVirtualModes(current);
-                    var modeSets=WindowsDisplay.FindVirtualDisplays().Select(WindowsDisplay.Modes).ToArray();
-                    var missing=desired.Distinct().Where(mode=>!modeSets.Any(modes=>
-                        modes.Any(candidate=>Profiles.Supports(candidate,new Profile(mode.Width,mode.Height,(int)Math.Round(mode.Rate),0))))).ToArray();
-                    if(missing.Length>0&&allowElevation)
-                    {
-                        SetStatus(()=>Text("正在为所选显示器添加分辨率。虚拟屏会短暂重连。", "Preparing resolutions for the selected displays. Virtual displays will reconnect briefly."));
-                        await DriverSetup.RequestVirtualDisplays(needed,missing,cancellation:cancellation);
-                        cancellation.ThrowIfCancellationRequested();
-                        var deadline=Stopwatch.StartNew();
-                        do
-                        {
-                            WindowsDisplay.TryEnableVirtualDisplays(needed,preferredPaths);
-                            if(WindowsDisplay.FindVirtualDisplays().Count>=needed)break;
-                            await Task.Delay(400,cancellation);
-                        }while(deadline.Elapsed<TimeSpan.FromSeconds(12));
-                        MultiDisplay.InvalidateTopologyCache();
-                        reconfigured=true;
-                    }
-                    else if(missing.Length>0&&requiresRegionMode)
-                        throw new InvalidOperationException(Text("需要在屏桥中连接一次，为分区添加准确的虚拟屏分辨率。", "Connect once in ScreenBridge to prepare the exact virtual display modes for these regions."));
-                }
-                finally { _virtualDisplaySetupLock.Release(); }
-                if(reconfigured)
-                {
-                    ready=await client.Status(cancellation);
-                    VerifySelectedRegions(initial,ready,preferences);
-                }
-            }
-            if(split is not null && preferences.RequestedSplit(ready) is null)throw new BoxRequestException("DISPLAY_CHANGED");
+            if(exact) RequirePreparedModes(ExactVirtualModes(preferences.Eligible(ready)));
             if(requiresRegionMode)
             {
                 var outputs=preferences.Eligible(ready);
@@ -1679,34 +1742,42 @@ sealed partial class MainWindow : Form
         .Select(DisplayLayoutPlan.ExactProfile).OfType<Profile>()
         .Select(profile=>new Mode(profile.Width,profile.Height,profile.Fps)).Distinct().ToArray();
 
-    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation,IReadOnlyList<string>? preferredMonitorPaths=null, Mode[]? connectionModes=null)
+    static Mode[] MissingVirtualModes(Mode[] desired)
+    {
+        if (desired.Length == 0) return [];
+        var available = WindowsDisplay.FindVirtualDisplays(false).SelectMany(WindowsDisplay.Modes).ToArray();
+        return MissingVirtualModes(desired, available);
+    }
+
+    internal static Mode[] MissingVirtualModes(Mode[] desired, Mode[] available) => desired.Where(mode =>
+        !available.Any(candidate => Profiles.Supports(candidate, new Profile(mode.Width, mode.Height, (int)Math.Round(mode.Rate), 0))))
+        .Distinct().ToArray();
+
+    static void RequirePreparedModes(Mode[] desired)
+    {
+        if (MissingVirtualModes(desired).Length != 0) throw DriverSetup.PreparationRequired();
+    }
+
+    // Also used by polling. This helper can only attach existing Windows display paths.
+    async Task ConfigureVirtualDisplays(int needed,CancellationToken cancellation,IReadOnlyList<string>? preferredMonitorPaths=null)
     {
         cancellation.ThrowIfCancellationRequested();
-        if(DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),interactive:connectionModes is not null))
-        {
-            SetStatus(()=>Text("正在启用虚拟显示适配器并准备所选分辨率…", "Enabling the virtual display adapter and preparing the selected modes…"));
-            await DriverSetup.RequestVirtualDisplays(needed,connectionModes,enable:true,cancellation:cancellation);
-            cancellation.ThrowIfCancellationRequested();
-            UpdateHostStatus();
-        }
+        if (WindowsDisplay.DriverStatus() != WindowsDisplay.DriverState.Ready) throw DriverSetup.PreparationRequired();
         if(WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths)){MultiDisplay.InvalidateTopologyCache();return;}
         await WindowsDisplay.EnsurePhysicalPrimary();
         for(var attempt=0;attempt<5;attempt++)
         {
             await Task.Delay(500,cancellation);
-            if(WindowsDisplay.FindVirtualDisplays().Count>=needed){MultiDisplay.InvalidateTopologyCache();return;}
+            if(WindowsDisplay.FindVirtualDisplays(false).Count>=needed ||
+                attempt is 1 or 3 && WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths))
+            {
+                MultiDisplay.InvalidateTopologyCache();
+                return;
+            }
         }
         if(VirtualDisplaySetup.ConfiguredCapacity()>=needed)
             throw new InvalidOperationException(Text("Windows 未启用全部所选扩展屏。重新点击连接可重试。", "Windows did not activate all selected displays. Select Connect to retry."));
-        cancellation.ThrowIfCancellationRequested();
-        await DriverSetup.RequestVirtualDisplays(needed,cancellation:cancellation);
-        cancellation.ThrowIfCancellationRequested();
-        var timer=Stopwatch.StartNew();
-        WindowsDisplay.TryEnableVirtualDisplays(needed,preferredMonitorPaths);
-        while(WindowsDisplay.FindVirtualDisplays().Count<needed&&timer.Elapsed<TimeSpan.FromSeconds(12))await Task.Delay(600,cancellation);
-        MultiDisplay.InvalidateTopologyCache();
-        if(WindowsDisplay.FindVirtualDisplays().Count<needed)
-            throw new InvalidOperationException(Text("驱动已配置，请在 Windows 显示设置中启用所需的扩展屏。", "The driver is configured. Enable the required extended displays in Windows Display Settings."));
+        throw DriverSetup.PreparationRequired();
     }
 
     string[] PreferredMonitorPathsFor(string? primaryDeviceId)
@@ -1880,6 +1951,11 @@ sealed partial class MainWindow : Form
         IReadOnlyDictionary<string,DisplayRect>? explicitDraft=null)
     {
         if(_cleanedUp||IsDisposed)return false;
+        if(pendingForTrigger.Count>0 && await DeferPlaybackForPrivacy())
+        {
+            _pendingLayoutApply=true;
+            return false;
+        }
         if(_windowsPower.Locked)
         {
             _pendingLayoutApply=true;

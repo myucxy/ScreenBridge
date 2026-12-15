@@ -82,18 +82,25 @@ sealed class SetupPayload(string settings)
         return actual.Equals(sha256,StringComparison.OrdinalIgnoreCase);
     }
 
-    public async Task Prepare(bool extend, bool installDriver=false, CancellationToken cancellation = default)
+    public async Task Prepare(bool extend, bool installDriver=false, CancellationToken cancellation = default,
+        int count=1, Mode[]? modes=null)
     {
         if(!OperatingSystem.IsWindowsVersionAtLeast(10,0,19045)||System.Runtime.InteropServices.RuntimeInformation.OSArchitecture!=System.Runtime.InteropServices.Architecture.X64)
             throw new InvalidOperationException(Text("请使用 Windows 10 22H2 或 Windows 11 的 x64 版本。", "Use an x64 edition of Windows 10 22H2 or Windows 11."));
         cancellation.ThrowIfCancellationRequested();
         await EnsureCapture();
-        var driverMissing=(extend||installDriver)&&!WindowsDisplay.HasInstalledDriver();
+        if (extend && !installDriver && WindowsDisplay.DriverStatus() != WindowsDisplay.DriverState.Ready)
+            throw DriverSetup.PreparationRequired();
+        var driverMissing=installDriver&&!WindowsDisplay.HasInstalledDriver();
         var engine=Path.Combine(_root,"sunshine.exe");
         var serviceMissing=installDriver&&IsDefaultInstallLocation()&&!CaptureService.HasCurrentRuntime();
         if(driverMissing||serviceMissing||(installDriver&&IsDefaultInstallLocation()&&!DriverSetup.HasFirewallRules(engine)))await DriverSetup.RequestInstall(engine,driverMissing,cancellation);
-        if((extend||installDriver) && DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(),interactive:true))
-            await DriverSetup.RequestVirtualDisplays(1,enable:true,cancellation:cancellation);
+        if (installDriver)
+        {
+            var enable = DriverSetup.NeedsEnable(WindowsDisplay.DriverStatus(), interactive:true);
+            if (enable || VirtualDisplaySetup.NeedsPreparation(count, modes))
+                await DriverSetup.RequestVirtualDisplays(count, modes, enable, cancellation);
+        }
         if(extend||installDriver)await WindowsDisplay.EnsurePhysicalPrimary();
         if(extend && WindowsDisplay.FindVirtualDisplays().Count==0)
         {

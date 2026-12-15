@@ -294,10 +294,10 @@ sealed partial class ControllerWindow
             var errors=new List<string>();
             foreach(var original in targets)
             {
-                if(cancelRequested)break;
+                if(cancelRequested || elevationCancelled)break;
                 if(LatestRetry(original) is not {} command)continue;
                 pendingRetry=command;RenderDashboard();
-                try{ApplyDashboardReply(await session.SendAsync(command));}
+                try{await SendDashboardCommandAsync(session,command);}
                 catch(InvalidOperationException error){errors.Add($"{command.Address} · {error.Message}");}
                 finally{pendingRetry=null;RenderDashboard();}
             }
@@ -307,6 +307,6 @@ sealed partial class ControllerWindow
     async Task ConnectDeviceAsync()
     {
         if(selected is not {} entry || entry.Address!=receiverFilter || !inventory.TryGetValue(entry.Id,out var receiver) || windowsSession is not {} session)return;
-        await RunConnectionAsync(async()=>ApplyDashboardReply(await session.SendAsync(new DesktopCommand("connect-device",receiver.Address,receiver.Fingerprint,Generation:receiver.Generation))));
+        await RunConnectionAsync(()=>SendDashboardCommandAsync(session,new DesktopCommand("connect-device",receiver.Address,receiver.Fingerprint,Generation:receiver.Generation)));
     }
 }

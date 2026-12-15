@@ -137,7 +137,14 @@ sealed partial class ControllerWindow
     async Task SendDashboardAsync(string action, string? address = null, string? fingerprint = null, string? rowKey = null, bool? value = null)
     {
         if (windowsSession is not { } session) return;
-        ApplyDashboardReply(await session.SendAsync(new DesktopCommand(action, address, fingerprint, RowKey: rowKey, Value: value)));
+        await SendDashboardCommandAsync(session, new DesktopCommand(action, address, fingerprint, RowKey: rowKey, Value: value));
+    }
+
+    async Task SendDashboardCommandAsync(WindowsSession session, DesktopCommand command)
+    {
+        var reply = command.IsInteractiveConnect ? await SendConnectAsync(command, request => session.SendAsync(request))
+            : await session.SendAsync(command);
+        if (reply != null) ApplyDashboardReply(reply);
     }
 
     async Task ConnectDashboardAsync()
@@ -168,6 +175,8 @@ sealed partial class ControllerWindow
     async Task RunConnectionAsync(Func<Task> action)
     {
         if(operation!=null || connectingPlan)return;
+        var previousStatus = dashboardStatus.Text;
+        var previousFocus = FocusManager?.GetFocusedElement();
         connectingPlan=true;cancelRequested=false;
         var initialStatus=T("正在连接，等待接收端确认画面…","Connecting, waiting for playback confirmation…");
         dashboardStatus.Text=initialStatus;
@@ -175,7 +184,8 @@ sealed partial class ControllerWindow
         finally
         {
             connectingPlan = cancelRequested = false;
-            var status = dashboardStatus.Text == initialStatus ? null : dashboardStatus.Text;
+            var cancelled = elevationCancelled;
+            var status = dashboardStatus.Text == initialStatus ? (cancelled ? previousStatus : null) : dashboardStatus.Text;
             var focusFailed = false;
             if(focusAfterConnection && !closing)
             {
@@ -187,13 +197,19 @@ sealed partial class ControllerWindow
             }
             var postFocusStatus = focusFailed ? dashboardStatus.Text : status;
             RenderDashboard();
-            if (!string.IsNullOrEmpty(postFocusStatus)) dashboardStatus.Text = postFocusStatus;
+            if (cancelled || !string.IsNullOrEmpty(postFocusStatus)) dashboardStatus.Text = postFocusStatus;
+            if (cancelled && !closing) previousFocus?.Focus();
         }
     }
 
     void ApplyDashboardReply(DesktopReply reply)
     {
         if (reply.Dashboard is { } snapshot) dashboard = snapshot;
+        if (settingsPage != null && desktopSettings is { } settings && reply.Dashboard?.CanChangeGpu is bool idle && idle != settings.CanChangeGpu)
+        {
+            desktopSettings = settings with { CanChangeGpu = idle };
+            if (settingsTab == 1) RenderSettings();
+        }
         if (reply.Receivers is { } records)
         {
             var valid = records.Select(item => item.Fingerprint).ToHashSet(StringComparer.OrdinalIgnoreCase);

@@ -3,9 +3,432 @@ using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Xml.Linq;
 
 var processEntry = System.Diagnostics.Stopwatch.GetTimestamp();
 Console.OutputEncoding=Encoding.UTF8;
+
+if (args is ["--gpu-inventory"])
+{
+    var hardware = HostGpuPolicy.Read();
+    foreach (var a in hardware) Console.WriteLine($"{a.Name} ({a.VendorId}:{a.DeviceId}) {a.DedicatedMiB} MiB {a.Kind}, H.264 MFT={a.HasHardwareEncoder}, unique={a.UniqueName}");
+    Console.WriteLine($"Auto = {HostGpuPolicy.Resolve("auto", hardware) ?? "driver default"}");
+    return;
+}
+
+if (args is ["--gpu-policy"])
+{
+    TestGpuPolicy();
+    TestGpuMaintenance();
+    return;
+}
+
+if (args is ["--connect-preparation"])
+{
+    await TestConnectPreparation();
+    return;
+}
+
+if (args is ["--hold-test-display-session", var sessionTestId] && Guid.TryParseExact(sessionTestId, "N", out _))
+{
+    var name = @"Global\ScreenBridgeConnectTest-" + sessionTestId;
+    using var session = DisplayMaintenance.TryEnter(name, name + "-maintenance");
+    Console.WriteLine(session != null ? "ready" : "failed");
+    await Console.In.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(30));
+    return;
+}
+
+static async Task TestConnectPreparation()
+{
+    var originalLanguage = UiLanguage.Current;
+    var custom = new Mode(960,1080,60);
+    var second = new Mode(1280,1440,45);
+    Mode[] desired = [new(1920,1080,60), custom, second, custom];
+    Mode[] Missing(Mode[] modes) => MainWindow.MissingVirtualModes(modes, [new(1920,1080,59)]);
+    var ready = WindowsDisplay.DriverState.Ready;
+    var activated = false;
+    var requests = new List<ConnectDisplayPreparation>();
+    var authorization = new ConnectDisplayAuthorization();
+    var starts = 0;
+    var idle = true;
+    var command = new DesktopCommand("connect-plan");
+    Task<DesktopReply> Send(ConnectDisplayPreparation need, bool confirm = false, bool allow = true, Func<bool>? check = null) =>
+        MainWindow.DispatchDesktopAction(command with { ConfirmElevation = confirm }, async request =>
+        {
+            await authorization.RunAsync(need, allow, request.ConfirmElevation, _ => Task.FromResult(check?.Invoke() ?? idle),
+                setup => { requests.Add(setup); return Task.CompletedTask; }, CancellationToken.None);
+            starts++;
+            return new DesktopReply();
+        });
+    async Task Busy(ConnectDisplayPreparation need, bool confirm, Func<bool>? check = null)
+    {
+        try { await Send(need, confirm, check: check); throw new Exception("Busy connect returned a prompt or started streaming"); }
+        catch (InvalidOperationException error) when (error.Message == DisplayMaintenance.DisconnectMessage) { }
+    }
+    try
+    {
+        Require(JsonSerializer.Deserialize<DesktopCommand>("{\"Action\":\"connect\"}") is { ConfirmElevation:false } &&
+            JsonSerializer.Deserialize<DesktopReply>("{}")?.ElevationPrompt == null, "Old IPC requests must not authorize setup");
+        foreach (var action in new[] { "connect", "connect-plan", "connect-default", "connect-device", "region-connect", "retry-output",
+            "settings-apply-gpu", "list", "config-resume", "refresh-all", "region-release" })
+        {
+            await MainWindow.DispatchDesktopAction(new(action, ConfirmElevation:true), request =>
+            {
+                Require(request.ConfirmElevation == (action is "connect" or "connect-plan" or "connect-default" or "connect-device" or "region-connect" or "retry-output"),
+                    "Only interactive connections can authorize setup");
+                return Task.FromResult(new DesktopReply());
+            });
+        }
+        Require(ConnectDisplayPreparation.Inspect(ready, 2, [], () => true, () => throw new Exception("Capacity read before attachment"), Missing) == null,
+            "Attached displays must not require maintenance");
+        var capacity = ConnectDisplayPreparation.Inspect(ready, 2, [], () => { activated=true; return false; },
+            () => activated ? 1 : throw new Exception("Did not try existing paths first"), Missing)!;
+        Require(ConnectDisplayPreparation.Inspect(ready, 2, desired, () => false, () => 2,
+            _ => throw new Exception("Queried modes on unattached displays")) == null,
+            "An activation delay is not insufficient capacity or missing modes");
+        var modes = ConnectDisplayPreparation.Inspect(ready, 2, desired, () => true, () => 2, Missing)!;
+        var enable = ConnectDisplayPreparation.Inspect(WindowsDisplay.DriverState.Disabled, 1, [custom],
+            () => throw new Exception("Disabled adapter activated"), () => 1, Missing)!;
+        var install = ConnectDisplayPreparation.Inspect(WindowsDisplay.DriverState.Missing, 1, [],
+            () => throw new Exception("Missing adapter activated"), () => 0, Missing)!;
+        Require(modes.Missing.SequenceEqual([custom,second]) && enable.Missing.SequenceEqual([custom]), "Exact mode filtering or enable preparation failed");
+        foreach (var language in new[] { "zh-CN", "en" })
+        {
+            UiLanguage.Current = language;
+            foreach (var (need, reason) in new[] { (enable,"enable"), (install,"install"), (capacity,"capacity"), (modes,"modes") })
+            {
+                idle = true;
+                var reply = await Send(need);
+                var prompt = reply.ElevationPrompt ?? throw new Exception("Missing confirmation");
+                Require(reply == new DesktopReply(ElevationPrompt:prompt) && prompt.Reason == reason && prompt.Title.Length > 0 &&
+                    prompt.ConfirmText == (language == "en" ? "Authorize and continue" : "授权并继续") && prompt.Message.Contains("UAC") &&
+                    prompt.Message.Contains(language == "en" ? "reconnect" : "重连") &&
+                    JsonSerializer.Deserialize<DesktopReply>(JsonSerializer.Serialize(reply)) == reply, "Elevation prompt protocol or translation failed");
+                if (reason == "modes") Require(prompt.Message.Contains("960 × 1080 @ 60 Hz") && prompt.Message.Contains("1280 × 1440 @ 45 Hz") &&
+                    !prompt.Message.Contains("1920"), "Missing or spurious exact modes");
+                if (reason == "capacity") Require(prompt.Message.Contains('2'), "Capacity prompt omitted count");
+                idle = false; // A stream appeared while the user was reading the dialog.
+                foreach (var confirm in new[] { false,true })
+                {
+                    await Busy(need, confirm);
+                    try { await Send(need, confirm, allow:false, check:() => true); throw new Exception("Background setup allowed"); }
+                    catch (InvalidOperationException error) when (error.Message == DriverSetup.PreparationRequired().Message) { }
+                }
+                Require(requests.Count == 0 && starts == 0, "Unconfirmed, background or busy preparation had side effects");
+            }
+        }
+        var id = Guid.NewGuid().ToString("N");
+        var name = @"Global\ScreenBridgeConnectTest-" + id;
+        bool CrossProcessIdle() { using var guard = DisplayMaintenance.TryEnter(name + "-maintenance", name); return guard != null; }
+        var start = new System.Diagnostics.ProcessStartInfo(Environment.ProcessPath!)
+            { UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardInput=true, CreateNoWindow=true };
+        if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet",StringComparison.OrdinalIgnoreCase))
+            start.ArgumentList.Add(System.Reflection.Assembly.GetExecutingAssembly().Location);
+        start.ArgumentList.Add("--hold-test-display-session");
+        start.ArgumentList.Add(id);
+        using (var child = System.Diagnostics.Process.Start(start)!)
+        {
+            try
+            {
+                Require(await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)) == "ready", "Test session did not start");
+                await Busy(modes, false, CrossProcessIdle);
+                await Busy(capacity, true, CrossProcessIdle);
+            }
+            finally { child.StandardInput.Close(); await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10)); }
+        }
+        Require(requests.Count == 0 && starts == 0 && CrossProcessIdle(), "Cross-process guard failed or leaked");
+        idle = true;
+        await Send(modes);
+        try { await Send(install, confirm:true); throw new Exception("Mode approval permitted driver installation"); }
+        catch (InvalidOperationException error) when (error.Message.Contains("changed")) { }
+        foreach (var need in new[] { install,enable,capacity,modes })
+        {
+            await Send(need);
+            await Send(need, confirm:true);
+            try { await Send(need, confirm:true); throw new Exception("Authorization was reusable"); }
+            catch (InvalidOperationException error) when (error.Message.Contains("changed")) { }
+        }
+        Require(requests.SequenceEqual([install,enable,capacity,modes]) && starts == 4, "Authorized setup must run once before connecting");
+
+        const string gpuXml = "<gpu><friendlyname>Intel(R) UHD Graphics 620</friendlyname></gpu>";
+        var document = XDocument.Parse($"<vdd_settings><monitors><count>1</count></monitors>{gpuXml}<resolutions/></vdd_settings>",LoadOptions.PreserveWhitespace);
+        var gpu = document.Root!.Element("gpu")!;
+        VirtualDisplaySetup.Apply(document, 2, modes.Missing);
+        VirtualDisplaySetup.Apply(document, 1, [custom]);
+        Require(ReferenceEquals(document.Root.Elements("gpu").Single(), gpu) && gpu.ToString(SaveOptions.DisableFormatting) == gpuXml &&
+            (int?)document.Descendants("count").Single() == 2 && document.Descendants("resolution").Count() == 3,
+            "Display preparation changed the render GPU or lost capacity/modes");
+        Console.WriteLine("Passed: Connect install/enable/capacity/modes, zh/en IPC, confirmation replay, busy and cross-process guards, silent recovery and GPU preservation.");
+    }
+    finally { UiLanguage.Current = originalLanguage; }
+}
+
+static void TestGpuPolicy()
+{
+    const string intel = "Intel(R) UHD Graphics 620", amd = "Radeon (TM) 535";
+    static DxgiInventory.Adapter Gpu(string name, string vendor, string device, ulong memory, string luid = "1") =>
+        new() { Name = name, VendorId = vendor, DeviceId = device, DedicatedMiB = memory, Luid = luid };
+    var uhd = Gpu(intel,"8086","3EA0",128);
+    var radeon = Gpu(amd,"1002","6900",2038);
+    var mx = Gpu("MX250","10DE","1D13",2048);
+    var rtx = Gpu("RTX","10DE","1234",8192);
+    var apu = Gpu("AMD APU","1002","1111",512);
+    var arc = Gpu("Arc","8086","2222",4096);
+    var rx = Gpu("RX","1002","3333",4096);
+    var software = Gpu("Software","1414","008C",16384);
+    software.Software = true;
+    var duplicate = Gpu(intel, "8086", "3EA0",128,"2");
+    var inventory = HostGpuPolicy.Classify([uhd, duplicate, radeon, software], ["8086", "1414"]);
+    Require(inventory is [{ Name:intel, Kind:HostGpuKind.Integrated, UniqueName:true, HasHardwareEncoder:true },
+        { Name:amd, Kind:HostGpuKind.Discrete, UniqueName:true, HasHardwareEncoder:false }], "Duplicate LUID, software or vendor matching error");
+    Require(HostGpuPolicy.RecommendAutoRenderGpu(inventory)?.Name == intel && HostGpuPolicy.Resolve("discrete", inventory) == amd &&
+        HostGpuPolicy.FreshInstallPreference(inventory) == intel, "Radeon 535 must yield to Quick Sync unless explicitly requested");
+    var both = HostGpuPolicy.Classify([uhd,rtx], ["8086","10de"]);
+    Require(HostGpuPolicy.Resolve("auto", both) == rtx.Name && HostGpuPolicy.Resolve("integrated", both) == intel &&
+        HostGpuPolicy.Resolve("discrete", both) == rtx.Name && HostGpuPolicy.Resolve("default", both) == null &&
+        HostGpuPolicy.FreshInstallPreference(both) == null, "Manual integrated override or normal discrete default failed");
+    Require(HostGpuPolicy.Resolve("auto", HostGpuPolicy.Classify([mx,uhd], ["8086"])) == intel &&
+        HostGpuPolicy.Resolve("auto", HostGpuPolicy.Classify([uhd,rtx], [])) == null && HostGpuPolicy.Resolve("auto", []) == null,
+        "Missing hardware encoder must fall back to integrated or driver default");
+    foreach (var single in new[] { uhd, rtx, arc, rx, apu })
+    {
+        var one = HostGpuPolicy.Classify([single], [single.VendorId]);
+        Require(HostGpuPolicy.Resolve("auto", one) == single.Name && HostGpuPolicy.FreshInstallPreference(one) == null &&
+            one.Single().Kind == (single == apu || single == uhd ? HostGpuKind.Integrated : HostGpuKind.Discrete), "Single GPU classification or seeding failed");
+    }
+    var boundary = HostGpuPolicy.Classify([Gpu("NVIDIA","10de","0011",64),Gpu("AMD","1002","1111",513),Gpu("Intel","8086","2222",512)], []);
+    Require(boundary.Select(g => g.Kind).SequenceEqual([HostGpuKind.Discrete,HostGpuKind.Discrete,HostGpuKind.Integrated]), "512 MiB boundary or NVIDIA classification failed");
+    var multiple = HostGpuPolicy.Classify([apu,uhd,rtx,rx,arc], ["8086","1002"]);
+    var tied = HostGpuPolicy.Classify([rx,arc], ["8086"]);
+    Require(HostGpuPolicy.FreshInstallPreference(tied) == null && HostGpuPolicy.FreshInstallPreference(tied.Reverse().ToArray()) == null,
+        "Equal max VRAM must not depend on enumeration order when seeding");
+    Require(HostGpuPolicy.Resolve("auto", multiple) == "Arc" && HostGpuPolicy.Resolve("discrete", multiple.Reverse().ToArray()) == "Arc" &&
+        HostGpuPolicy.Resolve("integrated", multiple) == apu.Name && HostGpuPolicy.Resolve("integrated", HostGpuPolicy.Classify([apu,uhd], ["8086"])) == intel &&
+        HostGpuPolicy.Resolve("auto", HostGpuPolicy.Classify([arc,rtx,rx], ["10DE","1002","8086"])) == rtx.Name, "GPU ranking must prefer hardware, then VRAM and stable names");
+    var ambiguous = HostGpuPolicy.Classify([uhd, Gpu(intel.ToLowerInvariant(), "8086", "FFFF", 4096)], ["8086"]);
+    Require(ambiguous.Length == 2 && ambiguous.All(a => !a.UniqueName) && HostGpuPolicy.Resolve("auto", ambiguous) == null &&
+        HostGpuPolicy.Resolve("integrated", ambiguous) == null, "A case-insensitive name collision must not select a device");
+    var invalid = HostGpuPolicy.Classify([Gpu(" Intel ","8086","3EA0",128),Gpu("GPU\u0001","10DE","2222",4096)], ["8086","10DE"]);
+    Require(invalid.All(a => a.UniqueName && !a.Selectable) && HostGpuPolicy.RecommendAutoRenderGpu(invalid) == null &&
+        HostGpuPolicy.Resolve("discrete", invalid) == null && HostGpuPolicy.FreshInstallPreference(invalid) == null,
+        "Invalid DXGI names must be excluded before recommendation or selection");
+    uhd.Outputs.Add("DISPLAY43");
+    Require(WindowsDisplay.OutputOwner([duplicate,uhd], "display43") == intel, "Ownership lost during LUID deduplication");
+    duplicate.Outputs.Add("DISPLAY43");
+    Require(WindowsDisplay.OutputOwner([duplicate,uhd], "DISPLAY43") == null, "Ambiguous output must remain unknown");
+    Require(HardwareEncoders.VendorId("VEN_8086") == "8086" && HardwareEncoders.VendorId("ven_10de") == "10DE" &&
+        HardwareEncoders.VendorId("VEN_1002") == "1002" && new string?[] { null,"8086","VEN_1G02","VEN_80860"," VEN_8086" }.All(v => HardwareEncoders.VendorId(v) == null),
+        "Invalid hardware vendor attribute parsing");
+    Require(MainWindow.ResolveConfirmedGpu("integrated", intel, both) == intel && MainWindow.ResolveConfirmedGpu("default", null, both) == null,
+        "PC-local confirmed selection lost");
+    foreach (var (mode, expected) in new (string,string?)[] { ("auto", intel), ("default", intel), ("integrated", null), ("discrete", amd) })
+    {
+        try { MainWindow.ResolveConfirmedGpu(mode, expected, both); throw new Exception("Stale or invalid confirmation accepted"); }
+        catch (InvalidOperationException) { }
+    }
+    var command = new DesktopCommand("settings-apply-gpu", Name:"auto", Value:true, ExpectedGpu:rtx.Name);
+    Require(JsonSerializer.Deserialize<DesktopCommand>(JsonSerializer.Serialize(command)) == command && DesktopCommandTimeout.Seconds(command.Action) >= 95,
+        "GPU confirmation did not survive IPC or maintenance timeout too short");
+    Console.WriteLine("Passed: render GPU classification, H.264 vendor matching, LUID deduplication, ambiguous names, auto/manual ranking, setup seed and IPC confirmation.");
+}
+
+static void TestGpuMaintenance()
+{
+    const string original = "<vdd_settings><monitors><count>5</count></monitors><global><other/></global><resolutions><resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution></resolutions></vdd_settings>";
+    var document = XDocument.Parse(original);
+    var root = document.Root!;
+    VirtualDisplaySetup.ApplyGpuPreference(document, "Intel & GPU <1>");
+    Require(XDocument.Parse(document.ToString()).Root!.Element("gpu")?.Element("friendlyname")?.Value == "Intel & GPU <1>", "XML escape or add failed");
+    VirtualDisplaySetup.ApplyGpuPreference(document, "Radeon");
+    Require(root.Elements("gpu").Single().Element("friendlyname")?.Value == "Radeon", "GPU update failed");
+    root.Add(new XElement("gpu"), new XElement("gpu", new XElement("friendlyname", "duplicate")));
+    VirtualDisplaySetup.ApplyGpuPreference(document, new string('x',128));
+    Require(root.Elements("gpu").Single().Element("friendlyname")?.Value.Length == 128, "Duplicate GPU entries or boundary length failed");
+    foreach (var bad in new[] { "", " ", " padded", "trailing ", "\u3000name", "x\ty", "x\ny", "x\0", "x\u007f", new string('x',129) })
+    {
+        var before = document.ToString();
+        try { VirtualDisplaySetup.ApplyGpuPreference(document,bad); throw new Exception("Invalid GPU name accepted"); }
+        catch (ArgumentException) { }
+        Require(document.ToString() == before, "Validation mutated existing GPU preference");
+    }
+    VirtualDisplaySetup.ApplyGpuPreference(document, null);
+    VirtualDisplaySetup.ApplyGpuPreference(document, null);
+    Require(XNode.DeepEquals(XDocument.Parse(original), document), "Default must remove only GPU elements and preserve modes and monitors");
+    try { VirtualDisplaySetup.ApplyGpuPreference(XDocument.Parse("<other/>"), null); throw new Exception("Unexpected driver document accepted"); }
+    catch (InvalidDataException) { }
+    Require(VirtualDisplaySetup.CheckedSettingsPath("relative") == null && VirtualDisplaySetup.CheckedSettingsPath(@"\\server\share") == null, "Non-local configuration allowed");
+    var folder = Directory.CreateTempSubdirectory("screenbridge-gpu-transaction-");
+    try
+    {
+        var path = Path.Combine(folder.FullName, "vdd_settings.xml");
+        File.WriteAllText(path, original);
+        VirtualDisplaySetup.ApplyGpuPreference(document, "Test GPU");
+        int restores = 0;
+        bool Restore() { restores++; return File.ReadAllText(path) == original; }
+        foreach (var result in new[] { 1460, 3010, VirtualDisplaySetup.DeviceChanged, -1 })
+        {
+            var exit = VirtualDisplaySetup.ReplaceAndApply(path, document, () => result < 0 ? throw WindowsDisplay.PrimaryUnavailable() : result,
+                Restore, gpuOnly:true);
+            Require(exit == VirtualDisplaySetup.GpuFailed && File.ReadAllText(path) == original, "Restart/primary failure must restore exact XML before rollback");
+        }
+        Require(restores == 4 && VirtualDisplaySetup.ReplaceAndApply(path, document, () => 13, () => false, gpuOnly:true) == VirtualDisplaySetup.GpuRestoreFailed,
+            "Rollback failure must be distinguished");
+        Require(VirtualDisplaySetup.ReplaceAndApply(path, document, () => 0, Restore, gpuOnly:true) == 0 && restores == 4 &&
+            WindowsDisplay.ReadGpuPreference(path) == "Test GPU" && folder.GetFiles("*.bak").Length == 5 && folder.GetFiles("*.bak").All(b => File.ReadAllText(b.FullName) == original) &&
+            folder.GetFiles("*.tmp").Length == 0, "Successful transaction did not preserve backups or remove temporary data");
+    }
+    finally { folder.Delete(true); }
+
+    var panel = new DisplayInfo("DP-1", 0, 0, new Mode(1920,1080,60), []);
+    var idle = new BoxStatus("id", 1, "paused", panel, null, null, null, true, null, null);
+    Require(MainWindow.CanChangeGpu(false,false,false,[idle]) && !MainWindow.CanChangeGpu(true,false,false,[]) &&
+        !MainWindow.CanChangeGpu(false,true,false,[]) && !MainWindow.CanChangeGpu(false,false,true,[]) &&
+        !MainWindow.CanChangeGpu(false,false,false,[idle with { StreamProfile = Profiles.Baseline }]), "Active stream, legacy or lease gate failed");
+    foreach (var state in new[] { "streaming", "placing", "starting", "rendering_unverified", "in_use", "video_pairing" })
+        Require(!MainWindow.CanChangeGpu(false,false,false,[idle, idle with { Outputs=[new("DP-1",state)] }]), "A secondary receiver bypassed the idle gate");
+    foreach (var usage in new[] { "owned", "shared", "busy" })
+        Require(!MainWindow.CanChangeGpu(false,false,false,[idle with { Usage=usage }]), "A live lease bypassed the idle gate");
+    Require(!MainWindow.CanChangeGpu(false,false,false,[idle with { Outputs=[new("DP-1","paused",Profiles.Baseline)] }]),
+        "An output retaining a stream profile bypassed the idle gate");
+    var sessions = @"Global\ScreenBridgeTest-" + Guid.NewGuid().ToString("N");
+    var maintenance = sessions + "-maintenance";
+    using (var first = DisplayMaintenance.TryEnter(sessions, maintenance))
+    using (var second = DisplayMaintenance.TryEnter(sessions, maintenance))
+    {
+        Require(first != null && second != null && DisplayMaintenance.TryEnter(maintenance, sessions) == null, "Maintenance admitted while streaming");
+        first!.Dispose();
+        Require(DisplayMaintenance.TryEnter(maintenance, sessions) == null, "One stream disconnect released a second stream's guard");
+    }
+    using (var writer = DisplayMaintenance.TryEnter(maintenance, sessions))
+        Require(writer != null && DisplayMaintenance.TryEnter(sessions, maintenance) == null, "Session admitted during driver maintenance");
+    var pending = sessions + "-uac";
+    var paths = sessions + "-paths";
+    using (var attachment = DisplayMaintenance.TryEnter(paths,maintenance,pending))
+        Require(attachment != null && DisplayMaintenance.TryEnter(maintenance,sessions,paths) == null &&
+            DisplayMaintenance.TryEnter(pending,sessions,paths) == null, "Path activation did not exclude setup");
+    using (var standalone = DisplayMaintenance.TryEnter(maintenance,sessions,paths))
+        Require(standalone != null && DisplayMaintenance.TryEnter(pending,true,sessions,paths,maintenance) == null,
+            "A standalone maintenance writer did not block UAC");
+    using (var approval = DisplayMaintenance.TryEnter(pending,true,sessions,paths,maintenance))
+    using (var helper = DisplayMaintenance.TryEnter(maintenance,sessions,paths))
+        Require(approval != null && helper != null && DisplayMaintenance.TryEnter(pending,true,sessions,paths) == null &&
+            DisplayMaintenance.TryEnter(sessions,maintenance,pending) == null &&
+            DisplayMaintenance.TryEnter(paths,maintenance,pending) == null, "Session or path activation raced UAC");
+    Console.WriteLine("Passed: GPU XML validation, preserved display modes, backup, simulated restart and physical primary rollback, active stream and lease guards.");
+}
+
+if (args is ["--host-capture-diagnostics"])
+{
+    await TestHostCaptureDiagnostics();
+    return;
+}
+
+static async Task TestHostCaptureDiagnostics()
+{
+    const string name = "Wyse-test";
+    const string start = "[2026-12-13 22:00:33.738]: Info: config: 'sunshine_name' = Wyse-test\n";
+    const string other = "Info: config: 'sunshine_name' = Wyse-test-old\n";
+    const string intel = "Device Description : Intel(R) UHD Graphics 620\nDevice Vendor ID   : 0x00008086\n";
+    const string qsv = "[2026-12-13 22:00:43.412]: Info: Found H.264 encoder: h264_qsv [quicksync]\n";
+    const string software = "Info: Found H.264 encoder: libx264 [software]\n";
+    static HostCaptureDiagnostics? Parse(string text, ManagedCapture.VideoStartup expected = ManagedCapture.VideoStartup.Ready)
+    {
+        var result = ManagedCapture.ReadVideoStartup(new StringReader(text), name, out var capture);
+        Require(result == expected && (result == ManagedCapture.VideoStartup.Ready || capture == null), "Unexpected readiness or diagnostics");
+        return capture;
+    }
+    var hardware = Parse(start + intel + qsv + "Info: Found HEVC encoder: hevc_qsv [quicksync]\nInfo: Found AV1 encoder: av1_qsv [quicksync]\n");
+    Require(hardware == new HostCaptureDiagnostics("h264_qsv", "Intel(R) UHD Graphics 620", false, "VRAM", "0x00008086", "hevc_qsv", "av1_qsv"),
+        "QSV selection or optional codecs missing");
+    foreach (var (encoder, driver, gpu) in new[] { ("h264_nvenc", "nvenc", "NVIDIA RTX"), ("h264_amf", "amdvce", "AMD Radeon"),
+        ("h264_amf", "amf", "AMD Radeon"), ("h264_mf", "mediafoundation", "Qualcomm") })
+    {
+        var result = Parse(start + $"Device Description : {gpu}\nInfo: Found H.264 encoder: {encoder} [{driver}]\nInfo: Found HEVC encoder: hevc_qsv [quicksync]\n");
+        Require(result == new HostCaptureDiagnostics(encoder, gpu, false, "VRAM"), $"Invalid {driver} path or mixed codec backends");
+    }
+    var fallback = Parse(start + intel + "Info: Creating encoder [h264_amf]\nInfo: Trying encoder [software]\n" +
+        "Device Description : Radeon (TM) 535\nDevice Vendor ID   : 0x00001002\n" + software + intel);
+    Require(fallback == new HostCaptureDiagnostics("libx264", "Radeon (TM) 535", true, "RAM", "0x00001002"), "Failed probe or later device overwrote software selection");
+    Require(Parse(other + intel + qsv + start + software) is { SoftwareFallback:true, Adapter:null, VendorId:null } &&
+        Parse(start + intel + qsv + start + software) is { SoftwareFallback:true, Adapter:null } &&
+        Parse(start + intel + "Info: Trying encoder [software]\n" + software) is { Adapter:null } &&
+        Parse(start + "Device Description : \nDevice Vendor ID : invalid\n" + qsv) is { Adapter:null, VendorId:null }, "Stale adapter escaped a worker or probe boundary");
+    const string custom = "Found H.264 encoder: custom_enc [custom]\n";
+    Require(Parse(start + custom) == null && Parse(start + intel + qsv + custom + "Found HEVC encoder: hevc_qsv [quicksync]") == null &&
+        Parse(start + "Found H.264 encoder: Custom-Enc.2 [Vendor-beta]") == null &&
+        Parse(start + "Found H.264 encoder: libx264 [nvenc]") == null,
+        "An unknown encoder pair must be ready without publishing or retaining host diagnostics");
+    foreach (var partial in new[] { "", intel + qsv, other + qsv, start + intel + other + software, start + qsv + other,
+        start + qsv + start, start + qsv + "Info: Sunshine version: new\n", start + "Info: Creating encoder [h264_qsv]",
+        start + "Found H.264 encoder:", start + "Info: Found H.264 encoder: h264_qsv [quick",
+        start + "Found HEVC encoder: hevc_nvenc [nvenc]", start + "noise Found H.264 encoder: libx264 [software]" })
+        Parse(partial, ManagedCapture.VideoStartup.Pending);
+    Parse(start + "DuplicateOutput 0x887A0022\n" + other + start + "Video failed to find working encoder", ManagedCapture.VideoStartup.EncoderUnavailable);
+
+    var local = new DesktopOutput("DP1", "streaming", null, false);
+    foreach (var state in new[] { "streaming", "rendering_unverified", "starting", "placing" })
+    foreach (var online in new[] { false, true })
+    foreach (var owned in new[] { false, true })
+    foreach (var occupied in new[] { false, true })
+    {
+        var output = local with { State=state, Local=owned, Occupied=occupied };
+        var allowed = online && owned && !occupied;
+        var projected = output.WithCapture(online, hardware);
+        Require(JsonSerializer.Deserialize<DesktopOutput>(JsonSerializer.Serialize(projected)) == projected &&
+            projected.HostCapture == (allowed ? hardware : null) && (output with { HostCapture=hardware }).VisibleCapture(online) == projected.HostCapture,
+            "Desktop IPC or receiver visibility gate failed");
+    }
+    foreach (var state in new[] { "stopped", "idle", "waiting_host", "error", "in_use", "paused", "video_pairing", "unknown", "" })
+    {
+        var stale = local with { State=state, HostCapture=hardware };
+        Require(stale.WithCapture(true, fallback).HostCapture == null && stale.VisibleCapture(true) == null,
+            $"Inactive output '{state}' exposed host capture diagnostics");
+    }
+    Require(JsonSerializer.Deserialize<DesktopOutput>("""{"Connector":"DP1","State":"streaming","Occupied":false}""")?.HostCapture == null,
+        "Pre-diagnostics output exposed a capture");
+    var legacy = new DesktopReceiver("192.0.2.1", "test", null, "linux", true, false, [], [], null, Online:true,
+        LegacyOutput:local.WithCapture(true, fallback));
+    Require(legacy.CaptureFor(null) == fallback && legacy.CaptureFor("DP1") == fallback && legacy.CaptureFor("DP2") == null &&
+        (legacy with { Online=false }).CaptureFor(null) == null && (legacy with { Outputs=[local with { Occupied=true }] }).CaptureFor(null) == null,
+        "Legacy host diagnostics crossed a connector or offline boundary");
+    var folder = Directory.CreateTempSubdirectory("screenbridge-host-diag-");
+    try
+    {
+        var path = Path.Combine(folder.FullName, "sunshine.log");
+        using var capture = new ManagedCapture(folder.FullName);
+        File.WriteAllText(path, start + intel + qsv);
+        Require(capture.CheckVideoStartup(path, name, 0) == ManagedCapture.VideoStartup.Ready, "Startup was not cached");
+        File.Delete(path);
+        Require(capture.Diagnostics is { Encoder:"h264_qsv", CapturePath:"VRAM" }, "Polling reopened the log");
+        File.WriteAllText(path, start + custom);
+        Require(capture.CheckVideoStartup(path, name, 0) == ManagedCapture.VideoStartup.Ready && capture.Diagnostics == null,
+            "A valid custom encoder blocked startup or preserved cached QSV diagnostics");
+        capture.Stop();
+        File.WriteAllText(path, start + software);
+        Require(capture.Diagnostics == null && capture.CheckVideoStartup(path, name, 0) == ManagedCapture.VideoStartup.Pending && capture.Diagnostics == null,
+            "Stopped worker republished late diagnostics");
+        capture.CheckVideoStartup(path, name, 1, timedOut:true);
+        Require(capture.Diagnostics == null, "Timeout error classification published diagnostics without a successful handshake");
+        Require(capture.CheckVideoStartup(path, name, 1) == ManagedCapture.VideoStartup.Ready && capture.Diagnostics is { SoftwareFallback:true }, "Restart did not replace capture");
+        await capture.StopAsync();
+        Require(capture.Diagnostics == null, "Async stop retained capture");
+        var xml = Path.Combine(folder.FullName, "vdd_settings.xml");
+        Require(WindowsDisplay.ReadGpuPreference(xml) == null && !File.Exists(xml), "Missing GPU preference created a file");
+        foreach (var (input, expected) in new (string, string?)[] {
+            ("<vdd_settings/>", null), ("<vdd_settings><gpu><friendlyname> </friendlyname></gpu></vdd_settings>", null),
+            ("<vdd_settings><gpu><friendlyname>Intel(R) UHD Graphics 620</friendlyname></gpu></vdd_settings>", "Intel(R) UHD Graphics 620"),
+            ("<vdd_settings><gpu><friendlyname>default</friendlyname></gpu></vdd_settings>", "default"),
+            ("<vdd_settings><gpu><friendlyname> default </friendlyname></gpu></vdd_settings>", " default "),
+            ("<vdd_settings><gpu><friendlyname>broken", null), ("<vdd_settings><friendlyname>wrong path</friendlyname></vdd_settings>", null),
+            ("<!DOCTYPE vdd_settings [<!ENTITY gpu 'forbidden'>]><vdd_settings><gpu><friendlyname>&gpu;</friendlyname></gpu></vdd_settings>", null) })
+        {
+            File.WriteAllText(xml, input);
+            Require(WindowsDisplay.ReadGpuPreference(xml) == expected && File.ReadAllText(xml) == input, "GPU preference read changed or misclassified XML");
+        }
+    }
+    finally { folder.Delete(recursive:true); }
+    Console.WriteLine("Passed: host encoder selection, memory paths, worker isolation, cached lifetime, gated desktop IPC, legacy output and read-only GPU preference.");
+}
 
 if(args is ["--streaming-performance"])
 {
@@ -19,6 +442,22 @@ static void TestStreamingPerformance()
     try
     {
         Require(StreamingPerformanceStore.Read(perfDir.FullName) == StreamingPerformanceMode.Balanced, "Default performance mode must be Balanced");
+        var privacyFile = Path.Combine(perfDir.FullName, "privacy-screen-cover.txt");
+        Require(StreamingPerformanceStore.ReadPrivacyScreenCover(perfDir.FullName), "Privacy cover must default on");
+        File.WriteAllText(privacyFile, "broken");
+        Require(StreamingPerformanceStore.ReadPrivacyScreenCover(perfDir.FullName), "Invalid privacy preference must default on");
+        StreamingPerformanceStore.SavePrivacyScreenCover(perfDir.FullName, false);
+        Require(!StreamingPerformanceStore.ReadPrivacyScreenCover(perfDir.FullName) && File.ReadAllText(privacyFile) == "false",
+            "Disabling privacy cover must invalidate the cached default");
+        StreamingPerformanceStore.SavePrivacyScreenCover(perfDir.FullName, true);
+        Require(StreamingPerformanceStore.ReadPrivacyScreenCover(perfDir.FullName) && File.ReadAllText(privacyFile) == "true",
+            "Enabling privacy cover must persist immediately");
+        File.WriteAllText(privacyFile, "  FaLsE\r\n");
+        File.SetLastWriteTimeUtc(privacyFile, DateTime.UtcNow.AddMinutes(-1));
+        Require(!StreamingPerformanceStore.ReadPrivacyScreenCover(perfDir.FullName), "External privacy preference changes were not reloaded");
+        Require(JsonSerializer.Deserialize<DesktopSettings>("{}") is { PrivacyScreenCover: true } &&
+            JsonSerializer.Deserialize<DesktopSettings>("""{"PrivacyScreenCover":false}""") is { PrivacyScreenCover: false },
+            "Desktop settings must default to enabled for old snapshots and honor explicit opt-out");
         Require(!StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Overlay must default off");
         File.WriteAllText(Path.Combine(perfDir.FullName, "performance-overlay.txt"), "broken");
         Require(!StreamingPerformanceStore.ReadOverlay(perfDir.FullName), "Invalid overlay value must default off");
@@ -118,6 +557,7 @@ if(args is ["--check-display-driver"])
 {
     var state=WindowsDisplay.DriverStatus();
     Console.WriteLine($"driver={state} configured={VirtualDisplaySetup.ConfiguredCapacity()} active={WindowsDisplay.FindVirtualDisplays(false).Count}");
+    Console.WriteLine(WindowsDisplay.GpuSummary());
     return;
 }
 
@@ -348,6 +788,47 @@ static void TestDesktopCommandsDuringPoll()
         busy.SetValue(window, false);
         Require((bool)windowType.GetMethod("ApplyPendingDesktopFocus", fields)!.Invoke(window, null)! && ReferenceEquals(testReceiver, primary.GetValue(window)),
             "The requested receiver must become primary when the poll finishes.");
+        var inventories = (Dictionary<string,BoxStatus>)windowType.GetField("_inventories", fields)!.GetValue(window)!;
+        var worker = (ManagedCapture)windowType.GetField("_capture", fields)!.GetValue(window)!;
+        var log = Path.Combine(profile.FullName, "sunshine.log");
+        File.WriteAllText(log, "Info: config: 'sunshine_name' = Wyse-local\nDevice Description : Intel GPU\nInfo: Found H.264 encoder: h264_qsv [quicksync]\n");
+        Require(worker.CheckVideoStartup(log,"Wyse-local",0) == ManagedCapture.VideoStartup.Ready, "Legacy worker failed to cache its startup selection");
+        File.Delete(log);
+        windowType.GetField("_desiredConnection", fields)!.SetValue(window,true);
+        windowType.GetField("_desiredVideoPort", fields)!.SetValue(window,ManagedCapture.VideoPort);
+        var display = new DisplayInfo("DP1",0,0,new Mode(1920,1080,60),[]);
+        var report = new BoxStatus("mock",1,"streaming",display,Profiles.Baseline,null,null,true,null,"mirror",Outputs:[new("DP1","streaming"),new("DP2","streaming")]);
+        DesktopReceiver Project(BoxStatus state)
+        {
+            inventories[testReceiver.Address.ToString()] = state;
+            return window.ReadDesktopReceivers(new()).Single();
+        }
+        Require(Project(report).Outputs.All(o=>o.HostCapture == null), "Selection alone claimed a legacy worker");
+        Require(window.ReadDesktopDashboard().Dashboard?.CanChangeGpu == false, "Active legacy session left GPU actions enabled");
+        windowType.GetField("_legacyCaptureOwner", fields)!.SetValue(window,testReceiver);
+        Require(Project(report).CaptureMirror == true && Project(report with { Layout="outputs" }).CaptureMirror == false &&
+            Project(report with { Layout="" }).CaptureMirror == null && Project(report with { Layout=null }).CaptureMirror == null,
+            "Receiver layout must override the selected layout only when reported");
+        Require(Project(report).Outputs is [{HostCapture.Encoder:"h264_qsv"}, {HostCapture:null}] &&
+            Project(report with { Outputs=null }).CaptureFor(null)?.Adapter == "Intel GPU", "Single-display worker was lost or copied to a sibling");
+        foreach (var state in new[] { "stopped", "idle", "waiting_host", "error" })
+        {
+            var inactive = Project(report with { Outputs=[new("DP1",state)] });
+            Require(inactive.Outputs is [{HostCapture:null}] && inactive.CaptureFor(null) == null &&
+                Project(report with { State=state, Outputs=null }).CaptureFor(null) == null,
+                $"Stale legacy capture was projected for {state}");
+        }
+        foreach (var status in new[] { report with { Usage="busy" }, report with { Usage="shared" }, report with { Usage="owned" },
+            report with { Outputs=[new("DP1","in_use")] }, report with { Outputs=[new("DP1","streaming",Occupied:true)] } })
+            Require(Project(status).CaptureFor("DP1") == null, "Expired lease or occupied route exposed a legacy capture");
+        var offline = (HashSet<string>)windowType.GetField("_offlineReceivers", fields)!.GetValue(window)!;
+        offline.Add(testReceiver.Address.ToString());
+        Require(Project(report).Outputs.All(o=>o.HostCapture == null), "Offline IPC retained legacy host details");
+        windowType.GetMethod("ClearLegacyConnection", fields)!.Invoke(window, null);
+        Require(windowType.GetField("_legacyCaptureOwner", fields)!.GetValue(window) == null &&
+            windowType.GetField("_desiredConnection", fields)!.GetValue(window) is false, "Disconnect retained a legacy capture owner");
+        Project(report with { Outputs=[], State="paused", StreamProfile=null });
+        Require(window.ReadDesktopDashboard().Dashboard?.CanChangeGpu == true, "Idle PC failed to re-enable GPU maintenance");
         Console.WriteLine("Passed: dashboard focus and draft edits during polling, refresh serialization and cancellation.");
     }
     finally { profile.Delete(recursive: true); }
@@ -1217,6 +1698,10 @@ if(args.Length==3&&args[0] is "--probe" or "--mirror-handoff")
     Console.WriteLine("Passed: real Windows-to-Wyse TLS pinning, pairing, display status, pause, presence and revocation.");return;
 }
 var screen=new DisplayInfo("DP-3",597,336,new Mode(2560,1440,59.94),[new(2560,1440,59.94),new(1920,1080,60)]);
+await TestHostCaptureDiagnostics();
+TestGpuPolicy();
+TestGpuMaintenance();
+await TestConnectPreparation();
 {
     var vdd=new WindowsDisplay.PrimaryPath("vdd",new(0,0,800,600),true,true);
     var panel=new WindowsDisplay.PrimaryPath("internal",new(-1366,-120,1366,768),false,false);
@@ -1651,6 +2136,63 @@ try
         "Repairing one receiver must preserve the other receiver's preferences");
 }
 finally { prefFolder.Delete(recursive:true); }
+TestRemotePrivacyDetector();
+static void TestRemotePrivacyDetector()
+{
+    var primary = new ScreenRect(0, 0, 1920, 1080);
+    var uu = new PrivacyWindowCandidate(42, true, false, true, 0x11, primary, "GameViewerPrivateWindowClass");
+    bool Matches(PrivacyWindowCandidate window) => RemotePrivacyDetector.IsPrivacyCoverWindow(window, primary, 7);
+    Require(Matches(uu), "UU Remote fullscreen privacy window was missed");
+    Require(Matches(uu with { DisplayAffinity = 0x01, ClassName = "OtherTool" }), "WDA_MONITOR was missed");
+    Require(!Matches(uu with { Visible = false }), "Hidden privacy window matched");
+    Require(!Matches(uu with { Cloaked = true }), "Cloaked privacy window matched");
+    Require(!Matches(uu with { TopMost = false }), "Non-topmost window matched");
+    Require(!Matches(uu with { DisplayAffinity = 0 }) && !Matches(uu with { DisplayAffinity = 0x10 }), "Unexpected affinity matched");
+    Require(!Matches(uu with { ProcessId = 7 }), "ScreenBridge matched its own window");
+    Require(!Matches(uu with { ClassName = "CodexComputerUseSwiftOverlay" }) &&
+        !Matches(uu with { ClassName = "codexcomputeruseswiftoverlay" }), "Transparent HUD matched");
+    Require(Matches(uu with { Rect = new(-96, 0, 1824, 1080) }) && !Matches(uu with { Rect = new(-97, 0, 1823, 1080) }),
+        "Primary intersection must include exactly 95% and reject one pixel less");
+    Require(!Matches(uu with { Rect = new(0, 0, 1824, 1026) }) && !Matches(uu with { Rect = new(1920, 0, 3840, 1080) }),
+        "Coverage must use area inside the primary monitor only");
+    Require(!Matches(uu with { Rect = new(1920, 1080, 0, 0) }), "Inverted window bounds matched");
+    foreach (var invalid in new[] { primary with { Right = 0 }, primary with { Bottom = 0 }, primary with { Left = 2000 } })
+        Require(!RemotePrivacyDetector.IsPrivacyCoverWindow(uu, invalid, 7), "Invalid primary monitor matched");
+    var wide = new ScreenRect(-100_000, -100_000, 100_000, 100_000);
+    Require(RemotePrivacyDetector.IsPrivacyCoverWindow(uu with { Rect = wide with { Left = -90_000 } }, wide, 7),
+        "Negative monitor coordinates and large areas must retain threshold precision");
+    var extreme = new ScreenRect(int.MinValue, int.MinValue, int.MaxValue, int.MaxValue);
+    Require(RemotePrivacyDetector.IsPrivacyCoverWindow(uu with { Rect = extreme }, extreme, 7) &&
+        !RemotePrivacyDetector.IsPrivacyCoverWindow(uu, extreme, 7), "Extreme screen coordinates overflowed");
+    Require(RemotePrivacyDetector.IsTransparentLayeredOverlay(true, 0, 0x2) &&
+        RemotePrivacyDetector.IsTransparentLayeredOverlay(true, 255, 0x1) &&
+        !RemotePrivacyDetector.IsTransparentLayeredOverlay(true, 255, 0x2) &&
+        !RemotePrivacyDetector.IsTransparentLayeredOverlay(false, 0, 0x2),
+        "Transparent/color-keyed layered overlays must be skipped without rejecting inaccessible or opaque privacy windows");
+    _ = RemotePrivacyDetector.DetectActive(); // Live state varies with other applications.
+    Console.WriteLine("Passed: remote privacy window classification, area boundary and Win32 probe.");
+}
+
+using (var privacy = new WindowsPower())
+{
+    Require(!privacy.Covered && !privacy.SetPrivacyCovered(false), "Idle privacy state was not idempotent");
+    Require(privacy.SetPrivacyCovered(true) && privacy.PrivacyCovered && privacy.Covered && !privacy.Locked && !privacy.Asleep &&
+        privacy.ReceiverState(true) == HostDisplayState.Locked && privacy.ReceiverState(false) == HostDisplayState.Locked,
+        "Remote privacy must cover every receiver while leaving Windows controls accessible");
+    Require(!privacy.SetPrivacyCovered(true) && privacy.UnlockSequence == 0, "Duplicate privacy activation signalled an unlock");
+    Require(privacy.SetPrivacyCovered(false) && !privacy.Covered && privacy.ReceiverState(true) == HostDisplayState.On &&
+        !privacy.SetPrivacyCovered(false) && privacy.UnlockSequence == 1, "Privacy release must trigger one recovery");
+    var sessionLock = Message.Create(0, 0x02B1, 7, 0);
+    var sessionUnlock = Message.Create(0, 0x02B1, 8, 0);
+    privacy.SetPrivacyCovered(true);
+    Require(privacy.Process(sessionLock) && privacy.SetPrivacyCovered(false) && privacy.Locked && privacy.Covered &&
+        privacy.ReceiverState(false) == HostDisplayState.Locked && privacy.UnlockSequence == 1, "Windows lock must survive privacy release");
+    Require(privacy.Process(sessionUnlock) && !privacy.Covered && privacy.UnlockSequence == 2, "Windows unlock must release the last cover");
+    privacy.Process(sessionLock);
+    privacy.SetPrivacyCovered(true);
+    Require(privacy.Process(sessionUnlock) && !privacy.Locked && privacy.Covered && privacy.UnlockSequence == 2 &&
+        privacy.SetPrivacyCovered(false) && privacy.UnlockSequence == 3, "Recovery must wait for both covers to clear");
+}
 using(var windowsPower=new WindowsPower())
 {
     var data=Marshal.AllocHGlobal(24);
@@ -1660,6 +2202,14 @@ using(var windowsPower=new WindowsPower())
         Marshal.WriteInt32(data,16,4);
         var displayEvent=Message.Create(IntPtr.Zero,0x0218,(nint)0x8013,data);
         Marshal.WriteInt32(data,20,0);
+        using (var covered = new WindowsPower())
+        {
+            covered.SetPrivacyCovered(true);
+            Require(covered.Process(displayEvent) && covered.Asleep && !covered.Suspended && covered.ReceiverState(true) == HostDisplayState.Off &&
+                covered.ReceiverState(false) == HostDisplayState.Locked, "Display-off must take precedence only for following receivers");
+            Require(covered.Process(Message.Create(0, 0x0218, 4, 0)) && covered.Suspended && covered.ReceiverState(true) == HostDisplayState.Suspended &&
+                covered.ReceiverState(false) == HostDisplayState.Suspended, "System suspend must take precedence over privacy and display-off");
+        }
         Require(windowsPower.Process(displayEvent)&&windowsPower.Asleep,"Windows display-off was not propagated");
         Require(windowsPower.ReceiverState(true)==HostDisplayState.Off&&windowsPower.ReceiverState(false)==HostDisplayState.On,
             "Only ordinary display-off should follow the receiver preference");

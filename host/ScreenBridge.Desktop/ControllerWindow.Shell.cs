@@ -111,11 +111,15 @@ sealed partial class ControllerWindow
         Place(root,Pair(drag,controls,0),0,0);
         Place(root,new ScrollViewer{Content=changeBar,MaxHeight=144,VerticalScrollBarVisibility=ScrollBarVisibility.Auto},0,1);
         Place(root,content,0,2);
-        var shell=new Border{BorderBrush=OutlineBrush,BorderThickness=new Thickness(1),Child=root,Background=BackgroundBrush,CornerRadius=new CornerRadius(16),ClipToBounds=true};
+        // Windows 10 DWM does not clip native window frames to rounded corners; Windows 11 rounds to 8 DIP.
+        var cornerRadius = OperatingSystem.IsWindows()
+            ? (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ? 8d : 0d)
+            : 12d;
+        var shell=new Border{BorderBrush=OutlineBrush,BorderThickness=new Thickness(1),Child=root,Background=BackgroundBrush,CornerRadius=new CornerRadius(cornerRadius),ClipToBounds=true};
         PropertyChanged+=(_,e)=>{
             if(e.Property!=WindowStateProperty)return;
             var full=WindowState==WindowState.Maximized;
-            shell.CornerRadius=new CornerRadius(full?0:16);
+            shell.CornerRadius=new CornerRadius(full?0:cornerRadius);
             zoom.Content=Symbol(full?"restore":"max",14,MutedBrush);
             var name=full?T("还原","Restore"):T("最大化","Maximize");ToolTip.SetTip(zoom,name);AutomationProperties.SetName(zoom,name);
         };

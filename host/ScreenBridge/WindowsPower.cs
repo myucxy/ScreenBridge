@@ -46,18 +46,31 @@ sealed class WindowsPower : IDisposable
     bool _displayOff;
     bool _locked;
     bool _sessionDetached;
+    bool _privacyCovered;
     int _wakeSequence;
     int _unlockSequence;
 
+    internal bool Suspended => _suspended;
     internal bool Asleep => _suspended || _displayOff;
     internal bool Locked => _locked || _sessionDetached;
+    internal bool PrivacyCovered => _privacyCovered;
+    internal bool Covered => Locked || _privacyCovered;
     internal int WakeSequence => _wakeSequence;
     internal int UnlockSequence => _unlockSequence;
 
     internal HostDisplayState ReceiverState(bool followWindows) =>
         _suspended ? HostDisplayState.Suspended :
         followWindows && _displayOff ? HostDisplayState.Off :
-        Locked ? HostDisplayState.Locked : HostDisplayState.On;
+        Covered ? HostDisplayState.Locked : HostDisplayState.On;
+
+    internal bool SetPrivacyCovered(bool active)
+    {
+        if (_privacyCovered == active) return false;
+        var wasCovered = Covered;
+        _privacyCovered = active;
+        if (wasCovered && !Covered) _unlockSequence++;
+        return true;
+    }
 
     [DllImport("user32.dll", SetLastError = true)]
     static extern nint RegisterPowerSettingNotification(nint recipient, in Guid setting, uint flags);
@@ -107,7 +120,7 @@ sealed class WindowsPower : IDisposable
                 case WtsConsoleConnect:
                 case WtsRemoteConnect: _sessionDetached = false; break;
             }
-            if (beforeLocked && !Locked) _unlockSequence++;
+            if (beforeLocked && !Covered) _unlockSequence++;
             return beforeLocked != Locked;
         }
         if (message.Msg != WmPowerBroadcast) return false;

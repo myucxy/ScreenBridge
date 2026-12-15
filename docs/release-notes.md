@@ -6,9 +6,13 @@
 
 ### 本版变更（预发布）
 
-- **接收端性能叠加开关（默认关闭）**：在 Windows 控制端「设置与偏好 → 本机串流」新增「在接收端画面显示性能叠加信息」开关，按接收端 `/v1/info` 能力门控下发，兼容旧版严格 JSON 接收端。Debian 与 Win64 显式透传 `--performance-overlay` / `--no-performance-overlay`；Android 开启时在主/副画面左上角显示半透明 HUD（分辨率、编码、渲染 FPS、解码耗时、丢帧、IDR），遮盖、待机或超过 3 秒无新样本时自动隐藏。
-- **控制端内嵌实时串流诊断（不遮挡副屏、无需重连）**：Linux 全部播放会话（含镜像、软解与低帧率）统一通过每秒 1 行完成窗口统计上报实时指标，Android 通过 PTS 匹配环形缓冲独立上报，严格隔离至所属主机且 3 秒自动过期。Avalonia 控制端「连接与维护」页就地刷新接收/解码/渲染 FPS、解码与渲染耗时、丢帧/IDR、协商编码、解码后端、配置码率与连接耗时，不重建按钮、不抢占焦点、不打断待确认操作。
-- **现代硬件 AV1 自动解锁与有线低延迟 FEC 5%**：主机侧开放 `av1_mode = 0` 与 `hevc_mode = 0` 并行探测，低延迟档 `fec_percentage` 调为 `5`（均衡与文字锐利档保持 `20`），全部档位继续强制 `lan_encryption_mode = 2` 与 `wan_encryption_mode = 2`。Wyse 3040 / CherryView / `i965` / 软解 / 兼容回退严格锁定 `H.264 + --no-yuv444 + --no-hdr`；现代 Debian 具备 AV1 硬解走 `auto`，仅有 HEVC 硬解显式使用 `HEVC` 排除 AV1；Win64 与现代 Debian 均保留 `starting` 与 `rendering_unverified` 阶段单次自动回退 H.264 4:2:0。
+本版本包含 `v0.5.6-rc.1` 全部特性（接收端性能叠加开关、控制端内嵌实时串流诊断、现代硬件 AV1 自动解锁与有线低延迟 FEC 5%），并新增以下主机端与体验升级：
+
+- **主机编码器、采集显卡与内存路径诊断**：按 Sunshine 每路独立工作进程权威日志解析当前实际使用的编码器（`h264_qsv` / `h264_nvenc` / `h264_amf` / `h264_mf` / `libx264`）、采集显卡与采集路径，在 Avalonia 控制端「连接与维护」页直观展示硬件编码状态或软件回退告警，在「设置与偏好 → 本机诊断」页汇总主机显卡与虚拟屏归属（轮询零额外磁盘 I/O）。
+- **通用虚拟屏渲染显卡自动与手动选择**：结合 DXGI 独显/核显分类与 Windows Media Foundation H.264 硬件编码器探测，默认「自动」策略在独显与核显均支持硬编时优先独显，在独显无硬编能力（如 Radeon 535 / 部分无编码器独显）时自动回退至支持硬编的核显；同时支持在「本机诊断」手动切换「自动 / 核显 / 独显 / 恢复驱动默认」（串流中拦截切换，变更前自动备份 `vdd_settings.xml`、校验实体主屏位置并在异常时回滚）。实机 A/B 验证中，双显卡主机由 `Radeon 535 + libx264` 切换至 `Intel UHD Graphics 620 + h264_qsv` 且实体主屏保持 `(0,0)` 不变。
+- **连接时按需弹窗授权虚拟显示配置（保持普通用户权限）**：控制端继续以标准用户最低权限运行，保留 Windows 静默开机自启。交互点击连接时，若检测到缺少虚拟显示驱动、适配器被禁用、虚拟屏数量不足或缺少所需自定义分辨率/刷新率，先校验本机与跨进程均无活动串流，再弹出清晰的中文/英文应用内确认框说明所需变更，经用户确认后单次唤起 UAC 完成配置并自动续连（同时完整保留已配置的 `<gpu><friendlyname>` 显卡偏好）；后台自动恢复路径绝不弹窗或提权。
+- **远控隐私屏自动检测与扩展屏自动遮蔽（默认开启）**：在「设置与偏好 → 本机串流」新增「检测到其他远控隐私屏时自动遮蔽扩展屏」开关（默认开启，可随时开关并立即生效）。当本机被 UU 远程等远控软件开启全屏置顶防截屏隐私屏（`WDA_EXCLUDEFROMCAPTURE` / `WDA_MONITOR` 覆盖主实体屏 ≥ 95%，自动过滤全透明/色键边框叠加层）时，普通用户权限下每 500 ms 按需探测并复用现有 `HostDisplayState.Locked` 遮蔽通道自动隐藏 Linux / Windows / Android 全部扩展接收端画面、撤回触控授权，同时保留租约与多屏布局；退出隐私屏或关闭开关后自动恢复推流。
+- **Windows 10 / 11 主窗体圆角边框适配**：修正 Avalonia 主窗在 Windows 10 上因外层写死 16px 圆角边框线与系统直角窗体不匹配导致的“外露四角”问题——Windows 10 贴合原生直角（`0`），Windows 11 对齐系统原生圆角（`8`），最大化时统一为 `0`，完整保留原生拖拽缩放、贴边分屏与系统阴影。
 
 ### 下载与升级
 
@@ -19,19 +23,23 @@
 | `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` | Android 9 及以上 ARM64 接收端，同应用 ID 和发行签名的旧版可覆盖安装。 |
 | `@DEBIAN_ASSET@` | Debian 13 amd64 / Xorg 接收端，适用于 Wyse 3040 等设备。 |
 
-建议控制端与接收端一起升级（如需体验接收端性能叠加与实时统计，接收端也需升级至本预发布版）。先断开串流并退出旧控制端，使用原目录安装，保留配对和方案。参见[使用说明与界面截图](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md)。
+建议控制端与接收端一起升级（如已安装 `v0.5.6-rc.1` 接收端，本版隐私屏遮蔽复用现有协议无需额外变更，仅升级 Windows 控制端也可直接生效）。先断开串流并退出旧控制端，使用原目录安装，保留配对和方案。参见[使用说明与界面截图](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md)。
 
 ### 验证范围和已知限制
 
-本预发布版已通过完整自动化验证：Go 全量与 `-race` 竞态测试、Windows 23 组测试（含 DPAPI 存储清理、能力门控、AV1/FEC 与强加密不变量）、Avalonia 中英文常规/窄窗实时统计与焦点保持烟雾测试、Android Java 编译与 `VideoStatsTest` / `ExitSwipeTest`，以及两轮 `agy` CLI 独立审查。**实体接收端（Win64 / Android / Wyse 3040 / 现代 Debian）端到端播放、真实 AV1 硬编硬解协商及有线 `fec_percentage = 5` 实机表现待本预发布版实测验收。** 现行 Win64 便携接收端使用官方未打 Linux 统计补丁的 Moonlight Qt，控制端可显示其协商编码、解码后端、码率与连接耗时，若需查看每秒 FPS 与解码延迟可在设置中开启「接收端性能叠加信息」。
+本预发布版已通过完整自动化验证：Go 全量测试与 `go vet`、Windows 28 组测试（含编码器/采集路径解析、GPU 自动与手动选择、XML 备份与主屏回滚、连接前弹窗授权与跨进程空闲门控、隐私屏窗口分类/透明叠加过滤/`WindowsPower` 状态机、DPAPI 清理、AV1/FEC 与强加密不变量）、Avalonia 中英文常规/窄窗面板与布局烟雾测试、本机双显卡 QSV 硬编 A/B 实测与本机 UU 远程真实隐私屏探测验证，以及每一项特性的多轮 `agy` CLI 独立审查（均以零阻塞 `PASS` 收口）。**实体接收端（Win64 / Android / Wyse 3040 / 现代 Debian）端到端播放与隐私屏联动实机画面验收待本预发布版实测确认。**
 
 ## English
 
 ### Changes (Pre-release)
 
-- **Receiver performance overlay toggle (default off)**: Added "Show performance overlay on receiver" under *Settings and preferences → PC streaming*. The preference is capability-gated on `/v1/info` (`performance_overlay: true`) so older strict-JSON receivers never receive unknown fields. Debian and Win64 pass explicit `--performance-overlay` / `--no-performance-overlay`; Android renders a translucent corner HUD per active primary/split region (resolution, codec, rendered FPS, decode latency, drops, IDR) and hides it when masked, sleeping, or stale (> 3 s).
-- **Embedded live stream diagnostics in the controller (no reconnect required)**: Enabled completed 1-second window telemetry across all Linux Moonlight Qt sessions (while keeping adaptive rate reduction restricted to legacy Intel Xorg above 30 FPS) and added PTS-matched ring-buffer stats on Android, strictly isolated to the owning host with 3-second expiry. The Avalonia *Connection tools* page updates live received/decoded/rendered FPS, decode/render ms, drops/IDR, negotiated codec, decoder backend, target bitrate, and connection time in place without rebuilding buttons, stealing keyboard focus, or cancelling pending confirmations.
-- **Modern hardware AV1 auto-unlock and wired low-latency FEC (5%)**: Enabled host `av1_mode = 0` alongside `hevc_mode = 0` and lowered `LowLatency` `fec_percentage` to `5` (`Balanced` and `SharpText` stay at `20`), keeping mandatory `lan_encryption_mode = 2` and `wan_encryption_mode = 2`. Wyse 3040, CherryView, `i965`, software decode, and compatibility fallbacks remain strictly locked to `H.264 + --no-yuv444 + --no-hdr`; modern Debian uses `auto` when AV1 VLD is probed and explicit `HEVC` when HEVC-only; both Win64 and modern Debian preserve single-attempt H.264 4:2:0 fallback across both `starting` and `rendering_unverified` failures.
+Includes all features from `v0.5.6-rc.1` (receiver performance overlay toggle, embedded live stream telemetry in the controller, modern hardware AV1 auto-unlock, and wired low-latency FEC 5%) plus the following host and desktop improvements:
+
+- **Host encoder, capture adapter, and memory-path diagnostics**: Parses each Sunshine worker's authoritative log section for active encoder (`h264_qsv` / `h264_nvenc` / `h264_amf` / `h264_mf` / `libx264`), capture GPU, and memory path. Surfaces hardware encoding status or amber software-fallback warnings directly in Avalonia *Connection tools* and read-only host GPU / virtual display adapter ownership in *Settings → PC diagnostics* with zero extra per-poll disk I/O.
+- **Universal automatic and manual virtual display render GPU selection**: Combines DXGI discrete/integrated classification with Windows Media Foundation H.264 hardware encoder probing. `Auto` prefers a hardware-encoding discrete GPU when both discrete and integrated GPUs support hardware encoding, and automatically falls back to a hardware-encoding integrated GPU when the discrete GPU lacks hardware encoding (e.g., Radeon 535). Manual buttons in *PC diagnostics* allow switching between `Auto`, `Integrated`, `Discrete`, and `Driver default` (blocked while streaming; backs up `vdd_settings.xml`, verifies physical primary stability, and rolls back on failure). Verified live in A/B testing (`Radeon 535 + libx264` → `Intel UHD Graphics 620 + h264_qsv` with physical primary unchanged at `(0,0)`).
+- **Connect-time in-app authorization dialog before UAC (standard-user least privilege preserved)**: Keeps the controller running as a standard user so silent sign-in auto-start continues to work. When an interactive Connect requires driver installation, enabling a disabled virtual adapter, increasing virtual display capacity, or adding exact custom display modes, ScreenBridge verifies local and cross-process stream idleness, explains the required changes in a bilingual in-app confirmation dialog, requests UAC once upon approval, preserves any configured `<gpu><friendlyname>`, and resumes connecting automatically. Background recovery paths never prompt or elevate.
+- **Remote privacy screen auto-detection and extended-display auto-cover (enabled by default)**: Added "Auto-hide extended displays on remote privacy screen" under *Settings and preferences → PC streaming* (enabled by default, applies immediately when toggled). While streaming, a lightweight 500 ms standard-user probe detects fullscreen topmost anti-capture privacy screens (`WDA_EXCLUDEFROMCAPTURE` / `WDA_MONITOR` covering ≥ 95% of the primary monitor, filtering out zero-alpha/color-keyed HUD borders) from tools such as UU Remote, immediately covers all Linux / Windows / Android receiver outputs via the existing `HostDisplayState.Locked` path, revokes touch return while keeping leases and display layouts intact, and automatically resumes streaming once the privacy screen exits or the toggle is turned off.
+- **Windows 10 / 11 window corner frame alignment**: Fixed the Avalonia main window border artifact on Windows 10 where a hardcoded 16px inner corner radius showed sharp corners outside the curved outline. Windows 10 now uses crisp native `0` corners, Windows 11 aligns to native `8` DIP corners, and maximized windows use `0`, preserving native resize borders, Aero Snap, and DWM shadows.
 
 ### Downloads and upgrades
 
@@ -42,11 +50,11 @@
 | `ScreenBridge-Receiver-@VERSION@-Android-arm64.apk` | Android 9 or later on ARM64. Updates older builds with the same application ID and release signature. |
 | `@DEBIAN_ASSET@` | Debian 13 amd64 / Xorg receiver for devices including Wyse 3040. |
 
-Upgrade the controller and receivers together to use the overlay toggle and live telemetry. Disconnect streams and exit the old controller before installing in the same directory to keep pairings and plans. See the [guide and screenshots](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md).
+Upgrading controller and receivers together is recommended (if receivers are already on `v0.5.6-rc.1`, privacy-screen auto-cover reuses the existing lock-cover protocol with no receiver protocol changes). Disconnect streams and exit the old controller before installing in the same directory to keep pairings and plans. See the [guide and screenshots](https://github.com/myucxy/ScreenBridge/blob/@TAG@/README.md).
 
 ### Verification and limitations
 
-Automated verification passed for the full Go suite and `-race` checks, all 23 Windows host test groups (including DPAPI cleanup, capability gating, AV1/FEC, and mandatory encryption invariants), wide and narrow Chinese/English Avalonia live-telemetry and focus smoke checks, Android Java compilation and `VideoStatsTest` / `ExitSwipeTest`, plus two rounds of independent `agy` CLI review. **Physical-device end-to-end playback (Win64 / Android / Wyse 3040 / modern Debian), real AV1 hardware negotiation, and wired `fec_percentage = 5` latency/loss measurements remain pending validation on this pre-release.** The current Windows receiver uses stock Moonlight Qt without the Linux stats patch: the controller shows its negotiated codec, decoder backend, target bitrate, and connection time, while live per-second FPS and decode latency can be viewed by enabling the receiver performance overlay toggle.
+Automated verification passed for the full Go suite and `go vet`, all 28 Windows host test groups (covering encoder/path parsing, auto/manual render GPU policy, XML backup and primary-display rollback, connect-time authorization and cross-process idle guards, privacy-window classification / transparent-overlay filtering / `WindowsPower` state transitions, DPAPI cleanup, AV1/FEC, and mandatory encryption invariants), Chinese/English regular and narrow Avalonia dashboard/layout smoke checks, live dual-GPU QSV A/B verification, live UU Remote privacy-screen detection on Windows 10, and multi-round independent `agy` CLI reviews (all closing `PASS` with zero blockers). **Physical-device end-to-end playback and live receiver privacy-cover verification across Win64 / Android / Wyse 3040 / modern Debian remain pending validation on this pre-release.**
 
 ## 校验与上游源码 · Verification and upstream source
 

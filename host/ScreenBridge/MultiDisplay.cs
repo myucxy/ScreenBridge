@@ -63,8 +63,10 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
     internal Func<IReadOnlyList<PendingOutputApply>, CancellationToken, Task<bool>>? OnApplyModesAndLayout { get; set; }
 
     internal bool Requested => _requested;
+    internal bool HasRunningOutputs => _running.Count != 0;
     internal ReceiverPreferences? LivePreferences => _requested ? _preferences : null;
     internal bool HasRoute(string connector)=>_running.ContainsKey(connector);
+    internal HostCaptureDiagnostics? CaptureFor(string connector) => _running.GetValueOrDefault(connector)?.Capture.Diagnostics;
 
     // The receiver has already committed and stopped this physical panel. Leave
     // sibling captures alive and let the next reconcile reuse the display pool.
@@ -558,7 +560,8 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         FailedOutput(status,connector,_errors.ContainsKey(connector)) && _preferences.MatchesAppliedSplit(status) &&
         _preferences.Eligible(status).Any(item=>item.Connector==connector && item.Active && !item.LinkBad);
 
-    internal async Task RetryOutput(BoxClient client, BoxStatus status, DesktopCommand command,CancellationToken cancellation)
+    internal async Task RetryOutput(BoxClient client, BoxStatus status, DesktopCommand command,CancellationToken cancellation,
+        Func<int,Mode[],string[],Task> prepare)
     {
         var connector=command.Connector??throw new BoxRequestException("DISPLAY_CHANGED");
         if(status.PlaybackSupported==false)
@@ -573,8 +576,10 @@ sealed class MultiDisplay(string settings, SetupPayload setup, DisplayReservatio
         try
         {
             var required = reservations.Required(status.DeviceId,_running.Keys.Append(connector).Distinct(StringComparer.Ordinal).Count());
-            if (before.Count < required)
-                WindowsDisplay.TryEnableVirtualDisplays(required,ReadSavedBindings(settings,status.DeviceId).Where(b=>b.Connector==connector).Select(b=>b.MonitorPath).ToArray());
+            var display = _preferences.Eligible(status).Single(d => d.Connector == connector);
+            var modes = _exactModes || display.RegionId != null || _preferences.RequestedSplit(status) != null
+                ? MainWindow.ExactVirtualModes([display]) : [];
+            await prepare(required, modes, ReadSavedBindings(settings,status.DeviceId).Where(b=>b.Connector==connector).Select(b=>b.MonitorPath).ToArray());
             var sources=await WaitForCaptureSources(()=>ReadSources(requireFresh:true),s=>s.Virtual.Length>=required,cancellation);
             await Reconcile(client,status,sources,cancellation,onlyConnector:connector);
         }
