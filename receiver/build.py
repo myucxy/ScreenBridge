@@ -82,11 +82,13 @@ def ar_member(name, data):
 
 
 def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-agent", apply_update=None,
-          require_region_player=False):
+          require_region_player=False, compositor=None):
     payload = {target: (agent.read_bytes() if source == "screenbridge-receiver-agent" else text_file(source), mode)
                for target, (source, mode) in FILES.items()}
     if apply_update and Path(apply_update).is_file():
         payload["usr/lib/screenbridge/apply-update"] = (Path(apply_update).read_bytes(), 0o755)
+    if compositor and Path(compositor).is_file():
+        payload["usr/lib/screenbridge/screenbridge-compositor"] = (Path(compositor).read_bytes(), 0o755)
     control = text_file("control")
     player = output_player.read_bytes() if output_player else None
     region_player = player is not None and b"screenbridge-x11-region 1\x00" in player
@@ -106,6 +108,9 @@ def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-a
         if b"SCREENBRIDGE_STATS_ID\x00" in player:
             payload["usr/share/doc/screenbridge-receiver/moonlight-video-stats.patch"] = (
                 (patches / "0004-x11-report-video-stats.patch").read_bytes(), 0o644)
+        if b"screenbridge-dmabuf-compositor 1\x00" in player:
+            payload["usr/share/doc/screenbridge-receiver/moonlight-compositor-sink.patch"] = (
+                (patches / "0005-screenbridge-compositor-sink.patch").read_bytes(), 0o644)
         copyright_path = "usr/share/doc/screenbridge-receiver/copyright"
         own_license = payload[copyright_path][0].split(b"\nComment:", 1)[0]
         payload[copyright_path] = (own_license + b"\n\nFiles: usr/lib/screenbridge/moonlight-output\n"
@@ -113,10 +118,10 @@ def build(destination, output_player=None, agent=ROOT / "screenbridge-receiver-a
             b" See /usr/share/common-licenses/GPL-3 for the license text.\n"
             b"Comment: Source https://github.com/moonlight-stream/moonlight-qt/tree/de2467e433821664cdd2224aad8c89a625be1ad9\n"
             b" Apply moonlight-output.patch, moonlight-region.patch, moonlight-first-frame.patch,\n"
-            b" and moonlight-video-stats.patch in that order,\n"
+            b" moonlight-video-stats.patch, and moonlight-compositor-sink.patch in that order,\n"
             b" skipping any absent patches, with the upstream submodules checked out.\n", 0o644)
         render_runtime = (
-            b"libavcodec61, libavformat61, libavutil59, libswscale8, libdrm2, libegl1, libopus0, "
+            b"libavcodec61, libavformat61, libavutil59, libswscale8, libdrm2, libegl1, libgles2, libopus0, "
             b"libsdl2-2.0-0, libsdl2-ttf-2.0-0, libssl3t64, libvdpau1, libwayland-client0, "
             b"libqt6core6t64, libqt6gui6, libqt6network6, libqt6qml6, libqt6quick6, libqt6quickcontrols2-6, libqt6svg6, "
             b"qt6-qpa-plugins, qml6-module-qtqml-workerscript, qml6-module-qtquick, qml6-module-qtquick-controls, "
@@ -149,6 +154,7 @@ if __name__ == "__main__":
     parser.add_argument("output_player", type=Path, nargs="?")
     parser.add_argument("--agent", type=Path, default=ROOT / "screenbridge-receiver-agent")
     parser.add_argument("--apply-update", type=Path, default=None)
+    parser.add_argument("--compositor", type=Path, default=None)
     parser.add_argument("--require-region-player", action="store_true")
     options = parser.parse_args()
-    build(options.destination, options.output_player, options.agent, options.apply_update, options.require_region_player)
+    build(options.destination, options.output_player, options.agent, options.apply_update, options.require_region_player, options.compositor)

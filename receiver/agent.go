@@ -155,6 +155,15 @@ type Agent struct {
 	splitPlan                      *splitPlan
 	desktopSplitPlayer             string
 	desktopFirstFramePlayer        string
+	desktopCompositorPlayer        string
+	compositorBin                  string
+	compositorStarter              func(bin, sockPath string, physX, physY, physW, physH, shaderRot int, noVsync bool, logFn func(string)) (compositorProcess, error)
+	compositors                    map[string]*outputCompositor
+	compositorPendingRestore       map[string]int
+	compositorRestoreDone          map[string]chan struct{}
+	compositorDisabled             map[string]bool
+	compositorOverlayMu            sync.Mutex // leaf mutex: safe to acquire with or without a.mu held
+	compositorLogicalOverlay       map[string]int
 	platformRegionPlacement        bool
 	mu                             sync.Mutex
 	displayIOMu                    sync.Mutex // strictly outer to mu: held only during xrandr/xset/sleep, never acquired while mu is held
@@ -1061,10 +1070,17 @@ func (a *Agent) startLocked(args []string, pair bool) error {
 }
 
 func (a *Agent) probeDisplaysUnlocked(platformFn func() []Display) ([]Display, bool) {
+	var displays []Display
+	ok := true
 	if platformFn != nil {
-		return platformFn(), true
+		displays = platformFn()
+	} else {
+		displays, ok = displaySnapshotChecked()
 	}
-	return displaySnapshotChecked()
+	if ok && len(displays) > 0 {
+		displays = a.applyCompositorLogicalOverlay(displays)
+	}
+	return displays, ok
 }
 
 // wakeAndRefreshReleasingMuLocked runs slow DPMS wake / 250ms settle / xrandr probing WITHOUT holding a.mu,
@@ -1881,6 +1897,10 @@ func main() {
 			if supportsX11FirstFrame(player) {
 				a.desktopFirstFramePlayer = player
 			}
+			if supportsDmabufCompositorPlayer(player) {
+				a.desktopCompositorPlayer = player
+			}
+			a.compositorBin = discoverCompositorBinary(player)
 		}
 	}
 	a.cast = newCastManager(a)
@@ -1950,8 +1970,10 @@ func main() {
 		_ = server.Shutdown(shutdownCtx)
 		a.mu.Lock()
 		a.clearOutputsLocked()
+		restoreChans := a.stopAllCompositorsLocked()
 		a.stopLocked("waiting_host")
 		a.mu.Unlock()
+		waitCompositorRestores(restoreChans, 3*time.Second)
 		if a.cast != nil {
 			a.cast.shutdown()
 		}

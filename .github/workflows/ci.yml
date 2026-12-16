@@ -61,6 +61,19 @@ jobs:
         working-directory: receiver
         run: GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -buildvcs=false ./...
 
+      - name: Build & test Debian 13 compositor and patched Moonlight player
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/sb-player
+          docker run --rm -e DEBIAN_FRONTEND=noninteractive -e SCREENBRIDGE_BUILD_JOBS=4 \
+            -v "$GITHUB_WORKSPACE:/screenbridge:ro" -v /tmp/sb-player:/out \
+            debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 \
+            sh -ec 'apt-get update && apt-get install -y --no-install-recommends ca-certificates git build-essential pkg-config nasm \
+              qt6-base-dev qt6-declarative-dev qt6-svg-dev qt6-l10n-tools libsdl2-dev libsdl2-ttf-dev libssl-dev libopus-dev \
+              libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libva-dev libvdpau-dev libdrm-dev libegl-dev libgles-dev libx11-dev libwayland-dev \
+              && sh /screenbridge/scripts/build-debian-compositor.sh /out/screenbridge-compositor \
+              && sh /screenbridge/scripts/build-debian-moonlight.sh /out/moonlight-output'
+
       - name: Cross-build Linux amd64 v1 agent & verify deb packaging
         working-directory: receiver
         run: |
@@ -82,9 +95,9 @@ jobs:
               assert p.read_text(encoding='utf-8') == 'zh-CN\n'
           print('receiver.py checks passed')
           "
-          python3 build.py /tmp/screenbridge-receiver-ci.deb --agent /tmp/screenbridge-receiver-agent --apply-update /tmp/apply-update
+          python3 build.py /tmp/screenbridge-receiver-ci.deb /tmp/sb-player/moonlight-output --agent /tmp/screenbridge-receiver-agent --apply-update /tmp/apply-update --compositor /tmp/sb-player/screenbridge-compositor --require-region-player
           dpkg-deb --info /tmp/screenbridge-receiver-ci.deb
-          dpkg-deb --contents /tmp/screenbridge-receiver-ci.deb | grep -E 'apply-update|screenbridge-updater|release-signing\.pub|screenbridge-receiver-agent'
+          dpkg-deb --contents /tmp/screenbridge-receiver-ci.deb | grep -E 'apply-update|screenbridge-updater|release-signing\.pub|screenbridge-receiver-agent|screenbridge-compositor|moonlight-compositor-sink\.patch'
 
   verify-windows:
     name: Verify Windows Host (.NET 10)

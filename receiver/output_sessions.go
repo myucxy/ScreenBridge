@@ -66,6 +66,8 @@ type outputSession struct {
 	covered          bool
 	canFallback      bool
 	expectFirstFrame bool
+	compositorParent string
+	compositorSlot   int
 	startedAt        time.Time
 }
 
@@ -239,6 +241,7 @@ func (a *Agent) stopOutputLocked(session *outputSession, code string) {
 		<-session.done
 		session.cancel = nil
 	}
+	a.releaseCompositorSlotLocked(session)
 	if session.restorePairing != nil {
 		session.restorePairing()
 		session.restorePairing = nil
@@ -450,8 +453,26 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		if a.platformPlayer != "" {
 			placementID = hex.EncodeToString(controlcore.RandomBytes(16))
 		}
-		fallbackCompat = true // The initial desktop split path uses H.264 4:2:0.
+		hw := a.effectiveHardwareProfile()
+		if a.platformPlayer != "" || hw.LegacyIntelXorg || !hw.HasCodec("HEVC") {
+			fallbackCompat = true // Legacy Intel/Wyse and non-HEVC hosts stay on H.264 4:2:0.
+		}
 	}
+	targetParentConn := display.Connector
+	if display.Parent != "" {
+		targetParentConn = parent.Connector
+	}
+	var comp *outputCompositor
+	compSlot := -1
+	if !pairing && a.platformPlayer == "" && a.androidPlayback == nil && a.compositors != nil {
+		if existing := a.compositors[targetParentConn]; existing != nil {
+			if ref, ok := existing.slots[in.Connector]; ok {
+				comp = existing
+				compSlot = ref.slot
+			}
+		}
+	}
+	usingCompositor := comp != nil && compSlot >= 0
 	effectiveProfile := in.Profile
 	if !pairing {
 		var code string
@@ -496,7 +517,8 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	args := []string{"pair", videoHost, "--pin", pin}
 	state := "video_pairing"
 	if !pairing {
-		args = streamArgumentsWithHardware(videoHost, effectiveProfile, a.platformPlayer != "", a.effectiveHardwareProfile(), fallbackCompat)
+		disableVsync := effectiveProfile.QualityMode == "low_latency" || display.Parent != "" || usingCompositor
+		args = streamArgumentsWithOptions(videoHost, effectiveProfile, a.platformPlayer != "", a.effectiveHardwareProfile(), fallbackCompat, disableVsync)
 		state = "starting"
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -524,8 +546,12 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			}
 		}
 	} else {
+		videoDriver := "x11"
+		if usingCompositor {
+			videoDriver = "dummy"
+		}
 		cmd.Env = append(os.Environ(), "XDG_CONFIG_HOME="+config,
-			"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER=x11", "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
+			"SDL_AUDIODRIVER=dummy", "SDL_VIDEODRIVER="+videoDriver, "LC_ALL=C.UTF-8", "LANGUAGE=en", "WYSE_CONTROLLER=1")
 		cmd.Env = append(cmd.Env, a.effectiveHardwareProfile().EnvVars()...)
 		if !pairing {
 			if a.desktopFirstFramePlayer != "" && a.desktopFirstFramePlayer == a.outputPlayer() {
@@ -535,12 +561,18 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 			var statsEnv string
 			monitor, statsEnv = newRateMonitor(effectiveProfile.FPS)
 			cmd.Env = append(cmd.Env, statsEnv)
-			output := placement
-			if placement.Parent != "" {
-				cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_REGION_RECT=%d,%d,%d,%d", placement.X, placement.Y, placement.Current.Width, placement.Current.Height))
-				output = parent
+			if usingCompositor {
+				cmd.Env = append(cmd.Env,
+					"SCREENBRIDGE_COMPOSITOR_SOCK="+comp.proc.SocketPath(),
+					"SCREENBRIDGE_COMPOSITOR_SLOT="+strconv.Itoa(compSlot))
+			} else {
+				output := placement
+				if placement.Parent != "" {
+					cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_REGION_RECT=%d,%d,%d,%d", placement.X, placement.Y, placement.Current.Width, placement.Current.Height))
+					output = parent
+				}
+				cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", output.X, output.Y, output.Current.Width, output.Current.Height))
 			}
-			cmd.Env = append(cmd.Env, fmt.Sprintf("WYSE_OUTPUT_RECT=%d,%d,%d,%d", output.X, output.Y, output.Current.Width, output.Current.Height))
 		}
 	}
 	configureChildProcess(cmd)
@@ -566,14 +598,19 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		owner:        owner, peer: peer, leaseID: leaseID,
 		request: in, display: display, parent: parent, placementID: placementID, cancel: cancel, done: done,
 		expectFirstFrame: receipt.marker != "",
+		compositorSlot:   -1,
 		startedAt:        time.Now(),
+	}
+	if usingCompositor {
+		session.compositorParent = targetParentConn
+		session.compositorSlot = compSlot
 	}
 	if previous := a.outputs[in.Connector]; previous != nil && previous.owner == owner {
 		session.covered = previous.covered
 	}
 	if !pairing {
 		session.Profile = &effectiveProfile
-		session.canFallback = !fallbackCompat && (a.platformPlayer != "" || linuxVideoCodec(a.effectiveHardwareProfile()) != "H.264")
+		session.canFallback = usingCompositor || (!fallbackCompat && (a.platformPlayer != "" || linuxVideoCodec(a.effectiveHardwareProfile()) != "H.264"))
 		if a.platformPlayer != "" {
 			session.playerPID = cmd.Process.Pid
 		}
@@ -591,7 +628,7 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 		defer reader.Close()
 		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 256*1024)
-		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != "", region: placementID == "" && display.Parent != "", softwareOK: a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode}
+		evidence := playerEvidence{width: in.Profile.Width, height: in.Profile.Height, windows: a.platformPlayer != "", region: placementID == "" && display.Parent != "", compositor: usingCompositor, softwareOK: a.platformPlayer == "" && !a.effectiveHardwareProfile().HardwareDecode}
 		ready, presented := false, false
 		for scanner.Scan() {
 			line := scanner.Text()
@@ -739,11 +776,44 @@ func (a *Agent) retryOutputCompatLocked(s *outputSession, code string) bool {
 		return false
 	}
 	s.canFallback = false
+	compParent := s.compositorParent
 	a.stopOutputLocked(s, "")
 	if lease.Expired(time.Now()) {
 		return false
 	}
-	a.appendPlayerLog(fmt.Sprintf("[%s:%d] %s: auto-fallback to H.264 4:2:0 decode", s.Connector, s.request.VideoPort, code))
+	if compParent != "" {
+		restoreDone := a.teardownCompositorLocked(compParent, true)
+		a.appendPlayerLog(fmt.Sprintf("[%s:%d] %s: auto-fallback from zero-copy compositor to classic X11 window", s.Connector, s.request.VideoPort, code))
+		if restoreDone != nil {
+			owner, peer, leaseID, req := s.owner, s.peer, s.leaseID, s.request
+			go func() {
+				select {
+				case <-restoreDone:
+				case <-time.After(3 * time.Second):
+				}
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				if a.outputs[req.Connector] != s || s.cancel != nil || a.status.Generation != req.Generation {
+					return
+				}
+				l := a.leaseForOwnerLocked(owner)
+				if l == nil || !l.Explicit || l.Expired(time.Now()) || !l.Matches(owner, peer, leaseID, false) {
+					return
+				}
+				disp, ok := a.resolveOutput(a.status.Displays, owner, req.Connector, req.EDID)
+				if !ok {
+					return
+				}
+				if err := a.startOutputWithFallbackLocked(owner, peer, leaseID, req, disp, "", true, 0); err != nil {
+					s.LastError = code
+				}
+				a.publishLocked()
+			}()
+			return true
+		}
+	} else {
+		a.appendPlayerLog(fmt.Sprintf("[%s:%d] %s: auto-fallback to H.264 4:2:0 decode", s.Connector, s.request.VideoPort, code))
+	}
 	if err := a.startOutputWithFallbackLocked(s.owner, s.peer, s.leaseID, s.request, actual, "", true, 0); err != nil {
 		return false
 	}
@@ -896,6 +966,7 @@ type playerEvidence struct {
 	width, height      int
 	windows            bool
 	region             bool
+	compositor         bool
 	softwareOK         bool
 	positioned, frames bool
 	codec, decoder     string
@@ -923,7 +994,9 @@ func (e *playerEvidence) observe(line string) bool {
 		}
 	} else {
 		marker := "Wyse pinned output ready"
-		if e.region {
+		if e.compositor {
+			marker = "ScreenBridge compositor sink ready"
+		} else if e.region {
 			marker = "ScreenBridge pinned region ready"
 		}
 		e.positioned = e.positioned || strings.Contains(line, marker)
@@ -958,6 +1031,10 @@ func linuxVideoCodec(hw HardwareProfile) string {
 }
 
 func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bool, hw HardwareProfile, fallbackCompat bool) []string {
+	return streamArgumentsWithOptions(videoHost, profile, isWindows, hw, fallbackCompat, false)
+}
+
+func streamArgumentsWithOptions(videoHost string, profile Profile, isWindows bool, hw HardwareProfile, fallbackCompat bool, disableVsync bool) []string {
 	decoder := "hardware"
 	if !isWindows && !hw.HardwareDecode {
 		decoder = "software"
@@ -980,7 +1057,7 @@ func streamArgumentsWithHardware(videoHost string, profile Profile, isWindows bo
 			codec = "H.264"
 		}
 		args = append(args, "--video-codec", codec, "--no-yuv444", "--no-hdr")
-		if profile.QualityMode == "low_latency" {
+		if disableVsync || profile.QualityMode == "low_latency" {
 			args = append(args, "--no-vsync", "--no-frame-pacing")
 		}
 		return args
@@ -1164,6 +1241,32 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 	if current := a.outputs[in.Connector]; current != nil && current.cancel != nil {
 		a.stopOutputLocked(current, "")
 	}
+	var compParentConn string
+	if !pair {
+		var parent Display
+		if display.Parent != "" {
+			if p, _, located := splitDesktopPlacement(a.status.Displays, display); located {
+				parent = p
+			}
+		}
+		if comp, slot := a.ensureCompositorReleasingMuLocked(display, parent, in.Profile.QualityMode == "low_latency"); comp != nil && slot >= 0 {
+			compParentConn = comp.parentConnector
+			// Re-verify admission invariants after releasing a.mu during compositor setup.
+			lease = a.leaseForOwnerLocked(owner)
+			if a.updating || lease == nil || lease.ID != leaseID || lease.Expired(time.Now()) || in.Generation != a.status.Generation {
+				a.releaseCompositorSlotByConnectorLocked(compParentConn, in.Connector)
+				fail(w, 409, "SESSION_EXPIRED")
+				return
+			}
+			var resolvedOK bool
+			display, resolvedOK = a.resolveOutput(a.status.Displays, owner, in.Connector, in.EDID)
+			if !resolvedOK {
+				a.releaseCompositorSlotByConnectorLocked(compParentConn, in.Connector)
+				fail(w, 409, "DISPLAY_CHANGED")
+				return
+			}
+		}
+	}
 	var pin string
 	if pair {
 		value, err := rand.Int(rand.Reader, big.NewInt(10000))
@@ -1177,11 +1280,17 @@ func (a *Agent) handleOutputLocked(w http.ResponseWriter, owner string, shared b
 		a.saved.Paused = false
 		if err := a.persistLocked(); err != nil {
 			a.saved.Paused = true
+			if compParentConn != "" {
+				a.releaseCompositorSlotByConnectorLocked(compParentConn, in.Connector)
+			}
 			fail(w, 500, "SAVE_FAILED")
 			return
 		}
 	}
 	if err := a.startOutputLocked(owner, peer, leaseID, in, display, pin); err != nil {
+		if compParentConn != "" {
+			a.releaseCompositorSlotByConnectorLocked(compParentConn, in.Connector)
+		}
 		var limit outputLimitError
 		if errors.As(err, &limit) {
 			a.failAdmissionLocked(w, string(limit))

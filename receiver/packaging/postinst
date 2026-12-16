@@ -33,7 +33,7 @@ if [ "$1" = "configure" ]; then
     done
     if [ "$is_legacy_intel" -eq 1 ] && [ -r /usr/share/screenbridge/90-wyse3040-intel.conf ]; then
         install -d -m 0755 /etc/X11/xorg.conf.d
-        if [ ! -e /etc/X11/xorg.conf.d/90-wyse3040-intel.conf ]; then
+        if [ ! -e /etc/X11/xorg.conf.d/90-wyse3040-intel.conf ] || grep -q 'Identifier "Wyse3040Intel"' /etc/X11/xorg.conf.d/90-wyse3040-intel.conf 2>/dev/null; then
             install -m 0644 /usr/share/screenbridge/90-wyse3040-intel.conf /etc/X11/xorg.conf.d/90-wyse3040-intel.conf
         fi
     fi

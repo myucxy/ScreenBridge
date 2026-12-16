@@ -1,0 +1,806 @@
+diff --git a/app/app.pro b/app/app.pro
+index 1c0661b..43fdec6 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -288,6 +288,8 @@ libva-drm {
+ 
+     PKGCONFIG += libva-drm
+     DEFINES += HAVE_LIBVA_DRM
++    SOURCES += streaming/video/ffmpeg-renderers/dmabufsink.cpp
++    HEADERS += streaming/video/ffmpeg-renderers/dmabufsink.h
+ }
+ libvdpau {
+     message(VDPAU renderer selected)
+diff --git a/app/main.cpp b/app/main.cpp
+index 460d0fb..56f9e30 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -431,6 +431,11 @@ int main(int argc, char *argv[])
+         return 0;
+     }
+ 
++    if (argc == 2 && qstrcmp(argv[1], "--screenbridge-compositor-version") == 0) {
++        std::puts("screenbridge-dmabuf-compositor 1");
++        return 0;
++    }
++
+     SDL_SetMainReady();
+ 
+     // Set the app version for the QCommandLineParser's showVersion() command
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 8ae7b7c..02bb903 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -1801,8 +1801,9 @@ void Session::exec()
+     int x, y, width, height;
+     getWindowDimensions(x, y, width, height);
+ 
+-    const bool outputPinned = qEnvironmentVariableIsSet("WYSE_OUTPUT_RECT");
+-    const bool regionPinned = qEnvironmentVariableIsSet("WYSE_REGION_RECT");
++    const bool compositorSink = qEnvironmentVariableIsSet("SCREENBRIDGE_COMPOSITOR_SOCK");
++    const bool outputPinned = !compositorSink && qEnvironmentVariableIsSet("WYSE_OUTPUT_RECT");
++    const bool regionPinned = !compositorSink && qEnvironmentVariableIsSet("WYSE_REGION_RECT");
+     SDL_Rect requestedOutput {};
+     SDL_Rect requestedRegion {};
+     auto readRect = [](const char* name, SDL_Rect& rect) {
+@@ -1879,6 +1880,13 @@ void Session::exec()
+ 
+     // We always want a resizable window with High DPI enabled
+     Uint32 defaultWindowFlags = SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_RESIZABLE;
++    if (compositorSink) {
++        x = 0;
++        y = 0;
++        width = 16;
++        height = 16;
++        defaultWindowFlags = SDL_WINDOW_HIDDEN;
++    }
+     if (outputPinned) {
+         defaultWindowFlags |= SDL_WINDOW_HIDDEN;
+     }
+@@ -1922,7 +1930,7 @@ void Session::exec()
+                                 y,
+                                 width,
+                                 height,
+-                                defaultWindowFlags | StreamUtils::getPlatformWindowFlags());
++                                compositorSink ? defaultWindowFlags : (defaultWindowFlags | StreamUtils::getPlatformWindowFlags()));
+     if (!m_Window) {
+         SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                     "SDL_CreateWindow() failed with platform flags: %s",
+@@ -1955,7 +1963,10 @@ void Session::exec()
+         return target >= 0 && SDL_GetWindowDisplayIndex(m_Window) == target &&
+                 SDL_RectEquals(&actual, regionPinned ? &requestedRegion : &requestedOutput);
+     };
+-    if (outputPinned) {
++    if (compositorSink) {
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "ScreenBridge compositor sink ready");
++    }
++    else if (outputPinned) {
+         if (!staysOnPinnedOutput() || (!regionPinned && SDL_SetWindowFullscreen(m_Window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)) {
+             rejectOutput();
+             return;
+@@ -1995,12 +2006,12 @@ void Session::exec()
+ 
+     // Update the window display mode based on our current monitor
+     // for if/when we enter full-screen mode.
+-    if (!outputPinned) {
++    if (!outputPinned && !compositorSink) {
+         updateOptimalWindowDisplayMode();
+     }
+ 
+     // Enter full screen if requested
+-    if (m_IsFullScreen && !outputPinned) {
++    if (m_IsFullScreen && !outputPinned && !compositorSink) {
+         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+     }
+ 
+@@ -2011,7 +2022,7 @@ void Session::exec()
+     // We still capture in windowed absolute mode because it doesn't
+     // constrain the motion of the cursor. This allows the user to
+     // easily reposition or resize the window.
+-    if (!outputPinned && (m_IsFullScreen || m_Preferences->absoluteMouseMode)) {
++    if (!outputPinned && !compositorSink && (m_IsFullScreen || m_Preferences->absoluteMouseMode)) {
+         // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
+         // event where it seems to work consistently on GNOME. For other platforms,
+         // especially where SDL may call SDL_RecreateWindow(), we must only capture
+diff --git a/app/streaming/video/ffmpeg-renderers/dmabufsink.cpp b/app/streaming/video/ffmpeg-renderers/dmabufsink.cpp
+new file mode 100644
+index 0000000..bd5baf4
+--- /dev/null
++++ b/app/streaming/video/ffmpeg-renderers/dmabufsink.cpp
+@@ -0,0 +1,547 @@
++#include "dmabufsink.h"
++
++#include <cerrno>
++#include <cstring>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/un.h>
++#include <unistd.h>
++
++extern "C" {
++#include <libavutil/hwcontext_vaapi.h>
++#include <va/va.h>
++#include <va/va_drmcommon.h>
++}
++
++namespace {
++
++constexpr uint32_t kSbMagic   = 0x5342444Du;
++constexpr uint32_t kSbVersion = 1u;
++constexpr uint32_t kSbMaxSlots   = 4u;
++constexpr uint32_t kSbMaxObjects = 4u;
++constexpr uint32_t kSbMaxLayers  = 4u;
++constexpr uint32_t kSbMaxPlanes  = 4u;
++
++enum : uint32_t {
++    kSbMsgHello = 1,
++    kSbMsgFrame = 2,
++    kSbMsgAck   = 3,
++};
++
++enum : uint32_t {
++    kSbAckOk           = 0,
++    kSbAckPresented    = 1,
++    kSbAckImportFailed = 2,
++    kSbAckBadSlot      = 3,
++};
++
++struct SbDmabufObject {
++    uint64_t modifier;
++    uint32_t size;
++    uint32_t reserved;
++};
++
++struct SbDmabufLayer {
++    uint32_t drm_format;
++    uint32_t num_planes;
++    uint32_t object_index[kSbMaxPlanes];
++    uint32_t offset[kSbMaxPlanes];
++    uint32_t pitch[kSbMaxPlanes];
++};
++
++struct SbDmabufHelloMsg {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t type;
++    uint32_t slot;
++    uint32_t width;
++    uint32_t height;
++    uint8_t  separate_layers;
++    uint8_t  color_space;
++    uint8_t  color_range;
++    uint8_t  reserved;
++};
++
++struct SbDmabufFrameMsg {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t type;
++    uint32_t slot;
++    uint64_t frame_seq;
++    uint32_t width;
++    uint32_t height;
++    uint32_t drm_fourcc;
++    uint8_t  separate_layers;
++    uint8_t  color_space;
++    uint8_t  color_range;
++    uint8_t  num_objects;
++    uint8_t  num_layers;
++    uint8_t  reserved[3];
++    uint32_t reserved2;
++    SbDmabufObject objects[kSbMaxObjects];
++    SbDmabufLayer  layers[kSbMaxLayers];
++};
++
++static_assert(sizeof(SbDmabufObject) == 16, "SbDmabufObject ABI mismatch");
++static_assert(sizeof(SbDmabufLayer) == 56, "SbDmabufLayer ABI mismatch");
++static_assert(sizeof(SbDmabufHelloMsg) == 28, "SbDmabufHelloMsg ABI mismatch");
++static_assert(sizeof(SbDmabufFrameMsg) == 336, "SbDmabufFrameMsg ABI mismatch");
++
++struct SbDmabufAckMsg {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t type;
++    uint32_t status;
++    uint64_t retired_seq;
++};
++
++uint8_t mapColorSpace(const AVFrame* frame) {
++    switch (frame->colorspace) {
++    case AVCOL_SPC_BT709:
++        return 1;
++    case AVCOL_SPC_BT2020_NCL:
++    case AVCOL_SPC_BT2020_CL:
++        return 2;
++    default:
++        return 0; /* Rec.601 */
++    }
++}
++
++uint8_t mapColorRange(const AVFrame* frame) {
++    return frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
++}
++
++bool exportVaSurface(AVFrame* frame, bool separateLayers, VADRMPRIMESurfaceDescriptor* desc) {
++    if (!frame || !frame->hw_frames_ctx || !frame->hw_frames_ctx->data) {
++        return false;
++    }
++    auto* hwFrameCtx = reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data);
++    if (!hwFrameCtx->device_ctx || !hwFrameCtx->device_ctx->hwctx) {
++        return false;
++    }
++    auto* vaDevCtx = reinterpret_cast<AVVAAPIDeviceContext*>(hwFrameCtx->device_ctx->hwctx);
++    VASurfaceID surfaceId = static_cast<VASurfaceID>(reinterpret_cast<uintptr_t>(frame->data[3]));
++
++    uint32_t flags = VA_EXPORT_SURFACE_READ_ONLY |
++                     (separateLayers ? VA_EXPORT_SURFACE_SEPARATE_LAYERS : VA_EXPORT_SURFACE_COMPOSED_LAYERS);
++    std::memset(desc, 0, sizeof(*desc));
++    VAStatus st = vaExportSurfaceHandle(vaDevCtx->display, surfaceId,
++                                        VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2,
++                                        flags, desc);
++    if (st != VA_STATUS_SUCCESS) {
++        return false;
++    }
++    st = vaSyncSurface(vaDevCtx->display, surfaceId);
++    if (st != VA_STATUS_SUCCESS) {
++        for (uint32_t i = 0; i < desc->num_objects && i < kSbMaxObjects; ++i) {
++            if (desc->objects[i].fd >= 0) {
++                close(desc->objects[i].fd);
++            }
++        }
++        return false;
++    }
++    return true;
++}
++
++void closePrimeDescriptor(VADRMPRIMESurfaceDescriptor* desc) {
++    for (uint32_t i = 0; i < desc->num_objects && i < kSbMaxObjects; ++i) {
++        if (desc->objects[i].fd >= 0) {
++            close(desc->objects[i].fd);
++            desc->objects[i].fd = -1;
++        }
++    }
++}
++
++} // namespace
++
++DmabufSinkRenderer::DmabufSinkRenderer(IFFmpegRenderer* backendRenderer)
++    : IFFmpegRenderer(RendererType::DmabufSink),
++      m_Backend(backendRenderer),
++      m_SockFd(-1),
++      m_Slot(0),
++      m_NextSeq(1),
++      m_UseSeparateLayers(false),
++      m_FatalError(false),
++      m_LastFrameW(0),
++      m_LastFrameH(0)
++{
++    SDL_assert(backendRenderer != nullptr);
++}
++
++DmabufSinkRenderer::~DmabufSinkRenderer()
++{
++    releaseAllInflight();
++    closeSocket();
++}
++
++void DmabufSinkRenderer::closeSocket()
++{
++    if (m_SockFd >= 0) {
++        close(m_SockFd);
++        m_SockFd = -1;
++    }
++}
++
++void DmabufSinkRenderer::releaseAllInflight()
++{
++    while (!m_Inflight.empty()) {
++        av_frame_free(&m_Inflight.front().frame);
++        m_Inflight.pop_front();
++    }
++}
++
++void DmabufSinkRenderer::releaseRetired(uint64_t retiredSeq)
++{
++    if (retiredSeq == 0) {
++        return;
++    }
++    for (auto it = m_Inflight.begin(); it != m_Inflight.end(); ++it) {
++        if (it->seq == retiredSeq) {
++            av_frame_free(&it->frame);
++            m_Inflight.erase(it);
++            return;
++        }
++    }
++}
++
++bool DmabufSinkRenderer::initialize(PDECODER_PARAMETERS)
++{
++    if (m_Backend->getRendererType() != RendererType::VAAPI) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer requires VAAPI backend");
++        return false;
++    }
++    const char* sockPath = SDL_getenv("SCREENBRIDGE_COMPOSITOR_SOCK");
++    if (!sockPath || sockPath[0] == '\0') {
++        return false;
++    }
++    const char* slotEnv = SDL_getenv("SCREENBRIDGE_COMPOSITOR_SLOT");
++    unsigned long parsedSlot = slotEnv ? std::strtoul(slotEnv, nullptr, 10) : 0;
++    if (parsedSlot >= kSbMaxSlots) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer invalid slot: %lu", parsedSlot);
++        return false;
++    }
++    m_Slot = static_cast<uint32_t>(parsedSlot);
++
++    const char* sepEnv = SDL_getenv("VAAPI_EGL_SEPARATE_LAYERS");
++    if (sepEnv && std::strcmp(sepEnv, "1") == 0) {
++        m_UseSeparateLayers = true;
++    } else if (!m_Backend->canExportDrmPrime()) {
++        m_UseSeparateLayers = true;
++    } else {
++        m_UseSeparateLayers = false;
++    }
++
++    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                "DmabufSinkRenderer initialized (slot=%u, separate_layers=%d)",
++                m_Slot, m_UseSeparateLayers ? 1 : 0);
++    return true;
++}
++
++bool DmabufSinkRenderer::prepareDecoderContext(AVCodecContext*, AVDictionary**)
++{
++    return true;
++}
++
++bool DmabufSinkRenderer::isPixelFormatSupported(int videoFormat, AVPixelFormat pixelFormat)
++{
++    return m_Backend->isPixelFormatSupported(videoFormat, pixelFormat);
++}
++
++AVPixelFormat DmabufSinkRenderer::getPreferredPixelFormat(int videoFormat)
++{
++    return m_Backend->getPreferredPixelFormat(videoFormat);
++}
++
++int DmabufSinkRenderer::getRendererAttributes()
++{
++    return RENDERER_ATTRIBUTE_NO_BUFFERING;
++}
++
++bool DmabufSinkRenderer::notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO)
++{
++    return true;
++}
++
++bool DmabufSinkRenderer::testRenderFrame(AVFrame* frame)
++{
++    VADRMPRIMESurfaceDescriptor desc;
++    if (exportVaSurface(frame, m_UseSeparateLayers, &desc)) {
++        closePrimeDescriptor(&desc);
++        return true;
++    }
++    if (!m_UseSeparateLayers && exportVaSurface(frame, true, &desc)) {
++        closePrimeDescriptor(&desc);
++        m_UseSeparateLayers = true;
++        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
++                    "DmabufSinkRenderer switched to separate layers after test frame");
++        return true;
++    }
++    SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                "DmabufSinkRenderer failed to export test frame via DRM PRIME 2");
++    return false;
++}
++
++bool DmabufSinkRenderer::ensureConnected(int width, int height, uint8_t colorSpace, uint8_t colorRange)
++{
++    if (m_SockFd >= 0) {
++        return true;
++    }
++    if (m_FatalError) {
++        return false;
++    }
++    const char* sockPath = SDL_getenv("SCREENBRIDGE_COMPOSITOR_SOCK");
++    if (!sockPath || std::strlen(sockPath) >= sizeof(sockaddr_un::sun_path)) {
++        m_FatalError = true;
++        return false;
++    }
++
++    int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
++    if (fd < 0) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer socket() failed: %d", errno);
++        m_FatalError = true;
++        return false;
++    }
++
++    sockaddr_un addr;
++    std::memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    std::strcpy(addr.sun_path, sockPath);
++
++    if (connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer connect(%s) failed: %d", sockPath, errno);
++        close(fd);
++        m_FatalError = true;
++        return false;
++    }
++
++    SbDmabufHelloMsg hello;
++    std::memset(&hello, 0, sizeof(hello));
++    hello.magic = kSbMagic;
++    hello.version = kSbVersion;
++    hello.type = kSbMsgHello;
++    hello.slot = m_Slot;
++    hello.width = static_cast<uint32_t>(width);
++    hello.height = static_cast<uint32_t>(height);
++    hello.separate_layers = m_UseSeparateLayers ? 1 : 0;
++    hello.color_space = colorSpace;
++    hello.color_range = colorRange;
++
++    if (send(fd, &hello, sizeof(hello), MSG_NOSIGNAL) != static_cast<ssize_t>(sizeof(hello))) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer hello send failed: %d", errno);
++        close(fd);
++        m_FatalError = true;
++        return false;
++    }
++
++    pollfd pfd { fd, POLLIN, 0 };
++    if (poll(&pfd, 1, 2000) <= 0) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer hello ack timeout");
++        close(fd);
++        m_FatalError = true;
++        return false;
++    }
++
++    SbDmabufAckMsg ack;
++    ssize_t n = recv(fd, &ack, sizeof(ack), 0);
++    if (n != static_cast<ssize_t>(sizeof(ack)) || ack.magic != kSbMagic ||
++        ack.version != kSbVersion || ack.type != kSbMsgAck || ack.status != kSbAckOk) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer hello rejected by compositor");
++        close(fd);
++        m_FatalError = true;
++        return false;
++    }
++
++    m_SockFd = fd;
++    return true;
++}
++
++void DmabufSinkRenderer::drainAcks(int waitMs)
++{
++    if (m_SockFd < 0) {
++        return;
++    }
++    int timeout = waitMs;
++    for (;;) {
++        pollfd pfd { m_SockFd, POLLIN, 0 };
++        int rc = poll(&pfd, 1, timeout);
++        timeout = 0;
++        if (rc <= 0) {
++            break;
++        }
++        if (pfd.revents & (POLLERR | POLLHUP)) {
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer compositor socket closed");
++            m_FatalError = true;
++            closeSocket();
++            SDL_Event ev;
++            ev.type = SDL_QUIT;
++            SDL_PushEvent(&ev);
++            break;
++        }
++        SbDmabufAckMsg ack;
++        ssize_t n = recv(m_SockFd, &ack, sizeof(ack), MSG_DONTWAIT);
++        if (n <= 0) {
++            if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
++                m_FatalError = true;
++                closeSocket();
++                SDL_Event ev;
++                ev.type = SDL_QUIT;
++                SDL_PushEvent(&ev);
++            }
++            break;
++        }
++        if (n == static_cast<ssize_t>(sizeof(ack)) && ack.magic == kSbMagic && ack.type == kSbMsgAck) {
++            if (ack.status == kSbAckImportFailed && !m_UseSeparateLayers) {
++                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
++                            "DmabufSinkRenderer composed DMA-BUF import rejected; retrying with separate layers");
++                m_UseSeparateLayers = true;
++                releaseRetired(ack.retired_seq);
++                continue;
++            }
++            if (ack.status == kSbAckImportFailed || ack.status == kSbAckBadSlot) {
++                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
++                             "DmabufSinkRenderer compositor rejected DMA-BUF import (status=%u)", ack.status);
++                m_FatalError = true;
++                closeSocket();
++                SDL_Event ev;
++                ev.type = SDL_QUIT;
++                SDL_PushEvent(&ev);
++                break;
++            }
++            if (ack.status == kSbAckPresented && wantsFirstFrameReceipt() && m_LastFrameW > 0 && m_LastFrameH > 0) {
++                reportFirstVideoFrameDirect(m_LastFrameW, m_LastFrameH);
++            }
++            releaseRetired(ack.retired_seq);
++        }
++    }
++}
++
++void DmabufSinkRenderer::renderFrame(AVFrame* frame)
++{
++    if (!frame || m_FatalError) {
++        return;
++    }
++    uint8_t cs = mapColorSpace(frame);
++    uint8_t cr = mapColorRange(frame);
++    if (!ensureConnected(frame->width, frame->height, cs, cr)) {
++        SDL_Event ev;
++        ev.type = SDL_QUIT;
++        SDL_PushEvent(&ev);
++        return;
++    }
++
++    drainAcks(0);
++    if (m_FatalError) {
++        return;
++    }
++    if (m_Inflight.size() >= 3) {
++        drainAcks(30);
++        if (m_FatalError) {
++            return;
++        }
++    }
++    if (m_Inflight.size() >= 4) {
++        // Compositor is stalled; drop this frame rather than exhausting FFmpeg's VA-API surface pool.
++        return;
++    }
++
++    VADRMPRIMESurfaceDescriptor desc;
++    if (!exportVaSurface(frame, m_UseSeparateLayers, &desc)) {
++        if (!m_UseSeparateLayers && exportVaSurface(frame, true, &desc)) {
++            m_UseSeparateLayers = true;
++        } else {
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer vaExportSurfaceHandle failed");
++            return;
++        }
++    }
++
++    if (desc.num_objects == 0 || desc.num_objects > kSbMaxObjects ||
++        desc.num_layers == 0 || desc.num_layers > kSbMaxLayers) {
++        closePrimeDescriptor(&desc);
++        return;
++    }
++
++    SbDmabufFrameMsg msg;
++    std::memset(&msg, 0, sizeof(msg));
++    msg.magic = kSbMagic;
++    msg.version = kSbVersion;
++    msg.type = kSbMsgFrame;
++    msg.slot = m_Slot;
++    msg.frame_seq = m_NextSeq++;
++    msg.width = static_cast<uint32_t>(frame->width);
++    msg.height = static_cast<uint32_t>(frame->height);
++    msg.drm_fourcc = desc.fourcc;
++    msg.separate_layers = m_UseSeparateLayers ? 1 : 0;
++    msg.color_space = cs;
++    msg.color_range = cr;
++    msg.num_objects = static_cast<uint8_t>(desc.num_objects);
++    msg.num_layers = static_cast<uint8_t>(desc.num_layers);
++
++    int fds[kSbMaxObjects];
++    for (uint32_t i = 0; i < desc.num_objects; ++i) {
++        fds[i] = desc.objects[i].fd;
++        msg.objects[i].modifier = desc.objects[i].drm_format_modifier;
++        msg.objects[i].size = desc.objects[i].size;
++    }
++    for (uint32_t l = 0; l < desc.num_layers; ++l) {
++        msg.layers[l].drm_format = desc.layers[l].drm_format;
++        uint32_t np = desc.layers[l].num_planes;
++        if (np > kSbMaxPlanes) np = kSbMaxPlanes;
++        msg.layers[l].num_planes = np;
++        for (uint32_t p = 0; p < np; ++p) {
++            msg.layers[l].object_index[p] = desc.layers[l].object_index[p];
++            msg.layers[l].offset[p] = desc.layers[l].offset[p];
++            msg.layers[l].pitch[p] = desc.layers[l].pitch[p];
++        }
++    }
++
++    AVFrame* clone = av_frame_clone(frame);
++    if (!clone) {
++        closePrimeDescriptor(&desc);
++        return;
++    }
++
++    iovec iov { &msg, sizeof(msg) };
++    union {
++        char buf[CMSG_SPACE(sizeof(int) * kSbMaxObjects)];
++        cmsghdr align;
++    } ctrl;
++    std::memset(&ctrl, 0, sizeof(ctrl));
++
++    msghdr mh;
++    std::memset(&mh, 0, sizeof(mh));
++    mh.msg_iov = &iov;
++    mh.msg_iovlen = 1;
++    mh.msg_control = ctrl.buf;
++    mh.msg_controllen = CMSG_SPACE(sizeof(int) * desc.num_objects);
++
++    cmsghdr* cm = CMSG_FIRSTHDR(&mh);
++    cm->cmsg_level = SOL_SOCKET;
++    cm->cmsg_type = SCM_RIGHTS;
++    cm->cmsg_len = CMSG_LEN(sizeof(int) * desc.num_objects);
++    std::memcpy(CMSG_DATA(cm), fds, sizeof(int) * desc.num_objects);
++
++    ssize_t sent = sendmsg(m_SockFd, &mh, MSG_NOSIGNAL);
++    closePrimeDescriptor(&desc);
++
++    if (sent != static_cast<ssize_t>(sizeof(msg))) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "DmabufSinkRenderer sendmsg failed: %d", errno);
++        av_frame_free(&clone);
++        m_FatalError = true;
++        closeSocket();
++        SDL_Event ev;
++        ev.type = SDL_QUIT;
++        SDL_PushEvent(&ev);
++        return;
++    }
++
++    m_LastFrameW = frame->width;
++    m_LastFrameH = frame->height;
++    m_Inflight.push_back(InflightFrame { msg.frame_seq, clone });
++
++    /* For the very first frame, wait briefly for compositor presentation confirmation. */
++    if (wantsFirstFrameReceipt()) {
++        drainAcks(250);
++    } else {
++        drainAcks(0);
++    }
++}
+diff --git a/app/streaming/video/ffmpeg-renderers/dmabufsink.h b/app/streaming/video/ffmpeg-renderers/dmabufsink.h
+new file mode 100644
+index 0000000..fe52c16
+--- /dev/null
++++ b/app/streaming/video/ffmpeg-renderers/dmabufsink.h
+@@ -0,0 +1,44 @@
++#pragma once
++
++#include "renderer.h"
++
++#include <cstdint>
++#include <deque>
++
++class DmabufSinkRenderer : public IFFmpegRenderer
++{
++public:
++    explicit DmabufSinkRenderer(IFFmpegRenderer* backendRenderer);
++    virtual ~DmabufSinkRenderer() override;
++
++    virtual bool initialize(PDECODER_PARAMETERS params) override;
++    virtual bool prepareDecoderContext(AVCodecContext* context, AVDictionary** options) override;
++    virtual void renderFrame(AVFrame* frame) override;
++    virtual bool testRenderFrame(AVFrame* frame) override;
++    virtual bool isPixelFormatSupported(int videoFormat, AVPixelFormat pixelFormat) override;
++    virtual AVPixelFormat getPreferredPixelFormat(int videoFormat) override;
++    virtual int getRendererAttributes() override;
++    virtual bool notifyWindowChanged(PWINDOW_STATE_CHANGE_INFO info) override;
++
++private:
++    struct InflightFrame {
++        uint64_t seq;
++        AVFrame* frame;
++    };
++
++    bool ensureConnected(int width, int height, uint8_t colorSpace, uint8_t colorRange);
++    void drainAcks(int waitMs);
++    void releaseRetired(uint64_t retiredSeq);
++    void releaseAllInflight();
++    void closeSocket();
++
++    IFFmpegRenderer* m_Backend;
++    int m_SockFd;
++    uint32_t m_Slot;
++    uint64_t m_NextSeq;
++    bool m_UseSeparateLayers;
++    bool m_FatalError;
++    int m_LastFrameW;
++    int m_LastFrameH;
++    std::deque<InflightFrame> m_Inflight;
++};
+diff --git a/app/streaming/video/ffmpeg-renderers/renderer.h b/app/streaming/video/ffmpeg-renderers/renderer.h
+index d207c9b..e1f8bb5 100644
+--- a/app/streaming/video/ffmpeg-renderers/renderer.h
++++ b/app/streaming/video/ffmpeg-renderers/renderer.h
+@@ -155,6 +155,7 @@ public:
+         VDPAU,
+         VTSampleLayer,
+         VTMetal,
++        DmabufSink,
+     };
+ 
+     IFFmpegRenderer(RendererType type) : m_Type(type) {}
+@@ -550,6 +551,15 @@ protected:
+         std::fflush(stderr);
+     }
+ 
++    void reportFirstVideoFrameDirect(int width, int height) {
++        if (!wantsFirstFrameReceipt() || width <= 0 || height <= 0) {
++            return;
++        }
++        m_FirstFrameReported = true;
++        std::fprintf(stderr, "ScreenBridge first frame %s %dx%d\n", m_FirstFrameId, width, height);
++        std::fflush(stderr);
++    }
++
+     InitFailureReason m_InitFailureReason;
+ 
+ private:
+diff --git a/app/streaming/video/ffmpeg-renderers/vaapi.cpp b/app/streaming/video/ffmpeg-renderers/vaapi.cpp
+index e5463e9..020c6fb 100644
+--- a/app/streaming/video/ffmpeg-renderers/vaapi.cpp
++++ b/app/streaming/video/ffmpeg-renderers/vaapi.cpp
+@@ -88,6 +88,29 @@ VAAPIRenderer::~VAAPIRenderer()
+ VADisplay
+ VAAPIRenderer::openDisplay(SDL_Window* window)
+ {
++#ifdef HAVE_LIBVA_DRM
++    if (qEnvironmentVariableIsSet("SCREENBRIDGE_COMPOSITOR_SOCK")) {
++        m_WindowSystem = SDL_SYSWM_KMSDRM;
++        if (m_DrmFd < 0) {
++            int fd = StreamUtils::getDrmFd(true);
++            if (fd < 0) {
++                SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
++                             "Failed to open DRM render node for compositor sink: %d",
++                             errno);
++                return nullptr;
++            }
++            m_DrmFd = fd;
++        }
++        VADisplay display = vaGetDisplayDRM(m_DrmFd);
++        if (display == nullptr) {
++            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
++                         "Unable to open DRM display for VAAPI compositor sink");
++            return nullptr;
++        }
++        return display;
++    }
++#endif
++
+     SDL_SysWMinfo info;
+     VADisplay display;
+ 
+diff --git a/app/streaming/video/ffmpeg.cpp b/app/streaming/video/ffmpeg.cpp
+index 9f8a668..5778be9 100644
+--- a/app/streaming/video/ffmpeg.cpp
++++ b/app/streaming/video/ffmpeg.cpp
+@@ -29,6 +29,10 @@ extern "C" {
+ #include "ffmpeg-renderers/vaapi.h"
+ #endif
+ 
++#ifdef HAVE_LIBVA_DRM
++#include "ffmpeg-renderers/dmabufsink.h"
++#endif
++
+ #ifdef HAVE_LIBVDPAU
+ #include "ffmpeg-renderers/vdpau.h"
+ #endif
+@@ -340,6 +344,21 @@ bool FFmpegVideoDecoder::initializeRendererInternal(IFFmpegRenderer* renderer, P
+ 
+ bool FFmpegVideoDecoder::createFrontendRenderer(PDECODER_PARAMETERS params, bool useAlternateFrontend)
+ {
++#ifdef HAVE_LIBVA_DRM
++    if (qEnvironmentVariableIsSet("SCREENBRIDGE_COMPOSITOR_SOCK")) {
++        if (m_BackendRenderer->getRendererType() != IFFmpegRenderer::RendererType::VAAPI) {
++            return false;
++        }
++        m_FrontendRenderer = new DmabufSinkRenderer(m_BackendRenderer);
++        if (initializeRendererInternal(m_FrontendRenderer, params)) {
++            return true;
++        }
++        delete m_FrontendRenderer;
++        m_FrontendRenderer = nullptr;
++        return false;
++    }
++#endif
++
+     bool glIsSlow;
+     bool vulkanIsSlow;
+ 
