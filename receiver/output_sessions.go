@@ -731,6 +731,10 @@ func (a *Agent) startOutputWithFallbackLocked(owner, peer, leaseID string, in ou
 	timeout := 18 * time.Second
 	if pairing {
 		timeout = time.Minute
+	} else if usingCompositor {
+		// Fail fast on unexpected GPU/DMA-BUF quirks so automatic classic-X11 fallback
+		// completes well within the controller's connection timeout.
+		timeout = 7 * time.Second
 	}
 	session.timer = time.AfterFunc(timeout, func() {
 		a.mu.Lock()

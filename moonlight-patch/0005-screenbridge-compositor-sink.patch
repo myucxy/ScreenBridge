@@ -28,7 +28,7 @@ index 460d0fb..56f9e30 100644
  
      // Set the app version for the QCommandLineParser's showVersion() command
 diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
-index 8ae7b7c..02bb903 100644
+index 8ae7b7c..c3e700e 100644
 --- a/app/streaming/session.cpp
 +++ b/app/streaming/session.cpp
 @@ -1801,8 +1801,9 @@ void Session::exec()
@@ -66,19 +66,36 @@ index 8ae7b7c..02bb903 100644
      if (!m_Window) {
          SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
                      "SDL_CreateWindow() failed with platform flags: %s",
-@@ -1955,7 +1963,10 @@ void Session::exec()
+@@ -1955,7 +1963,19 @@ void Session::exec()
          return target >= 0 && SDL_GetWindowDisplayIndex(m_Window) == target &&
                  SDL_RectEquals(&actual, regionPinned ? &requestedRegion : &requestedOutput);
      };
 -    if (outputPinned) {
 +    if (compositorSink) {
++        // Moonlight defers m_VideoDecoder creation until SDL_WINDOWEVENT_SHOWN.
++        // Under SDL_VIDEODRIVER=dummy, showing the hidden dummy window is invisible
++        // and pushing SDL_WINDOWEVENT_SHOWN guarantees immediate decoder creation.
++        SDL_ShowWindow(m_Window);
++        SDL_Event shownEvent {};
++        shownEvent.type = SDL_WINDOWEVENT;
++        shownEvent.window.windowID = SDL_GetWindowID(m_Window);
++        shownEvent.window.event = SDL_WINDOWEVENT_SHOWN;
++        SDL_PushEvent(&shownEvent);
 +        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "ScreenBridge compositor sink ready");
 +    }
 +    else if (outputPinned) {
          if (!staysOnPinnedOutput() || (!regionPinned && SDL_SetWindowFullscreen(m_Window, SDL_WINDOW_FULLSCREEN_DESKTOP) != 0)) {
              rejectOutput();
              return;
-@@ -1995,12 +2006,12 @@ void Session::exec()
+@@ -1964,6 +1984,7 @@ void Session::exec()
+             SDL_SetWindowAlwaysOnTop(m_Window, SDL_TRUE);
+         }
+         SDL_ShowWindow(m_Window);
++        SDL_ShowCursor(SDL_DISABLE);
+         if (!staysOnPinnedOutput()) {
+             rejectOutput();
+             return;
+@@ -1995,12 +2016,12 @@ void Session::exec()
  
      // Update the window display mode based on our current monitor
      // for if/when we enter full-screen mode.
@@ -93,7 +110,7 @@ index 8ae7b7c..02bb903 100644
          SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
      }
  
-@@ -2011,7 +2022,7 @@ void Session::exec()
+@@ -2011,7 +2032,7 @@ void Session::exec()
      // We still capture in windowed absolute mode because it doesn't
      // constrain the motion of the cursor. This allows the user to
      // easily reposition or resize the window.
@@ -102,6 +119,16 @@ index 8ae7b7c..02bb903 100644
          // HACK: For Wayland, we wait until we get the first SDL_WINDOWEVENT_ENTER
          // event where it seems to work consistently on GNOME. For other platforms,
          // especially where SDL may call SDL_RecreateWindow(), we must only capture
+@@ -2331,6 +2352,9 @@ void Session::exec()
+                     m_InputHandler->setCaptureActive(true);
+                     needsPostDecoderCreationCapture = false;
+                 }
++                if (outputPinned) {
++                    SDL_ShowCursor(SDL_DISABLE);
++                }
+             }
+ 
+             // Request an IDR frame to complete the reset
 diff --git a/app/streaming/video/ffmpeg-renderers/dmabufsink.cpp b/app/streaming/video/ffmpeg-renderers/dmabufsink.cpp
 new file mode 100644
 index 0000000..bd5baf4

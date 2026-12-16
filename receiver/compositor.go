@@ -142,7 +142,7 @@ func discoverCompositorBinary(player string) string {
 	return ""
 }
 
-func defaultStartCompositorProcess(bin, sockPath string, physX, physY, physW, physH, shaderRotation int, noVsync bool, logFn func(string)) (compositorProcess, error) {
+func defaultStartCompositorProcess(bin, sockPath string, physX, physY, physW, physH, shaderRotation int, noVsync bool, hwEnv []string, logFn func(string)) (compositorProcess, error) {
 	if bin == "" {
 		return nil, errors.New("compositor binary unavailable")
 	}
@@ -160,6 +160,7 @@ func defaultStartCompositorProcess(bin, sockPath string, physX, physY, physW, ph
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
 	cmd.Env = append(os.Environ(), "LC_ALL=C.UTF-8")
+	cmd.Env = append(cmd.Env, hwEnv...)
 	configureChildProcess(cmd)
 	cmd.WaitDelay = 2 * time.Second
 
@@ -368,6 +369,7 @@ func (a *Agent) ensureCompositorReleasingMuLocked(display, parent Display, noVsy
 	bin := a.compositorBin
 	starter := a.compositorStarter
 	rotateFn := a.rotateScreen
+	hwEnv := a.effectiveHardwareProfile().EnvVars()
 
 	a.mu.Unlock()
 	a.displayIOMu.Lock()
@@ -419,7 +421,7 @@ func (a *Agent) ensureCompositorReleasingMuLocked(display, parent Display, noVsy
 	if starter != nil {
 		proc, startErr = starter(bin, sockPath, physX, physY, physW, physH, shaderRot, noVsync, a.appendPlayerLog)
 	} else {
-		proc, startErr = defaultStartCompositorProcess(bin, sockPath, physX, physY, physW, physH, shaderRot, noVsync, a.appendPlayerLog)
+		proc, startErr = defaultStartCompositorProcess(bin, sockPath, physX, physY, physW, physH, shaderRot, noVsync, hwEnv, a.appendPlayerLog)
 	}
 	if startErr != nil && unrotated && rotateFn != nil {
 		_ = rotateFn(target, logicalRot)

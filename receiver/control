@@ -1,5 +1,5 @@
 Package: screenbridge-receiver
-Version: 0.5.6~rc.5-1
+Version: 0.5.6~rc.6-1
 Section: net
 Priority: optional
 Architecture: amd64
