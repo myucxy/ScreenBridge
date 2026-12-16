@@ -202,6 +202,7 @@ sealed partial class MainWindow
                 else _drafts[client.Fingerprint]=updatedDraft;
             }
         }
+        var preparationNeeded = false;
         try
         {
             if(pending!=null && !expired && command.Action=="config-confirm")
@@ -221,6 +222,13 @@ sealed partial class MainWindow
                     await ResumeReceiverStreams(client,resume,cancellation);
                     _pendingRotationResumes.Remove(address);
                 }
+                catch (DisplayPreparationRequiredException)
+                {
+                    // Confirmed rotation (e.g., portrait 90°/270°) may require adding a new virtual display mode via Connect authorization.
+                    _pendingRotationResumes.Remove(address);
+                    _resumePending.Remove(address);
+                    preparationNeeded = true;
+                }
                 catch
                 {
                     _pendingRotationResumes[address]=resume;
@@ -231,7 +239,11 @@ sealed partial class MainWindow
         }
         finally { UpdateOutputList(); }
         if(expired && command.Action=="config-confirm")throw new BoxRequestException("TRIAL_EXPIRED");
-        SetStatus(()=>Text("接收端已确认，其他已配对电脑将自动同步。","Receiver confirmed. Paired computers will sync automatically."));
+        if(preparationNeeded)
+            SetStatus(()=>Text("接收端方向已确认。Windows 虚拟屏需要添加新方向显示模式，请返回主界面点击「连接」按提示授权添加。",
+                "Receiver orientation confirmed. Select Connect on the dashboard to authorize adding the new display mode."));
+        else
+            SetStatus(()=>Text("接收端已确认，其他已配对电脑将自动同步。","Receiver confirmed. Paired computers will sync automatically."));
         return ReadDesktopDashboard();
     }
 
@@ -378,7 +390,14 @@ sealed partial class MainWindow
                 if(_receiverInfo.TryGetValue(address,out var info) && info.ExclusiveSession && client.HasLease)
                     await client.SwitchLayoutLease(SelectedLayout=="extend" && VideoPort!=0 && info.OutputStreaming &&
                         UseSharedLease(info,latest),cancellation);
-                await ResumeReceiverStreams(client,desired,cancellation);
+                try { await ResumeReceiverStreams(client,desired,cancellation); }
+                catch (DisplayPreparationRequiredException)
+                {
+                    _pendingRotationResumes.Remove(address);
+                    _resumePending.Remove(address);
+                    SetStatus(()=>Text("接收端布局已应用。Windows 虚拟屏需要添加所选显示模式，请点击「连接」按提示授权添加。",
+                        "Receiver layout applied. Select Connect to authorize adding the required display mode."));
+                }
             }
             _handledLayoutChanges.Add(change.Id);
         }

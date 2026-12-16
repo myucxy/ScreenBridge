@@ -145,7 +145,7 @@ func (a *Agent) platformPlaybackBlockers(displays []Display) []string {
 			continue
 		}
 		m := d.Current
-		resOK := m.Width >= 640 && m.Width <= 3840 && m.Height >= 480 && m.Height <= 2160 && m.Width%2 == 0 && m.Height%2 == 0
+		resOK := m.Width >= 640 && m.Height >= 480 && max(m.Width, m.Height) <= 3840 && min(m.Width, m.Height) <= 2160 && m.Width%2 == 0 && m.Height%2 == 0
 		rateOK := m.Rate >= 24 && m.Rate <= 75
 		if resOK {
 			hasValidRes = true

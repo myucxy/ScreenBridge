@@ -52,8 +52,17 @@ sealed class DisplayReservations(Func<IReadOnlyList<WindowsDisplay.Target>> enum
         var paths = blocked.Select(binding => binding.MonitorPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var available = sources.Where(source => !paths.Contains(source.MonitorPath)).ToArray();
         var connected = displays.Select(display => display.Connector).ToHashSet(StringComparer.Ordinal);
-        var remembered = existing.Concat(saved.Where(binding => connected.Contains(binding.Connector) && !paths.Contains(binding.MonitorPath) &&
-            existing.All(current => current.Connector != binding.Connector && !current.MonitorPath.Equals(binding.MonitorPath, StringComparison.OrdinalIgnoreCase))));
+        var remembered = new List<DisplayLayoutPlan.Binding>();
+        var rememberedConnectors = new HashSet<string>(StringComparer.Ordinal);
+        var rememberedPaths = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
+        foreach (var binding in existing.Concat(saved.Where(b => connected.Contains(b.Connector))))
+        {
+            if (string.IsNullOrWhiteSpace(binding.Connector) || string.IsNullOrWhiteSpace(binding.MonitorPath)) continue;
+            if (rememberedConnectors.Contains(binding.Connector) || rememberedPaths.Contains(binding.MonitorPath)) continue;
+            rememberedConnectors.Add(binding.Connector);
+            rememberedPaths.Add(binding.MonitorPath);
+            remembered.Add(binding);
+        }
         var proposed = DisplayLayoutPlan.Bind(displays, available, remembered).Where(binding => connected.Contains(binding.Connector) &&
             available.Any(source=>source.MonitorPath.Equals(binding.MonitorPath,StringComparison.OrdinalIgnoreCase))).ToArray();
         var occupied = blocked.Select(binding => binding.Slot).Append(0).ToHashSet();

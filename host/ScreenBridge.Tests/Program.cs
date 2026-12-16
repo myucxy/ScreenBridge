@@ -2137,6 +2137,61 @@ try
 }
 finally { prefFolder.Delete(recursive:true); }
 TestRemotePrivacyDetector();
+TestPortraitAndDuplicateBindingRecovery();
+static void TestPortraitAndDuplicateBindingRecovery()
+{
+    DisplayInfo Portrait(string connector, int w, int h, double rate = 60, int rotation = 270) =>
+        new(connector, 300, 500, new(w, h, rate), [new(w, h, rate)], Active: true, Primary: true, EdidSha256: "edid-portrait", Number: 1, Rotation: rotation);
+
+    foreach (var (w, h) in new[] { (1080, 1920), (1440, 2560), (2160, 3840) })
+    {
+        var profile = DisplayLayoutPlan.ExactProfile(Portrait("DP1", w, h));
+        Require(profile is { Width: var pw, Height: var ph, Fps: 60 } && pw == w && ph == h,
+            $"Rotated portrait display {w}x{h} must resolve an exact profile");
+        Require(VirtualDisplaySetup.TryParseMode($"{w}x{h}@60", out var parsed) && parsed.Width == w && parsed.Height == h,
+            $"VirtualDisplaySetup must accept portrait mode {w}x{h}@60");
+    }
+    foreach (var (w, h) in new[] { (2162, 3840), (3842, 1080), (480, 640), (640, 478) })
+    {
+        Require(DisplayLayoutPlan.ExactProfile(Portrait("DP1", w, h)) is null,
+            $"Out-of-range portrait dimension {w}x{h} must be rejected");
+        Require(!VirtualDisplaySetup.TryParseMode($"{w}x{h}@60", out _),
+            $"VirtualDisplaySetup must reject out-of-range dimension {w}x{h}@60");
+    }
+
+    // Corrupted outputs-*.json where two connectors point to the same MonitorPath and Slot must self-heal.
+    var v1 = new DisplayLayoutPlan.VirtualDisplay(@"\\?\DISPLAY#MTT1337#UID259", Guid.NewGuid(), [new(1440, 1280, 60), new(1440, 2560, 60)]);
+    var v2 = new DisplayLayoutPlan.VirtualDisplay(@"\\?\DISPLAY#MTT1337#UID260", Guid.NewGuid(), [new(1440, 1280, 60), new(1440, 2560, 60)]);
+    var r1 = new DisplayInfo("DP1~1", 300, 250, new(1440, 1280, 60), [new(1440, 1280, 60)], Active: true, EdidSha256: "edid-1", Number: 1, SharedEdid: true, Parent: "DP1", Rotation: 270, RegionId: "reg-1");
+    var r2 = new DisplayInfo("DP1~2", 300, 250, new(1440, 1280, 60), [new(1440, 1280, 60)], Active: true, Y: 1280, EdidSha256: "edid-1", Number: 2, SharedEdid: true, Parent: "DP1", Rotation: 270, RegionId: "reg-2");
+    var corruptedSaved = new DisplayLayoutPlan.Binding[]
+    {
+        new("stale", "edid-old", v1.MonitorPath, 9),
+        new("DP1~1", "edid-1", v1.MonitorPath, 4),
+        new("DP1~2", "edid-1", v1.MonitorPath, 4)
+    };
+    var directBound = DisplayLayoutPlan.Bind([r1, r2], [v1, v2], corruptedSaved);
+    var directPlan = DisplayLayoutPlan.Create([r1, r2], [v1, v2], directBound, Guid.NewGuid(), exact: true);
+    Require(directPlan.Unavailable.Count == 0 && directPlan.Routes.Count == 2 &&
+        directPlan.Routes[0].CaptureId != directPlan.Routes[1].CaptureId,
+        "DisplayLayoutPlan.Bind must directly deduplicate duplicate MonitorPath entries");
+
+    var reservations = new DisplayReservations(() => [], _ => true);
+    var bound = reservations.Bind("0123456789abcdef0123456789abcdef", [r1, r2], [v1, v2], corruptedSaved);
+    var plan = DisplayLayoutPlan.Create([r1, r2], [v1, v2], bound, Guid.NewGuid(), exact: true);
+    Require(plan.Unavailable.Count == 0 && plan.Routes.Count == 2 &&
+        plan.Routes[0].CaptureId != plan.Routes[1].CaptureId && plan.Routes[0].VideoPort != plan.Routes[1].VideoPort,
+        "Duplicate MonitorPath/Slot in saved bindings must be deduplicated onto distinct virtual displays");
+    // Switching back from split to portrait whole screen (1440x2560@60) must also bind cleanly with 0 unavailable.
+    reservations.Retain("0123456789abcdef0123456789abcdef", new HashSet<string>(StringComparer.Ordinal), deferTrim: true);
+    var whole = Portrait("DP1", 1440, 2560);
+    var wholeBound = reservations.Bind("0123456789abcdef0123456789abcdef", [whole], [v1, v2], corruptedSaved);
+    var wholePlan = DisplayLayoutPlan.Create([whole], [v1, v2], wholeBound, Guid.NewGuid(), exact: true);
+    Require(wholePlan.Unavailable.Count == 0 && wholePlan.Routes.Count == 1 &&
+        wholePlan.Routes[0].Profile.Width == 1440 && wholePlan.Routes[0].Profile.Height == 2560,
+        "Switching from split back to rotated 2K portrait full screen must produce a valid route");
+    Console.WriteLine("Passed: rotated 2K/4K portrait exact modes, VDD mode parsing, and duplicate MonitorPath recovery.");
+}
 static void TestRemotePrivacyDetector()
 {
     var primary = new ScreenRect(0, 0, 1920, 1080);

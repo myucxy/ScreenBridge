@@ -19,8 +19,11 @@ static class VirtualDisplaySetup
     {
         mode=new(0,0,0);
         var parts=value.Split(['x','@']);
-        if(parts.Length!=3||!int.TryParse(parts[0],out var width)||!int.TryParse(parts[1],out var height)||!int.TryParse(parts[2],out var hz)||
-            width is <640 or >3840||height is <480 or >2160||hz is <24 or >75||(width&1)!=0||(height&1)!=0)return false;
+        if(parts.Length!=3||!int.TryParse(parts[0],out var width)||!int.TryParse(parts[1],out var height)||!int.TryParse(parts[2],out var hz))
+            return false;
+        var longSide=Math.Max(width,height);
+        var shortSide=Math.Min(width,height);
+        if(width<640||height<480||longSide>3840||shortSide>2160||hz is <24 or >75||(width&1)!=0||(height&1)!=0)return false;
         mode=new(width,height,hz);
         return true;
     }

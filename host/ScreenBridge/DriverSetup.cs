@@ -10,6 +10,8 @@ using static ScreenBridge.UiLanguage;
 
 namespace ScreenBridge;
 
+sealed class DisplayPreparationRequiredException(string message) : InvalidOperationException(message);
+
 static class DriverSetup
 {
     public const string InstallSwitch = "--install-screenbridge-display-driver";
@@ -28,7 +30,7 @@ static class DriverSetup
     internal static Task RequestVirtualDisplayGpuPreference(string? friendlyName, CancellationToken cancellation) =>
         Request(VirtualDisplaySetup.GpuSwitch, cancellation, friendlyName is null ? ["default"] : ["name", friendlyName]);
 
-    internal static InvalidOperationException PreparationRequired() => new(Text(
+    internal static DisplayPreparationRequiredException PreparationRequired() => new(Text(
         "请先断开全部串流，勾选要使用的屏幕，然后在本机诊断中点击「一键准备 Windows」。",
         "Disconnect all streams, select the displays you want to use, then choose Prepare Windows in PC diagnostics."));
 

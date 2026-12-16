@@ -3,6 +3,9 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -195,5 +198,21 @@ func TestStreamArgumentsWyseLockAndWin64Modes(t *testing.T) {
 	}
 	if d.acceptsOutputProfile(Profile{Width: 1920, Height: 1080, FPS: 60, Bitrate: 20000, QualityMode: "injected --flag"}) {
 		t.Fatal("invalid quality_mode must be rejected")
+	}
+}
+
+func TestPlatformPlaybackBlockersAllowsPortrait2K4K(t *testing.T) {
+	player := filepath.Join(t.TempDir(), "Moonlight.exe")
+	if err := os.WriteFile(player, []byte("stub"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{platformPlayer: player}
+	for _, m := range []Mode{{1080, 1920, 60}, {1440, 2560, 60}, {2160, 3840, 60}} {
+		if blockers := a.platformPlaybackBlockers([]Display{{Connector: "primary", Active: true, Primary: true, Current: m}}); len(blockers) != 0 {
+			t.Fatalf("portrait mode %+v unexpectedly blocked: %v", m, blockers)
+		}
+	}
+	if blockers := a.platformPlaybackBlockers([]Display{{Connector: "primary", Active: true, Primary: true, Current: Mode{2162, 3840, 60}}}); !slices.Contains(blockers, "PREVIEW_RESOLUTION_UNSUPPORTED") {
+		t.Fatalf("oversized portrait mode must be rejected, got: %v", blockers)
 	}
 }

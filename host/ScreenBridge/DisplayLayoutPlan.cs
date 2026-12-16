@@ -22,7 +22,9 @@ static class DisplayLayoutPlan
         var fps=(int)Math.Round(mode.Rate);
         // Windows EnumDisplaySettingsW truncates 59.94 Hz monitors to integer 59 Hz; normalize to 60 fps.
         if(fps==59&&Math.Abs(mode.Rate-59)<=0.2)fps=60;
-        if(!display.Active||display.LinkBad||mode.Width is <640 or >3840||mode.Height is <480 or >2160||
+        var longSide=Math.Max(mode.Width,mode.Height);
+        var shortSide=Math.Min(mode.Width,mode.Height);
+        if(!display.Active||display.LinkBad||mode.Width<640||mode.Height<480||longSide>3840||shortSide>2160||
             (mode.Width&1)!=0||(mode.Height&1)!=0||fps is <24 or >75)return null;
         var maxBitrate = StringComparer.OrdinalIgnoreCase.Equals(platform, "android") ? AndroidMaxBitrateKbps : 80000;
         var bitrate=Math.Clamp((int)(20000d*mode.Width*mode.Height*fps/(1920d*1080*60)),8000,maxBitrate);
@@ -108,14 +110,24 @@ static class DisplayLayoutPlan
 
     internal static Binding[] Bind(IEnumerable<DisplayInfo> connected, IEnumerable<VirtualDisplay> sources, IEnumerable<Binding> saved)
     {
-        var bindings = saved.ToList();
         var displays = connected.ToArray();
         var connectedNames = displays.Select(display => display.Connector).ToHashSet(StringComparer.Ordinal);
+        var bindings = new List<Binding>();
+        var seenConnectors = new HashSet<string>(StringComparer.Ordinal);
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Prefer bindings belonging to currently connected outputs when deduplicating corrupt MonitorPath entries.
+        foreach (var entry in saved.OrderByDescending(b => connectedNames.Contains(b.Connector)))
+        {
+            if (string.IsNullOrWhiteSpace(entry.Connector) || string.IsNullOrWhiteSpace(entry.MonitorPath)) continue;
+            if (!seenConnectors.Add(entry.Connector) || !seenPaths.Add(entry.MonitorPath)) continue;
+            bindings.Add(entry);
+        }
         var paths = sources.Select(source => source.MonitorPath).OrderBy(path => path, StringComparer.OrdinalIgnoreCase).ToArray();
         foreach (var display in displays.OrderByDescending(display => display.Primary).ThenBy(display => display.Connector, StringComparer.Ordinal))
         {
             var old = bindings.FindIndex(binding => binding.Connector == display.Connector);
-            if (old >= 0 && paths.Contains(bindings[old].MonitorPath, StringComparer.OrdinalIgnoreCase))
+            if (old >= 0 && paths.Contains(bindings[old].MonitorPath, StringComparer.OrdinalIgnoreCase) &&
+                !bindings.Where((_, idx) => idx != old).Any(other => StringComparer.OrdinalIgnoreCase.Equals(other.MonitorPath, bindings[old].MonitorPath)))
             {
                 bindings[old] = bindings[old] with { Edid = display.EdidSha256 };
                 continue;
